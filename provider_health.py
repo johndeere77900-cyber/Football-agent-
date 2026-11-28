@@ -185,7 +185,23 @@ def ensure_schema() -> None:
     try:
         if db_type == "postgres":
             # PostgreSQL schema is owned by the reviewed migration; the
-            # application never executes DDL against production.
+            # application never executes DDL against production. Readiness is
+            # validated down to the columns the ledger actually reads and
+            # writes, so a partially migrated table fails here with an
+            # actionable message instead of surfacing later as a psycopg error
+            # in the middle of a monitoring cycle.
+            required_columns = {
+                "provider",
+                "state",
+                "consecutive_failures",
+                "consecutive_successes",
+                "last_success_at",
+                "last_failure_at",
+                "last_failure_category",
+                "last_error",
+                "isolation_until",
+                "updated_at",
+            }
             with conn.cursor() as cur:
                 cur.execute("SELECT to_regclass('public.provider_health')")
                 if cur.fetchone()[0] is None:
@@ -193,6 +209,19 @@ def ensure_schema() -> None:
                         "provider_health table is missing. Apply "
                         "migrations/phase2_lifecycle_postgres.sql before running the lifecycle."
                     )
+                cur.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'provider_health'"
+                )
+                present = {row[0] for row in cur.fetchall()}
+            missing = sorted(required_columns - present)
+            if missing:
+                raise RuntimeError(
+                    "provider_health is missing required column(s): "
+                    + ", ".join(missing)
+                    + ". Apply migrations/phase2_lifecycle_postgres.sql before "
+                    "running the lifecycle; the application never creates PostgreSQL schema."
+                )
         else:
             conn.execute(
                 """

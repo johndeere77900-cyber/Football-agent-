@@ -262,3 +262,137 @@ def test_postgres_session_timezone_does_not_change_selection(postgres_backend, m
     for local_date, expected in baseline.items():
         assert _selected(local_date) == expected
     assert "football:api_football:legacy_naive" not in _selected("2026-11-28")
+
+
+# ---------------------------------------------------------------------------
+# Schema readiness and durable-write behaviour on the real backend
+# ---------------------------------------------------------------------------
+
+
+def test_postgres_readiness_requires_every_provider_health_column(postgres_backend):
+    """A partially migrated provider_health fails loudly at startup.
+
+    The health ledger is written on every monitoring cycle, so a missing column
+    must be reported by the readiness check instead of surfacing later as a
+    psycopg error in the middle of a run. The table is restored afterwards.
+    """
+    import provider_health
+
+    conn, _ = storage._connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("ALTER TABLE provider_health DROP COLUMN last_failure_category")
+        conn.commit()
+    finally:
+        conn.close()
+
+    provider_health._SCHEMA_READY_FOR.clear()
+    with pytest.raises(RuntimeError, match="last_failure_category"):
+        provider_health.ensure_schema()
+
+    conn, _ = storage._connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("ALTER TABLE provider_health ADD COLUMN last_failure_category TEXT")
+        conn.commit()
+    finally:
+        conn.close()
+
+    provider_health._SCHEMA_READY_FOR.clear()
+    provider_health.ensure_schema()
+
+
+def test_postgres_lifecycle_writes_are_durable_and_idempotent(postgres_backend):
+    """Every Phase 2 write path round-trips on PostgreSQL without duplicates."""
+    import provider_health
+
+    row = _seed("durable", "2026-11-28T19:00:00+01:00")
+    assert _seed("durable", "2026-11-28T19:00:00+01:00")["lifecycle_id"] == row["lifecycle_id"]
+    assert len(lstore.list_lifecycles(sport="football", kickoff_on="2026-11-28")) == 1
+
+    lstore.record_observation(
+        row["lifecycle_id"],
+        "espn_football",
+        "live",
+        "2026-11-28T18:05:00+00:00",
+        provider_status="2H",
+        observed_fields={"home_goals": 1, "away_goals": 0},
+        payload={"fixture": {"status": {"short": "2H"}}, "nested": [1, 2, 3]},
+    )
+    lstore.record_observation(
+        row["lifecycle_id"],
+        "espn_football",
+        "live",
+        "2026-11-28T18:05:00+00:00",
+        provider_status="2H",
+        observed_fields={"home_goals": 1, "away_goals": 0},
+    )
+    observations = lstore.get_observations(row["lifecycle_id"])
+    assert len(observations) == 1
+    # JSONB comes back as parsed objects, not as text.
+    assert isinstance(observations[0]["payload"], dict)
+    assert observations[0]["payload"]["nested"] == [1, 2, 3]
+
+    first = lstore.save_grading(
+        {
+            "snapshot_id": 1,
+            "lifecycle_id": row["lifecycle_id"],
+            "sport": "football",
+            "market": "match_result",
+            "predicted_output": {"selection": "home_win"},
+            "actual_outcome": {"regulation_goals": [2, 1]},
+            "settlement_status": "WON",
+            "grading_key": "durable|grading|1",
+        }
+    )
+    repeat = lstore.save_grading(
+        {"sport": "football", "market": "match_result", "grading_key": "durable|grading|1"}
+    )
+    assert first["settlement_status"] == "WON"
+    assert repeat["grading_key"] == "durable|grading|1"
+
+    lstore.record_event(
+        "durable_event",
+        sport="football",
+        lifecycle_id=row["lifecycle_id"],
+        stage="TRACKED",
+        outcome="ok",
+        detail={"a": 1},
+        event_key="durable|event|1",
+    )
+    lstore.record_event(
+        "durable_event",
+        sport="football",
+        lifecycle_id=row["lifecycle_id"],
+        stage="TRACKED",
+        outcome="ok",
+        event_key="durable|event|1",
+    )
+    assert len(lstore.get_events(lifecycle_id=row["lifecycle_id"])) == 1
+
+    provider_health._SCHEMA_READY_FOR.clear()
+    provider_health.record("espn_football", ok=True)
+    health = provider_health.get_health("espn_football")
+    assert health["state"] == provider_health.HEALTHY
+    assert health["consecutive_successes"] >= 1
+    for _ in range(3):
+        provider_health.record("broken", ok=False, failure_category=provider_health.HTTP_5XX)
+    isolated = provider_health.get_health("broken")
+    assert isolated["state"] == provider_health.ISOLATED
+    assert isolated["isolation_until"]
+
+    conn, _ = storage._connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*), count(DISTINCT id), min(id) FROM live_match_observations")
+            total, distinct, minimum = cur.fetchone()
+            cur.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            )
+            leaked = cur.fetchone()[0]
+    finally:
+        conn.close()
+    assert total == distinct == 1
+    assert minimum == 1
+    assert leaked == 0

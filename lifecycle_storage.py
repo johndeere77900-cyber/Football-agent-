@@ -119,7 +119,8 @@ def ensure_schema() -> None:
                         missing.append(table)
                         continue
                     cur.execute(
-                        "SELECT column_name FROM information_schema.columns WHERE table_name = %s",
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = %s",
                         (table,),
                     )
                     present = {row[0] for row in cur.fetchall()}

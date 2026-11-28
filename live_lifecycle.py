@@ -799,8 +799,21 @@ def discover(
                 rows.append(row)
 
     unique = {row["lifecycle_id"]: row for row in rows if row}
+    # A discovery pass that finds nothing while providers were reporting errors
+    # is an outage, not an empty fixture list. Individual provider errors on an
+    # otherwise productive pass stay informational.
+    stage_failures: List[Dict[str, Any]] = []
+    if not unique and errors:
+        stage_failures.append(
+            {
+                "error_class": "discovery_failed",
+                "error": "no fixtures discovered and providers reported errors",
+                "errors": errors[:5],
+            }
+        )
     return {
         "stage": "discover",
+        "stage_failures": stage_failures,
         "horizon_days": horizon_days,
         "start_date": start_date,
         "competitions": {"football": FOOTBALL_COMPETITIONS, "basketball": BASKETBALL_COMPETITIONS},
@@ -1262,6 +1275,13 @@ def prematch(
         offset += page_size
 
     processed = saved = 0
+    # Per-fixture ineligibility (missing history, an ineligible provider, a
+    # kickoff already gone) is expected production traffic and must not fail the
+    # workflow. An unexpected exception inside the stage is different: it means
+    # the stage itself could not do its job, so it is collected separately and
+    # surfaces as a non-zero exit code instead of a green run.
+    error_classes: Dict[str, int] = {}
+    stage_failures: List[Dict[str, Any]] = []
     for row in eligible:
         try:
             result = _prematch_football(row) if row["sport"] == "football" else _prematch_basketball(row)
@@ -1269,6 +1289,8 @@ def prematch(
             if (result or {}).get("stage") == "PREMATCH_SNAPSHOT_SAVED":
                 saved += 1
             else:
+                error_class = str((result or {}).get("error_class") or "prediction_not_created")
+                error_classes[error_class] = error_classes.get(error_class, 0) + 1
                 lstore.record_event(
                     "prediction_skipped",
                     sport=row.get("sport"),
@@ -1280,9 +1302,19 @@ def prematch(
                     event_key=f"skip|{row.get('lifecycle_id')}|{row.get('stage')}",
                 )
         except LifecycleTransitionError as exc:
+            # A concurrent worker advanced this row first; the next cycle picks it up.
             _fail(row, exc, "transition_error", max_retries=MAX_PREMATCH_RETRIES)
         except Exception as exc:
             _fail(row, exc, max_retries=MAX_PREMATCH_RETRIES)
+            stage_failures.append(
+                {
+                    "lifecycle_id": row.get("lifecycle_id"),
+                    "sport": row.get("sport"),
+                    "provider_fixture_id": row.get("provider_fixture_id"),
+                    "error_class": type(exc).__name__,
+                    "error": str(exc)[:300],
+                }
+            )
 
     return {
         "stage": "prematch",
@@ -1294,6 +1326,8 @@ def prematch(
         "eligible": len(eligible),
         "processed": processed,
         "snapshots_saved": saved,
+        "error_classes": error_classes,
+        "stage_failures": stage_failures[:20],
         "unresolved_skipped": unresolved_count,
         "expired": expired,
         "retry_deferred": retry_deferred,
@@ -1718,6 +1752,73 @@ def _grade_row(
 # Result pipeline: verify -> grade -> persist -> historical update
 # ---------------------------------------------------------------------------
 
+def grade(limit: Optional[int] = None) -> Dict[str, Any]:
+    """Grade rows whose final result is already verified and durable.
+
+    ``verify_results()`` verifies and grades in one pass. This is the
+    grading-only entry point behind ``main.py --autonomous grade`` (and the
+    ``cycle`` stage): it never contacts a provider, it re-reads the durable
+    ``final_result`` observation and settles the stored snapshots, so a run that
+    verified a result and stopped before grading can finish without refetching.
+
+    Grading is idempotent through the ledger key, and neither the original
+    prediction snapshots nor existing ledger rows are ever modified.
+    """
+    rows = lstore.list_lifecycles(stages=["FINAL_RESULT_VERIFIED"], limit=limit or 500)
+    graded_rows = 0
+    missing_evidence = 0
+    stage_failures: List[Dict[str, Any]] = []
+
+    for row in rows:
+        if _retry_pending(row):
+            continue
+        try:
+            observation = lstore.get_latest_final_observation(row["lifecycle_id"])
+            if not observation or not isinstance(observation.get("payload"), dict):
+                lstore.update_lifecycle(
+                    row["lifecycle_id"],
+                    error_state="verified_observation_missing",
+                    error_class="recovery",
+                )
+                missing_evidence += 1
+                continue
+            _grade_row(row, observation["payload"])
+            row = _advance(row, "PREDICTION_GRADED")
+            graded_rows += 1
+            lstore.record_event(
+                "prediction_graded",
+                sport=row["sport"],
+                lifecycle_id=row["lifecycle_id"],
+                provider=observation.get("provider"),
+                stage=row.get("stage"),
+                outcome="graded",
+                event_key=f"graded|{row['lifecycle_id']}",
+            )
+        except LifecycleTransitionError as exc:
+            # A concurrent worker already moved this row; the ledger key keeps
+            # a repeat harmless.
+            _fail(row, exc, "transition_error")
+        except Exception as exc:
+            _fail(row, exc)
+            stage_failures.append(
+                {
+                    "lifecycle_id": row.get("lifecycle_id"),
+                    "sport": row.get("sport"),
+                    "provider_fixture_id": row.get("provider_fixture_id"),
+                    "error_class": type(exc).__name__,
+                    "error": str(exc)[:300],
+                }
+            )
+
+    return {
+        "stage": "grade",
+        "considered": len(rows),
+        "graded": graded_rows,
+        "missing_evidence": missing_evidence,
+        "stage_failures": stage_failures[:20],
+    }
+
+
 def verify_results(limit: Optional[int] = None) -> Dict[str, Any]:
     import storage
 
@@ -1864,11 +1965,21 @@ def learn(limit: Optional[int] = None) -> Dict[str, Any]:
     import calibration
 
     evaluations: Dict[str, Dict[str, Any]] = {}
+    stage_failures: List[Dict[str, Any]] = []
     for sport in ("football", "basketball"):
         try:
             evaluations[sport] = calibration.evaluate_and_promote(sport=sport, cutoff_timestamp=_now())
         except Exception as exc:
             evaluations[sport] = {"sport": sport, "status": "error", "reason": str(exc)}
+            # Evaluation itself could not run, so this is reported as a stage
+            # failure rather than a rejected candidate.
+            stage_failures.append(
+                {
+                    "sport": sport,
+                    "error_class": type(exc).__name__,
+                    "error": str(exc)[:300],
+                }
+            )
 
     rows = lstore.list_lifecycles(
         stages=["HISTORICAL_RECORD_UPDATED", "MODEL_EVALUATED"],
@@ -1924,4 +2035,9 @@ def learn(limit: Optional[int] = None) -> Dict[str, Any]:
         except LifecycleTransitionError as exc:
             _fail(row, exc, "transition_error")
 
-    return {"stage": "learn", "evaluations": evaluations, "learning_completed": completed}
+    return {
+        "stage": "learn",
+        "evaluations": evaluations,
+        "learning_completed": completed,
+        "stage_failures": stage_failures,
+    }

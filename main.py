@@ -3198,6 +3198,33 @@ def build_parser():
     return parser
 
 
+def _autonomous_stage_failures(result):
+    """Collect stage-level failures from an autonomous stage result.
+
+    Per-fixture ineligibility (missing history, provider not eligible, kickoff
+    already passed) is normal production traffic and is reported through
+    ``error_classes`` so it never turns a scheduled run red. Only a stage that
+    could not do its own job -- discovery with no fixtures while providers
+    failed, or a learning evaluation that raised -- lands in
+    ``stage_failures`` and fails the workflow via a non-zero exit code.
+    """
+    if not isinstance(result, dict):
+        return []
+    if "stage_failures" in result:
+        return list(result.get("stage_failures") or [])
+    # ``--autonomous cycle`` returns one result per stage.
+    failures = []
+    for name, value in result.items():
+        if not isinstance(value, dict):
+            continue
+        for failure in value.get("stage_failures") or []:
+            if isinstance(failure, dict):
+                failures.append({**failure, "lifecycle_stage": name})
+            else:
+                failures.append({"lifecycle_stage": name, "error": str(failure)})
+    return failures
+
+
 def main():
     parser = build_parser()
     args = parser.parse_args()
@@ -3231,6 +3258,14 @@ def main():
                 "learn": live_lifecycle.learn(),
             }
         print(_json.dumps(result, indent=2, default=str))
+        failures = _autonomous_stage_failures(result)
+        if failures:
+            print(
+                f"::error::autonomous stage '{stage}' reported {len(failures)} "
+                "stage-level failure(s); see stage_failures above.",
+                flush=True,
+            )
+            return 1
         return 0
 
     try:
