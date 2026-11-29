@@ -76,8 +76,14 @@ LEGAL_TRANSITIONS: Dict[str, set] = {
     "PREMATCH_DATA_READY": {"PREMATCH_PREDICTION_CREATED", "LIVE"},
     "PREMATCH_PREDICTION_CREATED": {"PREMATCH_SNAPSHOT_SAVED", "LIVE"},
     "PREMATCH_SNAPSHOT_SAVED": {"LIVE", "FINAL_RESULT_PENDING"},
-    "LIVE": {"INPLAY_OBSERVATION_RECORDED", "FINAL_RESULT_PENDING"},
-    "INPLAY_OBSERVATION_RECORDED": {"INPLAY_OBSERVATION_RECORDED", "FINAL_RESULT_PENDING"},
+    # A verified final result may arrive while the fixture is still in an
+    # in-play stage (it can finish before the monitor's pause threshold).
+    "LIVE": {"INPLAY_OBSERVATION_RECORDED", "FINAL_RESULT_PENDING", "FINAL_RESULT_VERIFIED"},
+    "INPLAY_OBSERVATION_RECORDED": {
+        "INPLAY_OBSERVATION_RECORDED",
+        "FINAL_RESULT_PENDING",
+        "FINAL_RESULT_VERIFIED",
+    },
     "FINAL_RESULT_PENDING": {"FINAL_RESULT_VERIFIED"},
     "FINAL_RESULT_VERIFIED": {"PREDICTION_GRADED"},
     "PREDICTION_GRADED": {"HISTORICAL_RECORD_UPDATED"},
@@ -2305,18 +2311,29 @@ def grade(limit: Optional[int] = None) -> Dict[str, Any]:
 def verify_results(limit: Optional[int] = None) -> Dict[str, Any]:
     import storage
 
+    # In-play rows are verified too: a fixture can finish before the monitor's
+    # timing thresholds, and a completed result must still be gradeable. Such a
+    # row is only verified when the provider reports a finished status; while it
+    # is still in play it is deferred without touching its live state.
+    in_play_stages = ("LIVE", "INPLAY_OBSERVATION_RECORDED")
     rows = lstore.list_lifecycles(
-        stages=["FINAL_RESULT_PENDING", "FINAL_RESULT_VERIFIED", "PREDICTION_GRADED"],
+        stages=[
+            "LIVE",
+            "INPLAY_OBSERVATION_RECORDED",
+            "FINAL_RESULT_PENDING",
+            "FINAL_RESULT_VERIFIED",
+            "PREDICTION_GRADED",
+        ],
         limit=limit or 500,
     )
-    verified = graded_rows = persisted = retrying = 0
+    verified = graded_rows = persisted = retrying = deferred_in_play = 0
 
     for row in rows:
         if _retry_pending(row):
             retrying += 1
             continue
         try:
-            if row.get("stage") == "FINAL_RESULT_PENDING":
+            if row.get("stage") == "FINAL_RESULT_PENDING" or row.get("stage") in in_play_stages:
                 provider, reason = _provider_eligible(row, "final_result", "score")
                 if not provider:
                     lstore.update_lifecycle(
@@ -2351,6 +2368,11 @@ def verify_results(limit: Optional[int] = None) -> Dict[str, Any]:
                     else _verify_basketball(row, payload)
                 )
                 if not ok:
+                    if row.get("stage") in in_play_stages and evidence.get("reason") == "not_finished":
+                        # Still in play: leave the tracked live state intact and
+                        # verify the result once the provider reports one.
+                        deferred_in_play += 1
+                        continue
                     lstore.update_lifecycle(
                         row["lifecycle_id"],
                         provider_status=evidence.get("status"),
@@ -2436,7 +2458,8 @@ def verify_results(limit: Optional[int] = None) -> Dict[str, Any]:
         "verified": verified,
         "graded_rows": graded_rows,
         "persisted": persisted,
-        "deferred": retrying,
+        "deferred": retrying + deferred_in_play,
+        "deferred_in_play": deferred_in_play,
     }
 
 

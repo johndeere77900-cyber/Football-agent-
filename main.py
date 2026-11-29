@@ -1630,24 +1630,27 @@ def predict_fixture(
 
     if is_live:
         current_home_goals = (
-            fixture.get("goals", {})
-            .get("home")
-        )
+            fixture.get("goals") or {}
+        ).get("home")
 
         current_away_goals = (
-            fixture.get("goals", {})
-            .get("away")
-        )
+            fixture.get("goals") or {}
+        ).get("away")
 
-        if not _valid_nonnegative_number(
-            current_home_goals
+        if not (
+            _valid_nonnegative_number(
+                current_home_goals
+            )
+            and _valid_nonnegative_number(
+                current_away_goals
+            )
         ):
-            current_home_goals = 0
-
-        if not _valid_nonnegative_number(
-            current_away_goals
-        ):
-            current_away_goals = 0
+            # An in-play fixture without a trustworthy current score is refused
+            # instead of being predicted as 0-0, which would fabricate a match
+            # state that the provider never reported.
+            raise ValueError(
+                "Live fixture is missing a valid current score."
+            )
 
         markets = (
             live_model.live_market_probabilities(

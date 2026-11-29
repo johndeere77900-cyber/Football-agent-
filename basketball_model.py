@@ -37,8 +37,11 @@ QUARTER_SECONDS = 12 * 60
 REGULATION_PERIODS = 4
 REGULATION_SECONDS = QUARTER_SECONDS * REGULATION_PERIODS
 OVERTIME_SECONDS = 5 * 60
-OT_MARGIN_STD_DEV = 6.0
-OT_TOTAL_STD_DEV = 8.0
+# A normal approximation cannot represent the discrete 1/2/3-point swing of a
+# single possession, so late-game (and overtime) uncertainty never collapses
+# below one possession's worth of margin and total points.
+MARGIN_SD_FLOOR = 3.0
+TOTAL_SD_FLOOR = 4.0
 # Live scoring pace is only trusted gradually: the weight ramps with the share
 # of the game observed and is capped, and an implausible extrapolation is
 # ignored entirely instead of being allowed to dominate the prediction.
@@ -131,21 +134,32 @@ def _over_probability(expected_total, line, std_dev=None):
 
 
 def parse_clock_seconds(clock):
-    """Parse a basketball period clock ("6:17", "0:04.5") into whole seconds.
+    """Parse a basketball period clock ("6:17", "0:04.5", "5.8") into seconds.
 
     Returns None for anything that cannot be trusted. The value is floored so
-    the remaining time is never over-estimated.
+    the remaining time is never over-estimated. ESPN reports the last minute of
+    a period as bare seconds ("5.8", "0.0") rather than "0:05.8", and a period
+    clock never exceeds one minute, so a bare number in that range is seconds;
+    a larger bare number is ambiguous and refused.
     """
     if clock is None or isinstance(clock, bool):
         return None
     if isinstance(clock, (int, float)):
         value = float(clock)
-        if not math.isfinite(value) or value < 0 or value > 60 * 60:
+        if not math.isfinite(value) or value < 0 or value > QUARTER_SECONDS:
             return None
         return int(value)
     text = str(clock).strip()
-    if not text or ":" not in text:
+    if not text:
         return None
+    if ":" not in text:
+        try:
+            seconds_only = float(text)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(seconds_only) or not 0 <= seconds_only <= 60:
+            return None
+        return int(seconds_only)
     minutes_text, _, seconds_text = text.partition(":")
     try:
         minutes = int(minutes_text)
@@ -218,12 +232,15 @@ def predict_live_game(
 ) -> Dict[str, Any]:
     """Genuine basketball in-play prediction from the current game state.
 
-    The pre-match expected scoring is scaled to the time actually remaining
-    (with a bounded, observation-weighted pace adjustment), added to the
+    The pre-match expected scoring is converted to a regulation-time scoring
+    rate, scaled to the time actually remaining (with a bounded,
+    observation-weighted pace adjustment inside regulation), added to the
     current score, and converted to win/total probabilities with a variance
-    that shrinks with the remaining time. Nothing about the final result is
-    used, and no input is invented: an unusable clock, a missing score or
-    unavailable pre-match expectations refuse the prediction instead.
+    that shrinks with the remaining time. Overtime is extrapolated from that
+    scoring rate over the overtime clock, never from a fraction of the
+    full-regulation total. Nothing about the final result is used, and no input
+    is invented: an unusable clock, a missing score or unavailable pre-match
+    expectations refuse the prediction instead.
     """
     if not isinstance(game, dict):
         raise ValueError("game must be a dictionary.")
@@ -280,12 +297,28 @@ def predict_live_game(
     if home_full < 0 or away_full < 0:
         return _live_insufficient(game, "Pre-match expected points are not valid.", live_state)
 
+    # Remaining scoring is a rate x time calculation on a regulation-time
+    # basis (expected points per regulation second). Overtime is NOT a fraction
+    # of the full-regulation expected score: a five-minute overtime is about a
+    # ninth of a 48-minute game, so scaling the whole game's points by the
+    # overtime clock would forecast a full game's worth of scoring in five
+    # minutes. Every overtime period (including the second and beyond) resets
+    # to its own clock and is extrapolated from the same scoring rate.
+    remaining_seconds = timing["remaining_seconds"]
+    remaining_fraction = min(1.0, remaining_seconds / REGULATION_SECONDS)
     if timing["overtime"]:
-        fraction = min(1.0, timing["remaining_seconds"] / OVERTIME_SECONDS)
-        elapsed_fraction = 1.0
+        overtime_index = timing["period"] - REGULATION_PERIODS - 1
+        elapsed_seconds = (
+            REGULATION_SECONDS
+            + overtime_index * OVERTIME_SECONDS
+            + (OVERTIME_SECONDS - timing["period_seconds_remaining"])
+        )
     else:
-        fraction = min(1.0, timing["remaining_seconds"] / REGULATION_SECONDS)
-        elapsed_fraction = 1.0 - fraction
+        elapsed_seconds = (
+            (REGULATION_PERIODS - timing["period"]) * QUARTER_SECONDS
+            + (QUARTER_SECONDS - timing["period_seconds_remaining"])
+        )
+    elapsed_fraction = elapsed_seconds / REGULATION_SECONDS
 
     expected_full_total = home_full + away_full
     current_total = home_score + away_score
@@ -303,18 +336,16 @@ def predict_live_game(
             pace_factor = 1.0 + (ratio - 1.0) * min(LIVE_MAX_PACE_WEIGHT, elapsed_fraction)
             pace_applied = True
 
-    expected_remaining_home = home_full * fraction * pace_factor
-    expected_remaining_away = away_full * fraction * pace_factor
+    expected_remaining_home = home_full * remaining_fraction * pace_factor
+    expected_remaining_away = away_full * remaining_fraction * pace_factor
     expected_final_home = home_score + expected_remaining_home
     expected_final_away = away_score + expected_remaining_away
 
-    variance_fraction = max(fraction, 0.05)
-    if timing["overtime"]:
-        margin_sd = OT_MARGIN_STD_DEV * math.sqrt(variance_fraction)
-        total_sd = OT_TOTAL_STD_DEV * math.sqrt(variance_fraction)
-    else:
-        margin_sd = MARGIN_STD_DEV * math.sqrt(variance_fraction)
-        total_sd = TOTAL_STD_DEV * math.sqrt(variance_fraction)
+    # Scoring variance is proportional to the play time left (regulation and
+    # overtime alike), with a discrete-possession floor so that a leading team
+    # late in the game is never reported as a near-certainty.
+    margin_sd = max(MARGIN_STD_DEV * math.sqrt(remaining_fraction), MARGIN_SD_FLOOR)
+    total_sd = max(TOTAL_STD_DEV * math.sqrt(remaining_fraction), TOTAL_SD_FLOOR)
 
     diff = expected_final_home - expected_final_away
     p_home = _win_probability(diff, std_dev=margin_sd)
@@ -358,8 +389,10 @@ def predict_live_game(
         "period": timing["period"],
         "overtime": timing["overtime"],
         "clock_seconds": timing["period_seconds_remaining"],
-        "remaining_seconds": timing["remaining_seconds"],
-        "remaining_game_fraction": round(fraction, 4),
+        "remaining_seconds": remaining_seconds,
+        "remaining_game_fraction": round(remaining_fraction, 4),
+        "elapsed_seconds": elapsed_seconds,
+        "regulation_seconds": REGULATION_SECONDS,
         "home_score": home_score,
         "away_score": away_score,
         "score_differential": home_score - away_score,
@@ -383,6 +416,20 @@ def predict_live_game(
         "expected_remaining_points": {
             "home": round(expected_remaining_home, 2),
             "away": round(expected_remaining_away, 2),
+        },
+        "scoring_basis": {
+            "method": "regulation_points_per_second",
+            "regulation_seconds": REGULATION_SECONDS,
+            "overtime_seconds": OVERTIME_SECONDS,
+            "remaining_fraction": round(remaining_fraction, 4),
+            "elapsed_fraction": round(elapsed_fraction, 4),
+            "overtime_uses_rate_not_full_game": True,
+        },
+        "probability_basis": {
+            "distribution": "normal_approximation",
+            "margin_std_dev": round(margin_sd, 4),
+            "total_std_dev": round(total_sd, 4),
+            "variance_scales_with_remaining_time": True,
         },
         "pace": {
             "factor": round(pace_factor, 4),

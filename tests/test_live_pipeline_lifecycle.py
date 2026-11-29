@@ -1292,3 +1292,220 @@ def test_basketball_in_play_snapshot_refuses_clockless_live_payload(monkeypatch)
         observations[0]["observed_fields"]["inplay_prediction"]
         == "unsupported_without_clock"
     )
+
+
+# ---------------------------------------------------------------------------
+# Live time-dependent scoring corrections
+# ---------------------------------------------------------------------------
+
+def test_basketball_live_overtime_is_scored_from_the_regulation_rate():
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    prematch = _prematch_basketball_contract(home=112.0, away=110.0)
+
+    ot_start = basketball_model.predict_live_game(
+        game,
+        _basketball_live_state(
+            game, status="OT", period=5, clock_seconds=300, home_score=100, away_score=100
+        ),
+        pre_match_prediction=prematch,
+    )
+    remaining = ot_start["model_inputs"]["expected_remaining_points"]
+
+    # Five overtime minutes are ~1/9.6 of a 48-minute game, not a full game.
+    assert 8.0 < remaining["home"] < 16.0
+    assert 8.0 < remaining["away"] < 16.0
+    points = ot_start["markets"]["expected_points"]
+    assert points["home"] == pytest.approx(100 + remaining["home"], abs=0.2)
+    assert points["away"] == pytest.approx(100 + remaining["away"], abs=0.2)
+    basis = ot_start["model_inputs"]["scoring_basis"]
+    assert basis["method"] == "regulation_points_per_second"
+    assert basis["overtime_uses_rate_not_full_game"] is True
+    assert ot_start["model_inputs"]["pace"]["applied"] is False
+
+
+def test_basketball_live_overtime_scales_with_the_overtime_clock():
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    prematch = _prematch_basketball_contract(home=112.0, away=110.0)
+
+    def remaining_for(period, clock):
+        pred = basketball_model.predict_live_game(
+            game,
+            _basketball_live_state(
+                game, status="OT", period=period, clock_seconds=clock, home_score=100, away_score=100
+            ),
+            pre_match_prediction=prematch,
+        )
+        return pred["model_inputs"]["expected_remaining_points"]["home"]
+
+    first_ot_full = remaining_for(5, 300)
+    first_ot_late = remaining_for(5, 60)
+    second_ot_full = remaining_for(6, 300)
+
+    assert first_ot_late < first_ot_full / 4
+    # A second overtime starts from the same scoring rate, not a larger one.
+    assert second_ot_full == pytest.approx(first_ot_full, abs=0.2)
+
+
+def test_basketball_live_probabilities_stay_bounded_late_in_the_game():
+    import math
+
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    prematch = _prematch_basketball_contract()
+
+    tight = basketball_model.predict_live_game(
+        game,
+        _basketball_live_state(game, period=4, clock_seconds=4, home_score=101, away_score=100),
+        pre_match_prediction=prematch,
+    )
+    ml = tight["markets"]["moneyline"]
+    assert abs(ml["home_win"] + ml["away_win"] - 1.0) < 1e-9
+    assert math.isfinite(ml["home_win"])
+    # A one-possession game with four seconds left is not a certainty.
+    assert 0.5 < ml["home_win"] < 0.99
+
+    tied = basketball_model.predict_live_game(
+        game,
+        _basketball_live_state(game, period=4, clock_seconds=4, home_score=100, away_score=100),
+        pre_match_prediction=prematch,
+    )
+    assert 0.49 < tied["markets"]["moneyline"]["home_win"] < 0.51
+    assert tied["model_inputs"]["probability_basis"]["margin_std_dev"] >= basketball_model.MARGIN_SD_FLOOR
+
+
+def test_basketball_live_refuses_contradictory_or_exhausted_game_state():
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    prematch = _prematch_basketball_contract()
+
+    for overrides in (
+        {"period": 5, "clock_seconds": 301},
+        {"period": 6, "clock_seconds": None},
+        {"period": 5, "clock_seconds": 0},
+        {"period": 4, "clock_seconds": -1},
+        {"period": True, "clock_seconds": 100},
+    ):
+        with pytest.raises(ValueError):
+            basketball_model.predict_live_game(
+                game,
+                _basketball_live_state(game, **overrides),
+                pre_match_prediction=prematch,
+            )
+
+
+def test_football_live_model_scores_extra_time_against_120_minutes():
+    import live_model
+
+    # Continuous extra-time clock: 105 minutes played means 15 minutes left.
+    continuous = live_model.live_market_probabilities(1.4, 1.1, 105, "ET", 1, 1)
+    assert continuous["minutes_remaining_estimate"] == 15
+    assert continuous["expected_additional_goals"]["home"] == pytest.approx(1.4 * 15 / 90, abs=0.01)
+
+    # Provider that restarts the clock at the beginning of extra time.
+    restarted = live_model.live_market_probabilities(1.4, 1.1, 15, "ET", 1, 1)
+    assert restarted["minutes_remaining_estimate"] == 15
+
+    # Break before extra time: the full extra period is still to play.
+    assert live_model.live_market_probabilities(1.4, 1.1, 90, "BT", 1, 1)[
+        "minutes_remaining_estimate"
+    ] == 30
+
+    with pytest.raises(ValueError):
+        live_model.live_market_probabilities(1.4, 1.1, 60, "ET", 1, 1)
+
+
+def test_football_live_model_penalty_shootout_leaves_no_open_play():
+    import live_model
+
+    markets = live_model.live_market_probabilities(1.4, 1.1, 120, "P", 2, 1)
+    assert markets["minutes_remaining_estimate"] == 0
+    assert markets["expected_additional_goals"] == {"home": 0.0, "away": 0.0}
+    result = markets["match_result"]
+    assert result["home_win"] == pytest.approx(1.0)
+    assert result["draw"] == pytest.approx(0.0)
+    assert result["away_win"] == pytest.approx(0.0)
+
+
+def test_football_live_model_keeps_stoppage_time_within_regulation():
+    import live_model
+
+    assert live_model.remaining_minutes(93, "2H") == 1
+    assert live_model.remaining_minutes(None, "2H") == 90
+    assert live_model.remaining_minutes(None, "HT") == 45
+
+
+def _live_basketball_snapshot(row):
+    return storage.save_prediction_snapshot(
+        fixture_id=int(row["provider_fixture_id"]),
+        sport="basketball",
+        league_id=row["league_id"],
+        season=row["season"],
+        canonical_home_id=row["home_team_id"],
+        canonical_away_id=row["away_team_id"],
+        home_team="Home Five",
+        away_team="Away Six",
+        kickoff_at=row["kickoff_at"],
+        prediction_context="LIVE",
+        data_cutoff_timestamp=_iso(0),
+        markets={
+            "moneyline": {"home_win": 0.72, "away_win": 0.28},
+            "total_points": {"line": 224.5, "expected_total": 221.0, "over": 0.45, "under": 0.55},
+        },
+        confidence={"label": "Moderate"},
+        quality_gate="PASS",
+        reason_codes=[],
+        prediction_record={"fixture_id": int(row["provider_fixture_id"])},
+        idempotency_key=f"{row['lifecycle_id']}:LIVE:{row['kickoff_at']}",
+        lifecycle_id=row["lifecycle_id"],
+        model_inputs={"live_state": {"period": 4, "clock_seconds": 449}},
+    )
+
+
+def test_verify_results_grades_completed_in_play_fixture_and_defers_live_one(monkeypatch):
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    fixture_id = game["id"]
+    finished = live_providers._espn_nba_game(_espn_nba_live_event())
+    finished["status"] = {"short": "FT", "period": 4, "timer": "0.0", "long": "Final"}
+    finished["scores"] = {"home": {"total": 111}, "away": {"total": 104}}
+
+    row = _seed(
+        lifecycle_id=f"basketball:espn_nba:{fixture_id}",
+        canonical_fixture_key=f"espn_nba:{fixture_id}",
+        provider="espn_nba",
+        provider_fixture_id=str(fixture_id),
+        sport="basketball",
+        league_id=game["league"]["id"],
+        season=game["league"]["season"],
+        stage="INPLAY_OBSERVATION_RECORDED",
+        kickoff_at=game["date"],
+    )
+    snapshot_id = _live_basketball_snapshot(row)
+
+    # Still in play: verification leaves the tracked live state untouched.
+    monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *args, **kwargs: game)
+    still_live = live_lifecycle.verify_results()
+    assert still_live["deferred_in_play"] == 1
+    assert lstore.get_lifecycle(row["lifecycle_id"])["stage"] == "INPLAY_OBSERVATION_RECORDED"
+    assert [k for k in _grading_keys() if k.startswith(f"{snapshot_id}:")] == []
+
+    # Provider reports the final score: the adopted LIVE prediction is graded.
+    monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *args, **kwargs: finished)
+    monkeypatch.setattr(storage, "save_verified_live_result", lambda **kwargs: {"saved": True})
+    verified = live_lifecycle.verify_results()
+    assert verified["verified"] == 1
+    assert verified["graded_rows"] == 1
+    assert lstore.get_lifecycle(row["lifecycle_id"])["stage"] == "HISTORICAL_RECORD_UPDATED"
+    graded = [k for k in _grading_keys() if k.startswith(f"{snapshot_id}:")]
+    assert graded, "the LIVE snapshot must be graded against the verified final score"
+    assert any("moneyline" in key for key in graded)
+
+    # Idempotent: a repeat run cannot duplicate the LIVE grading rows.
+    again = live_lifecycle.verify_results()
+    assert again["graded_rows"] == 0
+    assert [k for k in _grading_keys() if k.startswith(f"{snapshot_id}:")] == graded

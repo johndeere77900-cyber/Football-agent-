@@ -16,18 +16,65 @@ tactical changes mid-game - a genuinely complete live model would need
 much more real-time data than the free API tier provides.
 """
 
+import math
+
 import poisson_model
 
 FULL_MATCH_MINUTES = 90
+# Knockout extra time is two 15-minute periods, so the maximum length of open
+# play is 120 minutes. Extra time must not be scored against the 90-minute
+# regulation window, which would leave one minute for a whole extra period.
+EXTRA_TIME_MINUTES = 30
+MAX_MATCH_MINUTES = FULL_MATCH_MINUTES + EXTRA_TIME_MINUTES
+EXTRA_TIME_STATUSES = frozenset({"ET", "BT"})
+PENALTY_STATUSES = frozenset({"P"})
+
+
+def _clock_minutes(elapsed):
+    """Validate a provider match clock in minutes."""
+    if elapsed is None or isinstance(elapsed, bool):
+        raise ValueError("Live match clock is missing.")
+    try:
+        minutes = float(elapsed)
+    except (TypeError, ValueError):
+        raise ValueError("Live match clock is not a number.")
+    if not math.isfinite(minutes) or minutes < 0:
+        raise ValueError("Live match clock is not a valid minute value.")
+    return minutes
 
 
 def remaining_minutes(elapsed, status_short):
-    """Estimates minutes left. Treats halftime as 45 minutes elapsed."""
+    """Minutes of open play still to come.
+
+    Regulation is 90 minutes; knockout extra time adds 30 more, and a penalty
+    shootout leaves no open play at all. Extra-time clocks are provider
+    dependent: most keep counting past 90, some restart at the start of extra
+    time, so both readings are supported and a contradictory clock refuses
+    instead of being scaled against the wrong match length.
+    """
     if status_short == "HT":
         return FULL_MATCH_MINUTES - 45
+    if status_short in PENALTY_STATUSES:
+        # The score after extra time is the final result.
+        return 0
+    if status_short == "BT":
+        # Break before extra time: the whole extra period is still to play.
+        return EXTRA_TIME_MINUTES
+    if status_short in EXTRA_TIME_STATUSES:
+        minutes = _clock_minutes(elapsed)
+        if minutes > FULL_MATCH_MINUTES:
+            remaining = MAX_MATCH_MINUTES - minutes
+        else:
+            # Provider restarted the clock at the beginning of extra time.
+            remaining = EXTRA_TIME_MINUTES - minutes
+        if not 0 < remaining <= EXTRA_TIME_MINUTES:
+            raise ValueError(
+                f"Extra-time clock {minutes:g} is inconsistent with extra time."
+            )
+        return remaining
     if elapsed is None:
         return FULL_MATCH_MINUTES
-    return max(FULL_MATCH_MINUTES - elapsed, 1)
+    return max(FULL_MATCH_MINUTES - _clock_minutes(elapsed), 1)
 
 
 def live_market_probabilities(home_xg_full, away_xg_full, elapsed, status_short,
