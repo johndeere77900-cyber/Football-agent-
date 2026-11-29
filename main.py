@@ -3244,7 +3244,7 @@ def main():
         elif stage == "prematch":
             result = live_lifecycle.prematch()
         elif stage == "live":
-            result = live_lifecycle.monitor()
+            result = live_lifecycle.live_stage()
         elif stage == "verify-results":
             result = live_lifecycle.verify_results()
         elif stage == "grade":
@@ -3255,7 +3255,7 @@ def main():
             result = {
                 "discover": live_lifecycle.discover(horizon_days=horizon),
                 "prematch": live_lifecycle.prematch(),
-                "live": live_lifecycle.monitor(),
+                "live": live_lifecycle.live_stage(),
                 "verify-results": live_lifecycle.verify_results(),
                 "grade": live_lifecycle.grade(),
                 "learn": live_lifecycle.learn(),

@@ -69,9 +69,12 @@ STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
 LEGAL_TRANSITIONS: Dict[str, set] = {
     "DISCOVERED": {"IDENTITY_RESOLVED"},
     "IDENTITY_RESOLVED": {"TRACKED"},
-    "TRACKED": {"PREMATCH_DATA_READY"},
-    "PREMATCH_DATA_READY": {"PREMATCH_PREDICTION_CREATED"},
-    "PREMATCH_PREDICTION_CREATED": {"PREMATCH_SNAPSHOT_SAVED"},
+    # A fixture discovered after kickoff enters at LIVE instead of being forced
+    # through the pre-match stages, which would require a fabricated PRE_MATCH
+    # prediction or snapshot.
+    "TRACKED": {"PREMATCH_DATA_READY", "LIVE"},
+    "PREMATCH_DATA_READY": {"PREMATCH_PREDICTION_CREATED", "LIVE"},
+    "PREMATCH_PREDICTION_CREATED": {"PREMATCH_SNAPSHOT_SAVED", "LIVE"},
     "PREMATCH_SNAPSHOT_SAVED": {"LIVE", "FINAL_RESULT_PENDING"},
     "LIVE": {"INPLAY_OBSERVATION_RECORDED", "FINAL_RESULT_PENDING"},
     "INPLAY_OBSERVATION_RECORDED": {"INPLAY_OBSERVATION_RECORDED", "FINAL_RESULT_PENDING"},
@@ -93,6 +96,9 @@ ESPN_LIVE_PROVIDERS = {"espn_soccer", "espn_nba"}
 DISCOVERY_HORIZON_DAYS = 14
 GRADING_RULES_VERSION = "phase2.market_grading.v1"
 INPLAY_CYCLE_BUCKET_MINUTES = 5
+# ESPN dates its scoreboards by US local day, so an in-play game just after
+# midnight UTC is listed on the previous day's scoreboard.
+LIVE_DISCOVERY_DATE_OFFSETS = (0, -1)
 
 
 class LifecycleTransitionError(RuntimeError):
@@ -836,6 +842,254 @@ def discover(
 
 
 # ---------------------------------------------------------------------------
+# Autonomous adoption of already-in-play fixtures
+# ---------------------------------------------------------------------------
+
+def _live_fixtures(sport: str) -> List[Dict[str, Any]]:
+    """Every currently in-play fixture from providers verified for live scores.
+
+    This is deliberately independent of pre-match discovery: a fixture that was
+    never tracked can still be found here. Only providers whose registry entry
+    verifies live score acquisition are queried, and only configured
+    competitions are returned. Nothing is invented when a provider is silent.
+    """
+    now = dt.datetime.now(dt.timezone.utc)
+    days = [
+        (now + dt.timedelta(days=offset)).date().isoformat()
+        for offset in LIVE_DISCOVERY_DATE_OFFSETS
+    ]
+    competitions = FOOTBALL_COMPETITIONS if sport == "football" else BASKETBALL_COMPETITIONS
+    found: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    def add(payload: Any, provider: Optional[str] = None) -> None:
+        if not isinstance(payload, dict):
+            return
+        provenance = payload.get("provider_provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
+        name = provenance.get("provider") or provider
+        if not name:
+            return
+        league_id = (payload.get("league") or {}).get("id")
+        if league_id not in competitions:
+            return
+        if not is_live_match(payload, sport=sport):
+            return
+        native = _fixture_native_key(payload, sport)
+        if not native:
+            return
+        key = (str(name), native)
+        if key in seen:
+            return
+        seen.add(key)
+        if provenance.get("provider") == name:
+            found.append(payload)
+        else:
+            found.append({**payload, "provider_provenance": {**provenance, "provider": name}})
+
+    if sport == "football":
+        if provider_registry.supports("espn_soccer", "live", "score"):
+            for day in days:
+                for league_id in FOOTBALL_COMPETITIONS:
+                    try:
+                        fixtures = live_providers.espn_soccer_fixtures(day, [league_id])
+                    except Exception as exc:
+                        provider_registry.record_health(
+                            "espn_soccer", ok=False, failure_category=type(exc).__name__
+                        )
+                        continue
+                    provider_registry.record_health("espn_soccer", ok=True)
+                    for fixture in fixtures:
+                        add(fixture)
+        if provider_registry.supports("api_football", "live", "score"):
+            for payload in _live_index("football", "api_football").values():
+                add(payload, "api_football")
+        return found
+
+    if provider_registry.supports("espn_nba", "live", "score"):
+        for day in days:
+            try:
+                games = live_providers.espn_nba_games(day)
+            except Exception as exc:
+                provider_registry.record_health(
+                    "espn_nba", ok=False, failure_category=type(exc).__name__
+                )
+                continue
+            provider_registry.record_health("espn_nba", ok=True)
+            for game in games:
+                add(game)
+    if provider_registry.supports("api_basketball", "live", "score"):
+        for payload in _live_index("basketball", "api_basketball").values():
+            add(payload, "api_basketball")
+    return found
+
+
+def _adopt_live_fixture(row: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Move an untracked in-play fixture to LIVE without a PRE_MATCH snapshot.
+
+    Provenance is recorded exactly once per fixture; repeated polling cycles
+    therefore refresh nothing and cannot create a second adoption.
+    """
+    sport = row["sport"]
+    status = get_status_short(payload, sport=sport)
+    if not is_live_match(payload, sport=sport):
+        raise LifecycleTransitionError(f"payload is not in play ({status or 'unknown'})")
+
+    if row.get("stage") not in ("LIVE", "INPLAY_OBSERVATION_RECORDED"):
+        row = _advance(row, "LIVE", provider_status=status)
+    else:
+        row = lstore.update_lifecycle(row["lifecycle_id"], provider_status=status) or row
+
+    kickoff_ref = str(row.get("kickoff_at") or row.get("provider_fixture_id"))
+    fields = _observation_fields(sport, payload)
+    stamp = _now()
+    lstore.record_observation(
+        lifecycle_id=row["lifecycle_id"],
+        provider=row.get("provider") or "",
+        context="live_adoption",
+        observation_timestamp=stamp,
+        provider_status=status,
+        observed_fields=fields,
+        payload=payload,
+        parser_version=(provider_registry.get_provider(row.get("provider") or "") or {}).get(
+            "parser_version"
+        ),
+        provenance={
+            "provider": row.get("provider"),
+            "adoption": "mid_match",
+            "kickoff_at": row.get("kickoff_at"),
+            "retrieved_at": payload.get("retrieved_at"),
+            "had_prematch_snapshot": False,
+        },
+        provider_fixture_id=row["provider_fixture_id"],
+        observation_key=f"{row['lifecycle_id']}|live_adoption|{kickoff_ref}",
+    )
+    lstore.record_event(
+        "fixture_adopted_live",
+        sport=sport,
+        lifecycle_id=row["lifecycle_id"],
+        provider=row.get("provider"),
+        stage="LIVE",
+        outcome=status,
+        detail={
+            "provider_fixture_id": row.get("provider_fixture_id"),
+            "league_id": row.get("league_id"),
+            "kickoff_at": row.get("kickoff_at"),
+            "adoption_reason": "discovered_in_play_without_prematch_snapshot",
+            "had_prematch_snapshot": False,
+            "observed": fields,
+            "retrieved_at": payload.get("retrieved_at"),
+        },
+        event_key=f"adopt-live|{row['lifecycle_id']}|{kickoff_ref}",
+    )
+    return row
+
+
+LIVE_ADOPTION_SKIP_STAGES = {
+    "PREMATCH_SNAPSHOT_SAVED",
+    "LIVE",
+    "INPLAY_OBSERVATION_RECORDED",
+    "FINAL_RESULT_PENDING",
+    "FINAL_RESULT_VERIFIED",
+    "PREDICTION_GRADED",
+    "HISTORICAL_RECORD_UPDATED",
+    "MODEL_EVALUATED",
+    "LEARNING_UPDATE_COMPLETED",
+}
+
+
+def adopt_live(sport: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+    """Adopt every eligible in-play fixture that has no live lifecycle yet.
+
+    Entry path 2 of the lifecycle: live discovery -> identity resolution ->
+    adoption -> LIVE observation -> LIVE prediction, with no dependency on a
+    pre-match snapshot, a manual command or a manual database insert. Resolved
+    identities are required; an unresolved fixture is left untouched and is
+    retried on the next cycle.
+    """
+    sports = [sport] if sport in ("football", "basketball") else ["football", "basketball"]
+    considered = adopted = already_tracked = unresolved = ineligible = 0
+    inplay_snapshots = 0
+    stage_failures: List[Dict[str, Any]] = []
+    budget = int(limit) if limit is not None else None
+
+    for scope in sports:
+        try:
+            candidates = _live_fixtures(scope)
+        except Exception as exc:
+            stage_failures.append(
+                {"sport": scope, "error_class": type(exc).__name__, "error": str(exc)[:300]}
+            )
+            continue
+        for payload in candidates:
+            if budget is not None and considered >= budget:
+                break
+            considered += 1
+            identity = _football_identity(payload) if scope == "football" else _basketball_identity(payload)
+            if identity is None:
+                unresolved += 1
+                continue
+            competitions = FOOTBALL_COMPETITIONS if scope == "football" else BASKETBALL_COMPETITIONS
+            if identity.get("league_id") not in competitions:
+                ineligible += 1
+                continue
+            try:
+                row = _persist_identity(identity)
+            except Exception as exc:
+                stage_failures.append(
+                    {
+                        "sport": scope,
+                        "provider_fixture_id": identity.get("provider_fixture_id"),
+                        "error_class": type(exc).__name__,
+                        "error": str(exc)[:300],
+                    }
+                )
+                continue
+            if not row.get("home_team_id") or not row.get("away_team_id"):
+                unresolved += 1
+                continue
+            if row.get("stage") in LIVE_ADOPTION_SKIP_STAGES:
+                already_tracked += 1
+                continue
+            try:
+                row = _adopt_live_fixture(row, payload)
+            except LifecycleTransitionError:
+                # Another worker advanced the row first; the next cycle continues.
+                continue
+            except Exception as exc:
+                _fail(row, exc, "live_adoption_error")
+                stage_failures.append(
+                    {
+                        "sport": scope,
+                        "lifecycle_id": row.get("lifecycle_id"),
+                        "error_class": type(exc).__name__,
+                        "error": str(exc)[:300],
+                    }
+                )
+                continue
+            adopted += 1
+            try:
+                if _inplay_snapshot(row, payload) is not None:
+                    inplay_snapshots += 1
+            except LifecycleTransitionError:
+                pass
+            except Exception as exc:
+                _fail(row, exc, "inplay_prediction_error")
+
+    return {
+        "stage": "adopt-live",
+        "sport": sport,
+        "considered": considered,
+        "adopted": adopted,
+        "already_tracked": already_tracked,
+        "unresolved": unresolved,
+        "ineligible": ineligible,
+        "inplay_snapshots": inplay_snapshots,
+        "stage_failures": stage_failures[:20],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Pre-match prediction
 # ---------------------------------------------------------------------------
 
@@ -1370,23 +1624,197 @@ def _observation_fields(sport: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     return fields
 
 
-def _inplay_snapshot(row: Dict[str, Any], payload: Dict[str, Any]) -> Optional[int]:
-    """Create a separate immutable in-play snapshot when the model supports it."""
-    if row["sport"] != "football":
-        # The basketball model has no in-play path; recording the limitation is
-        # preferable to inventing an unsupported in-play prediction.
+def _basketball_live_state(payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Extract a validated basketball in-play state from a provider payload.
+
+    Returns ``(state, None)`` or ``(None, reason)``. A missing quarter, clock or
+    score is an explicit refusal, never a default: the in-play model must not
+    guess how much of the game is left.
+    """
+    import basketball_model
+
+    status_block = payload.get("status") if isinstance(payload.get("status"), dict) else {}
+    status = get_status_short(payload, sport="basketball")
+    if status not in ("Q1", "Q2", "Q3", "Q4", "OT", "HT", "BT"):
+        return None, "status"
+
+    period = status_block.get("period")
+    if isinstance(period, bool) or not isinstance(period, int):
+        if status.startswith("Q") and status[1:].isdigit():
+            period = int(status[1:])
+        elif status == "OT":
+            period = basketball_model.REGULATION_PERIODS + 1
+        elif status in ("HT", "BT"):
+            period = 2
+        else:
+            period = None
+
+    clock_seconds = basketball_model.parse_clock_seconds(
+        status_block.get("timer")
+        or status_block.get("displayClock")
+        or status_block.get("clock")
+    )
+    if status in ("HT", "BT"):
+        # Halftime: the second half (two quarters) is still to be played.
+        period, clock_seconds = 2, 0
+    if clock_seconds is None:
+        return None, "without_clock"
+
+    timing = basketball_model.live_remaining(period, clock_seconds)
+    if timing is None:
+        return None, "invalid_period_clock"
+
+    scores = payload.get("scores") if isinstance(payload.get("scores"), dict) else {}
+    home_score = (scores.get("home") or {}).get("total")
+    away_score = (scores.get("away") or {}).get("total")
+    for value in (home_score, away_score):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None, "missing_score"
+
+    return {
+        "status": status,
+        "period": timing["period"],
+        "overtime": timing["overtime"],
+        "clock_seconds": timing["period_seconds_remaining"],
+        "remaining_seconds": timing["remaining_seconds"],
+        "home_score": home_score,
+        "away_score": away_score,
+        "kickoff_at": payload.get("date"),
+        "observed_at": payload.get("retrieved_at"),
+    }, None
+
+
+def _basketball_inplay_snapshot(
+    row: Dict[str, Any], payload: Dict[str, Any]
+) -> Optional[int]:
+    """Persist a genuine basketball LIVE prediction conditioned on game state."""
+    import basketball_model
+    import storage
+
+    live_state, reason = _basketball_live_state(payload)
+    if live_state is None:
         lstore.record_observation(
             lifecycle_id=row["lifecycle_id"],
             provider=row.get("provider") or "api_basketball",
             context="live",
             observation_timestamp=_now(),
             provider_status=get_status_short(payload, sport="basketball"),
-            observed_fields={"inplay_prediction": "unsupported_for_basketball_model"},
+            observed_fields={"inplay_prediction": f"unsupported_{reason}"},
             provenance={"provider": row.get("provider"), "supported": False},
             provider_fixture_id=row["provider_fixture_id"],
             observation_key=f"{row['lifecycle_id']}|inplay_unsupported|{_now()[:16]}",
         )
         return None
+
+    kickoff = live_state.get("kickoff_at") or row.get("kickoff_at")
+    live_state["kickoff_at"] = kickoff
+
+    home_stats = away_stats = None
+    if row.get("provider") == "espn_nba":
+        # Season scoring averages must be point-in-time: ESPN only publishes
+        # them as a game-by-game schedule, so they are derived from completed
+        # games strictly before this kickoff. Never borrow another provider's
+        # team namespace.
+        teams = payload.get("teams") or {}
+        home_stats = live_providers.espn_nba_team_scoring(
+            (teams.get("home") or {}).get("id"), row.get("season"), kickoff
+        )
+        away_stats = live_providers.espn_nba_team_scoring(
+            (teams.get("away") or {}).get("id"), row.get("season"), kickoff
+        )
+        min_games = int(getattr(config, "MIN_HISTORICAL_SAMPLE", 5))
+        if (
+            not isinstance(home_stats, dict)
+            or not isinstance(away_stats, dict)
+            or int(home_stats.get("games_played") or 0) < min_games
+            or int(away_stats.get("games_played") or 0) < min_games
+        ):
+            lstore.record_observation(
+                lifecycle_id=row["lifecycle_id"],
+                provider=row.get("provider"),
+                context="live",
+                observation_timestamp=_now(),
+                provider_status=live_state["status"],
+                observed_fields={
+                    "inplay_prediction": "unsupported_insufficient_prematch_scoring",
+                    "home_games": (home_stats or {}).get("games_played"),
+                    "away_games": (away_stats or {}).get("games_played"),
+                    "minimum": min_games,
+                },
+                provenance={"provider": row.get("provider"), "supported": False},
+                provider_fixture_id=row["provider_fixture_id"],
+                observation_key=f"{row['lifecycle_id']}|inplay_no_history|{_now()[:16]}",
+            )
+            return None
+
+    timestamp = _now()
+    prediction = basketball_model.predict_live_game(
+        payload,
+        live_state,
+        home_stats_override=home_stats,
+        away_stats_override=away_stats,
+        calibrator=_calibrator("basketball", row.get("league_id"), row.get("season"), timestamp),
+        prediction_timestamp=timestamp,
+    )
+    if not isinstance(prediction, dict) or prediction.get("insufficient_data"):
+        return None
+    if not prediction.get("is_live"):
+        # Never persist a pre-match view under a LIVE context.
+        return None
+
+    bucket = int(live_state["remaining_seconds"]) // (INPLAY_CYCLE_BUCKET_MINUTES * 60)
+    key = f"{_snapshot_key('basketball', row['provider_fixture_id'], 'LIVE', kickoff)}:{bucket}"
+    row = _persist_cycle_key(row, key)
+
+    snapshot_id = storage.save_prediction_snapshot(
+        fixture_id=int(row["provider_fixture_id"]),
+        prediction_timestamp=timestamp,
+        kickoff_at=kickoff,
+        sport="basketball",
+        league_id=row.get("league_id"),
+        season=row.get("season"),
+        canonical_home_id=row.get("home_team_id"),
+        canonical_away_id=row.get("away_team_id"),
+        home_team=prediction.get("home_team"),
+        away_team=prediction.get("away_team"),
+        prediction_context="LIVE",
+        model_version=prediction.get("model_version") or basketball_model.LIVE_MODEL_VERSION,
+        feature_version=prediction.get("feature_version") or basketball_model.LIVE_FEATURE_VERSION,
+        data_cutoff_timestamp=prediction.get("data_cutoff_timestamp") or timestamp,
+        markets=prediction.get("markets"),
+        confidence=prediction.get("confidence"),
+        quality_gate=prediction.get("quality_gate"),
+        prediction_record=prediction,
+        idempotency_key=key,
+        lifecycle_id=row["lifecycle_id"],
+        model_inputs=prediction.get("model_inputs"),
+    )
+    lstore.record_event(
+        "prediction_generated",
+        sport="basketball",
+        lifecycle_id=row["lifecycle_id"],
+        provider=row.get("provider"),
+        stage=row.get("stage"),
+        outcome="LIVE",
+        detail={
+            "snapshot_id": snapshot_id,
+            "idempotency_key": key,
+            "period": live_state["period"],
+            "overtime": live_state["overtime"],
+            "remaining_seconds": live_state["remaining_seconds"],
+            "score": {"home": live_state["home_score"], "away": live_state["away_score"]},
+            "model_version": prediction.get("model_version"),
+            "feature_version": prediction.get("feature_version"),
+        },
+        event_key=f"prediction|{row['lifecycle_id']}|LIVE|{kickoff}|{bucket}",
+    )
+    return snapshot_id
+
+
+def _inplay_snapshot(row: Dict[str, Any], payload: Dict[str, Any]) -> Optional[int]:
+    """Create a separate immutable in-play snapshot when the model supports it."""
+    if row["sport"] == "basketball":
+        return _basketball_inplay_snapshot(row, payload)
 
     import main as app_main
     import storage
@@ -1553,6 +1981,18 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
                 pass
 
     return {"stage": "live", "considered": len(rows), "live_observations": observed, "inplay_snapshots": inplay_snapshots}
+
+
+def live_stage(limit: Optional[int] = None) -> Dict[str, Any]:
+    """The autonomous live stage: adopt untracked in-play fixtures, then monitor.
+
+    Adoption runs first so a match discovered only after kickoff can produce
+    its LIVE prediction in the same execution, then continue through monitor,
+    result verification and grading like any other tracked fixture.
+    """
+    adoption = adopt_live(limit=limit)
+    monitored = monitor(limit=limit)
+    return {**monitored, "adoption": adoption}
 
 
 # ---------------------------------------------------------------------------

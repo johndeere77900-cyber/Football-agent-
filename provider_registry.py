@@ -251,8 +251,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "Game ids and team ids are ESPN-native and are never reused as API-Basketball ids.",
             "Season scoring averages are derived from completed team-schedule games before kickoff.",
             "Live observations supply quarter, clock and score from the scoreboard only.",
-            "The basketball model has no in-play prediction path, so a live game yields",
-            "an in-play observation without a LIVE prediction snapshot.",
+            "In-play predictions condition point-in-time pre-match scoring on that",
+            "quarter, clock and score; no possession or live team statistics are supplied.",
         ],
     ),
     # -------------------------------------------------- historical-only sources

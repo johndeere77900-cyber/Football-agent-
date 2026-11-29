@@ -2,6 +2,8 @@
 
 import datetime as dt
 
+import pytest
+
 import lifecycle_storage as lstore
 import live_lifecycle
 import live_providers
@@ -944,3 +946,349 @@ def test_inplay_snapshot_refuses_clockless_live_payload(monkeypatch):
     observations = lstore.get_observations(row["lifecycle_id"])
     assert observations
     assert observations[0]["observed_fields"]["inplay_prediction"] == "unsupported_without_match_clock"
+
+
+# ---------------------------------------------------------------------------
+# Autonomous adoption of already-in-play fixtures
+# ---------------------------------------------------------------------------
+
+def _resolve_test_identity(name, provider, provider_id, league_id=None, sport="football"):
+    return str(name).lower().replace(" ", "-")
+
+
+def test_in_play_football_fixture_is_adopted_without_prematch_snapshot(monkeypatch):
+    """A fixture discovered after kickoff enters at LIVE with no PRE_MATCH view."""
+    payload = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    monkeypatch.setattr(
+        live_lifecycle, "_live_fixtures", lambda sport: [payload] if sport == "football" else []
+    )
+    monkeypatch.setattr(team_identity, "resolve_canonical_team_id", _resolve_test_identity)
+    generated = []
+    monkeypatch.setattr(
+        live_lifecycle,
+        "_inplay_snapshot",
+        lambda row, payload: generated.append((row["lifecycle_id"], row["stage"])),
+    )
+
+    result = live_lifecycle.adopt_live(sport="football")
+
+    assert result["adopted"] == 1
+    row = lstore.get_lifecycle_by_fixture("football", "espn_soccer:401931997")
+    assert row is not None
+    assert row["stage"] == "LIVE"
+    assert row["home_team_id"] and row["away_team_id"]
+    assert row["kickoff_at"].startswith("2026-11-29")
+    assert generated == [(row["lifecycle_id"], "LIVE")]
+
+    observations = lstore.get_observations(row["lifecycle_id"])
+    adoptions = [o for o in observations if o["lifecycle_context"] == "live_adoption"]
+    assert len(adoptions) == 1
+    assert adoptions[0]["observed_fields"]["score"] == {"home": 2, "away": 1}
+    assert adoptions[0]["observed_fields"]["clock"] == 89
+    events = lstore.get_events(lifecycle_id=row["lifecycle_id"], event_type="fixture_adopted_live")
+    assert len(events) == 1
+    assert events[0]["detail"]["had_prematch_snapshot"] is False
+
+    # The PRE_MATCH stages were never entered, so no PRE_MATCH snapshot exists.
+    snapshots = storage.get_prediction_snapshots(fixture_id=401931997, sport="football")
+    assert all((s.get("prediction_context") or "PRE_MATCH") != "PRE_MATCH" for s in snapshots)
+
+
+def test_repeated_adoption_is_idempotent(monkeypatch):
+    payload = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    monkeypatch.setattr(
+        live_lifecycle, "_live_fixtures", lambda sport: [payload] if sport == "football" else []
+    )
+    monkeypatch.setattr(team_identity, "resolve_canonical_team_id", _resolve_test_identity)
+    monkeypatch.setattr(live_lifecycle, "_inplay_snapshot", lambda row, payload: None)
+
+    assert live_lifecycle.adopt_live(sport="football")["adopted"] == 1
+    row = lstore.get_lifecycle_by_fixture("football", "espn_soccer:401931997")
+    observation_count = len(lstore.get_observations(row["lifecycle_id"]))
+
+    second = live_lifecycle.adopt_live(sport="football")
+    assert second["adopted"] == 0
+    assert second["already_tracked"] == 1
+    again = lstore.get_lifecycle_by_fixture("football", "espn_soccer:401931997")
+    assert again["lifecycle_id"] == row["lifecycle_id"]
+    assert len(lstore.get_observations(row["lifecycle_id"])) == observation_count
+    assert len(
+        lstore.get_events(lifecycle_id=row["lifecycle_id"], event_type="fixture_adopted_live")
+    ) == 1
+
+
+def test_unresolved_identity_is_never_adopted(monkeypatch):
+    payload = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    monkeypatch.setattr(
+        live_lifecycle, "_live_fixtures", lambda sport: [payload] if sport == "football" else []
+    )
+    monkeypatch.setattr(team_identity, "resolve_canonical_team_id", lambda *a, **k: None)
+    monkeypatch.setattr(
+        live_lifecycle,
+        "_inplay_snapshot",
+        lambda row, payload: (_ for _ in ()).throw(AssertionError("no prediction")),
+    )
+
+    result = live_lifecycle.adopt_live(sport="football")
+
+    assert result["adopted"] == 0
+    assert result["unresolved"] == 1
+    row = lstore.get_lifecycle_by_fixture("football", "espn_soccer:401931997")
+    assert row["stage"] == "DISCOVERED"
+    assert not row["home_team_id"]
+    assert lstore.get_observations(row["lifecycle_id"]) == []
+
+
+def test_adoption_refuses_a_payload_that_is_not_in_play():
+    payload = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    payload["fixture"]["status"]["short"] = "FT"
+    row = _seed(stage="TRACKED")
+
+    with pytest.raises(live_lifecycle.LifecycleTransitionError):
+        live_lifecycle._adopt_live_fixture(row, payload)
+    assert lstore.get_lifecycle(row["lifecycle_id"])["stage"] == "TRACKED"
+
+
+def test_live_discovery_only_returns_configured_in_play_fixtures(monkeypatch):
+    live_event = _espn_soccer_live_event()
+    finished = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    finished["fixture"]["status"]["short"] = "FT"
+    other_league = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    other_league["league"]["id"] = 99999
+    monkeypatch.setattr(
+        live_providers,
+        "espn_soccer_fixtures",
+        lambda day, league_ids=None: [
+            live_providers._espn_event_to_fixture(live_event, 39),
+            finished,
+            other_league,
+        ],
+    )
+    monkeypatch.setattr(live_lifecycle, "_live_index", lambda sport, provider: {})
+
+    fixtures = live_lifecycle._live_fixtures("football")
+
+    assert [f["fixture"]["id"] for f in fixtures] == [401931997]
+
+
+# ---------------------------------------------------------------------------
+# Basketball in-play model
+# ---------------------------------------------------------------------------
+
+def _prematch_basketball_contract(home=112.0, away=110.0):
+    return {
+        "insufficient_data": False,
+        "is_live": False,
+        "markets": {"expected_points": {"home": home, "away": away}},
+        "model_inputs": {"historical_sample_count": {"home": 20, "away": 20}},
+        "prediction_timestamp": "2026-11-29T01:30Z",
+        "data_cutoff_timestamp": "2026-11-29T01:30Z",
+    }
+
+
+def _basketball_live_state(game, **overrides):
+    import basketball_model
+
+    state = {
+        "status": game["status"]["short"],
+        "period": game["status"]["period"],
+        "clock_seconds": basketball_model.parse_clock_seconds(game["status"]["timer"]),
+        "home_score": game["scores"]["home"]["total"],
+        "away_score": game["scores"]["away"]["total"],
+        "kickoff_at": game["date"],
+        "observed_at": game["retrieved_at"],
+    }
+    state.update(overrides)
+    return state
+
+
+def test_basketball_live_model_conditions_on_current_score_and_clock():
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    state = _basketball_live_state(game)
+
+    pred = basketball_model.predict_live_game(
+        game, state, pre_match_prediction=_prematch_basketball_contract()
+    )
+
+    assert pred["is_live"] is True
+    assert pred["prediction_context"] == "LIVE"
+    assert pred["model_version"] == basketball_model.LIVE_MODEL_VERSION
+    assert pred["feature_version"] == basketball_model.LIVE_FEATURE_VERSION
+    ml = pred["markets"]["moneyline"]
+    assert abs(ml["home_win"] + ml["away_win"] - 1.0) < 1e-9
+    assert 0.0 < ml["home_win"] < 1.0
+    points = pred["markets"]["expected_points"]
+    assert points["home"] >= 73
+    assert points["away"] >= 60
+    # A 13-point lead with ~18 minutes remaining must favour the leading team.
+    assert ml["home_win"] > 0.5
+    assert pred["markets"]["total_points"]["expected_total"] > 133
+    inputs = pred["model_inputs"]
+    assert inputs["live_state"]["remaining_seconds"] == 720 + 377
+    assert inputs["live_state"]["overtime"] is False
+    assert inputs["live_state"]["score_differential"] == 13
+    assert inputs["data_cutoff_timestamp"] == "2026-11-29T01:30Z"
+    assert inputs["input_completeness"] == 1.0
+    assert inputs["provenance"]["provider"] == "espn_nba"
+
+
+def test_basketball_live_model_is_monotonic_in_the_score():
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    prematch = _prematch_basketball_contract()
+    leading = basketball_model.predict_live_game(
+        game, _basketball_live_state(game), pre_match_prediction=prematch
+    )
+    trailing = basketball_model.predict_live_game(
+        game,
+        _basketball_live_state(game, home_score=50, away_score=90),
+        pre_match_prediction=prematch,
+    )
+
+    assert leading["markets"]["moneyline"]["home_win"] > trailing["markets"]["moneyline"]["home_win"]
+    assert trailing["markets"]["moneyline"]["away_win"] > 0.5
+
+
+def test_basketball_live_model_handles_overtime_and_rejects_invalid_state():
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    prematch = _prematch_basketball_contract()
+
+    overtime = basketball_model.predict_live_game(
+        game,
+        _basketball_live_state(
+            game, status="OT", period=5, clock_seconds=180, home_score=100, away_score=100
+        ),
+        pre_match_prediction=prematch,
+    )
+    assert overtime["model_inputs"]["live_state"]["overtime"] is True
+    assert overtime["model_inputs"]["live_state"]["remaining_seconds"] == 180
+    assert 0.0 < overtime["markets"]["moneyline"]["home_win"] < 1.0
+
+    invalid_states = [
+        {"period": 3, "clock_seconds": 800},
+        {"period": 0, "clock_seconds": 100},
+        {"period": 4, "clock_seconds": 0},
+        {"status": "FT"},
+        {"home_score": None},
+        {"home_score": -1},
+        {"clock_seconds": None},
+    ]
+    for overrides in invalid_states:
+        with pytest.raises(ValueError):
+            basketball_model.predict_live_game(
+                game,
+                _basketball_live_state(game, **overrides),
+                pre_match_prediction=prematch,
+            )
+
+
+def test_basketball_live_model_refuses_without_prematch_expectations():
+    import basketball_model
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    result = basketball_model.predict_live_game(
+        game,
+        _basketball_live_state(game),
+        pre_match_prediction={
+            "insufficient_data": True,
+            "reason": "missing scoring statistics",
+            "markets": {},
+        },
+    )
+    assert result["is_live"] is False
+    assert result["insufficient_data"] is True
+    assert "missing scoring statistics" in result["reason"]
+
+
+def test_basketball_in_play_snapshot_persists_live_prediction_idempotently(monkeypatch):
+    import basketball_model
+
+    payload = live_providers._espn_nba_game(_espn_nba_live_event())
+    row = _seed(
+        lifecycle_id="basketball:espn_nba:401910050",
+        canonical_fixture_key="espn_nba:401910050",
+        provider="espn_nba",
+        provider_fixture_id="401910050",
+        sport="basketball",
+        league_id=12,
+        season=2027,
+        stage="LIVE",
+        kickoff_at=payload["date"],
+    )
+    captured = {}
+
+    def fake_predict_live(game, live_state, **kwargs):
+        captured["live_state"] = live_state
+        return {
+            "is_live": True,
+            "insufficient_data": False,
+            "prediction_context": "LIVE",
+            "home_team": "Home Five",
+            "away_team": "Away Six",
+            "markets": {
+                "moneyline": {"home_win": 0.72, "away_win": 0.28},
+                "total_points": {
+                    "line": 224.5,
+                    "expected_total": 231.0,
+                    "over": 0.6,
+                    "under": 0.4,
+                },
+            },
+            "confidence": {"label": "Moderate"},
+            "quality_gate": "PASS",
+            "model_version": basketball_model.LIVE_MODEL_VERSION,
+            "feature_version": basketball_model.LIVE_FEATURE_VERSION,
+            "data_cutoff_timestamp": payload["retrieved_at"],
+            "model_inputs": {"live_state": live_state},
+        }
+
+    monkeypatch.setattr(basketball_model, "predict_live_game", fake_predict_live)
+    monkeypatch.setattr(live_lifecycle, "_calibrator", lambda *a, **k: None)
+    monkeypatch.setattr(
+        live_providers,
+        "espn_nba_team_scoring",
+        lambda *a, **k: {"points": {"for": {"average": {"all": 112.0}}, "against": {"average": {"all": 110.0}}}, "matches": 20, "games_played": 20},
+    )
+
+    snapshot_id = live_lifecycle._inplay_snapshot(row, payload)
+    again = live_lifecycle._inplay_snapshot(row, payload)
+
+    assert isinstance(snapshot_id, int)
+    assert again == snapshot_id
+    assert captured["live_state"]["period"] == 3
+    assert captured["live_state"]["remaining_seconds"] == 720 + 377
+    snapshots = storage.get_prediction_snapshots(fixture_id=401910050, sport="basketball")
+    live = [s for s in snapshots if s.get("prediction_context") == "LIVE"]
+    assert len(live) == 1
+    assert live[0]["lifecycle_id"] == row["lifecycle_id"]
+    assert live[0]["idempotency_key"]
+    assert live[0]["model_inputs"]["live_state"]["period"] == 3
+
+
+def test_basketball_in_play_snapshot_refuses_clockless_live_payload(monkeypatch):
+    payload = live_providers._espn_nba_game(_espn_nba_live_event())
+    payload["status"]["timer"] = None
+    payload["status"]["displayClock"] = None
+    row = _seed(
+        lifecycle_id="basketball:espn_nba:401910051",
+        canonical_fixture_key="espn_nba:401910051",
+        provider="espn_nba",
+        provider_fixture_id="401910051",
+        sport="basketball",
+        league_id=12,
+        season=2027,
+        stage="LIVE",
+        kickoff_at=payload["date"],
+    )
+    assert live_lifecycle._inplay_snapshot(row, payload) is None
+    observations = lstore.get_observations(row["lifecycle_id"])
+    assert observations
+    assert (
+        observations[0]["observed_fields"]["inplay_prediction"]
+        == "unsupported_without_clock"
+    )
