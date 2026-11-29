@@ -2185,11 +2185,42 @@ def save_prediction_snapshot(
         conn.close()
 
 
+_SNAPSHOT_CYCLE_COLUMNS = ("idempotency_key", "lifecycle_id", "model_inputs_json")
+
+
+def _prediction_snapshot_cycle_columns(conn, db_type):
+    """Cycle columns actually present on ``prediction_snapshots``.
+
+    They are added by ``lifecycle_storage.ensure_schema()``, so an older
+    database (or a snapshot written before the lifecycle existed) can still be
+    read without assuming them.
+    """
+    if db_type == "postgres":
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'prediction_snapshots'
+                  AND column_name = ANY(%s)
+                """,
+                (list(_SNAPSHOT_CYCLE_COLUMNS),),
+            )
+            present = {row[0] for row in cur.fetchall()}
+    else:
+        present = {
+            row[1] for row in conn.execute("PRAGMA table_info(prediction_snapshots)").fetchall()
+        } & set(_SNAPSHOT_CYCLE_COLUMNS)
+    return [column for column in _SNAPSHOT_CYCLE_COLUMNS if column in present]
+
+
 def get_prediction_snapshots(fixture_id=None, sport=None, limit=100):
     """
     Retrieve prediction snapshots (read-only, newest first).
 
-    Allows filtering by fixture_id and/or sport.
+    Allows filtering by fixture_id and/or sport. The persisted cycle identity
+    (idempotency key and lifecycle link) and the exact model inputs supplied to
+    the model are returned when the stored schema carries them.
     """
     limit = _validate_positive_int(limit, "limit")
     fixture_id = _validate_optional_positive_int(fixture_id, "fixture_id")
@@ -2212,6 +2243,9 @@ def get_prediction_snapshots(fixture_id=None, sport=None, limit=100):
     conn, db_type = _connect()
 
     try:
+        cycle_columns = _prediction_snapshot_cycle_columns(conn, db_type)
+        extra_sql = "".join(f", {column}" for column in cycle_columns)
+
         if db_type == "postgres":
             query = f"""
                 SELECT id, fixture_id, prediction_timestamp, kickoff_at, sport,
@@ -2220,7 +2254,7 @@ def get_prediction_snapshots(fixture_id=None, sport=None, limit=100):
                        feature_version, calibration_version, data_cutoff_timestamp,
                        markets_json, features_json, confidence_json, quality_gate,
                        reason_codes_json, odds_comparison_json, edge, ev,
-                       uncertainty_state, created_at
+                       uncertainty_state, created_at{extra_sql}
                 FROM prediction_snapshots
                 {where_str}
                 ORDER BY prediction_timestamp DESC, id DESC
@@ -2238,7 +2272,7 @@ def get_prediction_snapshots(fixture_id=None, sport=None, limit=100):
                        feature_version, calibration_version, data_cutoff_timestamp,
                        markets_json, features_json, confidence_json, quality_gate,
                        reason_codes_json, odds_comparison_json, edge, ev,
-                       uncertainty_state, created_at
+                       uncertainty_state, created_at{extra_sql}
                 FROM prediction_snapshots
                 {q_sqlite}
                 ORDER BY prediction_timestamp DESC, id DESC
@@ -2248,7 +2282,7 @@ def get_prediction_snapshots(fixture_id=None, sport=None, limit=100):
 
         snapshots = []
         for row in rows:
-            snapshots.append({
+            snapshot = {
                 "id": row[0],
                 "fixture_id": row[1],
                 "prediction_timestamp": row[2],
@@ -2275,7 +2309,15 @@ def get_prediction_snapshots(fixture_id=None, sport=None, limit=100):
                 "ev": row[23],
                 "uncertainty_state": row[24],
                 "created_at": row[25],
-            })
+            }
+            # Cycle identity and the exact model inputs, when the stored row has
+            # them: retrieval never reconstructs or approximates model inputs.
+            for offset, column in enumerate(cycle_columns):
+                value = row[26 + offset]
+                snapshot["model_inputs" if column == "model_inputs_json" else column] = (
+                    _json_loads(value) if column == "model_inputs_json" else value
+                )
+            snapshots.append(snapshot)
 
         return snapshots
 
