@@ -38,6 +38,7 @@ import time_utils
 from historical_match_policy import (
     BASKETBALL_FINISHED_STATUSES,
     FOOTBALL_FINISHED_STATUSES,
+    is_live_match,
     get_basketball_match_points,
     get_football_match_goals,
     get_regulation_goals,
@@ -84,6 +85,10 @@ LEGAL_TRANSITIONS: Dict[str, set] = {
 
 FOOTBALL_COMPETITIONS = list(getattr(config, "ALLOWED_LEAGUE_IDS", [39, 140, 135, 78, 61, 2, 3, 5, 1, 4, 88, 94]))
 BASKETBALL_COMPETITIONS = list(getattr(config, "ALLOWED_BASKETBALL_LEAGUE_IDS", [12]))
+
+# Providers with no bulk live endpoint: each tracked fixture is polled through
+# its own scoreboard namespace.
+ESPN_LIVE_PROVIDERS = {"espn_soccer", "espn_nba"}
 
 DISCOVERY_HORIZON_DAYS = 14
 GRADING_RULES_VERSION = "phase2.market_grading.v1"
@@ -1386,6 +1391,29 @@ def _inplay_snapshot(row: Dict[str, Any], payload: Dict[str, Any]) -> Optional[i
     import main as app_main
     import storage
 
+    status_block = (payload.get("fixture") or {}).get("status") or {}
+    status_short = str(status_block.get("short") or "")
+    elapsed = status_block.get("elapsed")
+    if status_short in ("", "NS") or get_status_short(payload, sport="football") not in (
+        "1H", "HT", "2H", "ET", "BT", "P", "SUSP", "INT", "LIVE",
+    ):
+        return None
+    if status_short != "HT" and elapsed is None:
+        # Without a match clock the live model would assume the full 90 minutes
+        # remain, which would label a pre-match view as an in-play prediction.
+        lstore.record_observation(
+            lifecycle_id=row["lifecycle_id"],
+            provider=row.get("provider") or "live_provider",
+            context="live",
+            observation_timestamp=_now(),
+            provider_status=status_short,
+            observed_fields={"inplay_prediction": "unsupported_without_match_clock"},
+            provenance={"provider": row.get("provider"), "supported": False},
+            provider_fixture_id=row["provider_fixture_id"],
+            observation_key=f"{row['lifecycle_id']}|inplay_no_clock|{_now()[:16]}",
+        )
+        return None
+
     kickoff = ((payload.get("fixture") or {}).get("date")) or row.get("kickoff_at")
     league_avg = float(
         getattr(config, "LEAGUE_AVG_GOALS", {}).get(row.get("league_id"), getattr(config, "LEAGUE_AVG_GOALS_FALLBACK", 1.35))
@@ -1393,8 +1421,10 @@ def _inplay_snapshot(row: Dict[str, Any], payload: Dict[str, Any]) -> Optional[i
     prediction = app_main.predict_fixture(payload, league_avg, provider_meta={"provider": row.get("provider")})
     if not isinstance(prediction, dict) or prediction.get("insufficient_data"):
         return None
+    if not prediction.get("is_live"):
+        # Never persist a pre-match view under a LIVE context.
+        return None
 
-    elapsed = ((payload.get("fixture") or {}).get("status") or {}).get("elapsed") or 0
     try:
         bucket = int(elapsed) // INPLAY_CYCLE_BUCKET_MINUTES
     except (TypeError, ValueError):
@@ -1441,6 +1471,19 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
         # ids are not portable between providers.
         live_provider, _reason = _provider_eligible(row, "live", "score")
         payload = _live_index(sport, live_provider).get(str(row["provider_fixture_id"])) if live_provider else None
+        if payload is None and live_provider in ESPN_LIVE_PROVIDERS:
+            # ESPN publishes in-play state on the same per-fixture scoreboard
+            # that discovery and final results use; it has no bulk live
+            # endpoint, so poll only the tracked fixture id.
+            payload = _fetch_result(
+                sport,
+                live_provider,
+                int(row["provider_fixture_id"]),
+                row.get("league_id"),
+                row.get("kickoff_at"),
+            )
+        if payload is not None and not is_live_match(payload, sport=sport):
+            payload = None
 
         if payload is not None:
             status = get_status_short(payload, sport=sport)

@@ -64,6 +64,9 @@ FOOTBALL_LIVE_STATUSES = {
     "P",
     "SUSP",
     "INT",
+    # Providers that publish an in-play state without a period still mean the
+    # match is under way; treating it as pre-match would mislabel the output.
+    "LIVE",
 }
 
 BASKETBALL_FINISHED_STATUSES = {

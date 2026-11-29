@@ -145,9 +145,10 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         capabilities={
             "discovery": VERIFIED,
             "prematch": VERIFIED,
-            "live": UNVERIFIED,
-            # live_providers.espn_soccer_fixture() reads status and score from the
-            # scoreboard, which is the same event namespace as discovery.
+            "live": VERIFIED,
+            # live_providers.espn_soccer_fixture() reads period, elapsed minute,
+            # status and score from the scoreboard, in the same event namespace
+            # as discovery. Verified against a real in-play scoreboard payload.
             "final_result": VERIFIED,
         },
         fields=["fixtures", "status", "score", "statistics"],
@@ -160,8 +161,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         limitations=[
             "Existing parser extracts possession, shots, shots on target, corners and cards.",
             "xG is not established by the existing parser.",
-            "Final results are verified from the scoreboard status and score only; in-play",
-            "clock/event polling is not implemented, so live capability stays unverified.",
+            "Live observations come from the scoreboard only: period, elapsed minute,",
+            "status and score. There is no in-play event timeline or live statistics feed.",
         ],
     ),
     "fotmob": _entry(
@@ -231,13 +232,12 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         },
         capabilities={
             # live_providers.espn_nba_games/espn_nba_game map the scoreboard into
-            # the API-Basketball game shape, and espn_nba_team_scoring derives the
-            # season scoring averages basketball_model requires from the team
-            # schedule. In-play polling is still not implemented, so live stays
-            # unverified and is never routed.
+            # the API-Basketball game shape, including the live quarter, clock and
+            # score; espn_nba_team_scoring derives the season scoring averages
+            # basketball_model requires from the team schedule.
             "discovery": VERIFIED,
             "prematch": VERIFIED,
-            "live": UNVERIFIED,
+            "live": VERIFIED,
             "final_result": VERIFIED,
         },
         fields=["fixtures", "status", "score", "statistics"],
@@ -250,7 +250,9 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         limitations=[
             "Game ids and team ids are ESPN-native and are never reused as API-Basketball ids.",
             "Season scoring averages are derived from completed team-schedule games before kickoff.",
-            "In-play clock and score polling is not implemented, so live capability stays unverified.",
+            "Live observations supply quarter, clock and score from the scoreboard only.",
+            "The basketball model has no in-play prediction path, so a live game yields",
+            "an in-play observation without a LIVE prediction snapshot.",
         ],
     ),
     # -------------------------------------------------- historical-only sources

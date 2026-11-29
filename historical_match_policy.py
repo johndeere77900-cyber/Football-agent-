@@ -8,7 +8,7 @@ and score parsing (regular goals vs extra time vs penalty shootouts).
 from typing import Any, Dict, Optional, Tuple
 
 FOOTBALL_FINISHED_STATUSES = {"FT", "AET", "PEN"}
-FOOTBALL_LIVE_STATUSES = {"1H", "2H", "HT", "ET", "BT", "P", "SUSP", "INT"}
+FOOTBALL_LIVE_STATUSES = {"1H", "2H", "HT", "ET", "BT", "P", "SUSP", "INT", "LIVE"}
 FOOTBALL_POSTPONED_CANC_STATUSES = {"PST", "CANC", "ABD", "AWD", "WO"}
 
 BASKETBALL_FINISHED_STATUSES = {"FT", "AOT"}

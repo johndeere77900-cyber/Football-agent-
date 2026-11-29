@@ -253,18 +253,18 @@ def test_registry_only_advertises_wired_capabilities():
     assert provider_registry.supports("espn_soccer", "discovery", "fixtures", 39)
     assert provider_registry.supports("espn_soccer", "prematch", "statistics", 39)
     assert provider_registry.supports("espn_soccer", "final_result", "score", 39)
-    assert not provider_registry.supports("espn_soccer", "live", "score", 39)
+    assert provider_registry.supports("espn_soccer", "live", "score", 39)
 
     assert provider_registry.supports("fotmob", "discovery", "fixtures", 39)
     assert provider_registry.supports("fotmob", "final_result", "score", 39)
     assert not provider_registry.supports("fotmob", "live", "score", 39)
 
-    # ESPN NBA is wired for discovery, pre-match data and final results; in-play
-    # polling is still unimplemented, so live must never be routed.
+    # ESPN NBA is wired for discovery, pre-match data, live scoreboard polling
+    # and final results.
     assert provider_registry.supports("espn_nba", "discovery", "fixtures", 12)
     assert provider_registry.supports("espn_nba", "prematch", "statistics", 12)
     assert provider_registry.supports("espn_nba", "final_result", "score", 12)
-    assert not provider_registry.supports("espn_nba", "live", "score", 12)
+    assert provider_registry.supports("espn_nba", "live", "score", 12)
     assert not provider_registry.supports("football_data_csv", "final_result", "score", 39)
 
 
@@ -779,3 +779,168 @@ def test_telegram_scope_passes_local_date_to_prematch(monkeypatch):
     assert captured["date_str"] == day
     assert captured["sport"] == "football"
     assert captured["league_id"] is None
+
+
+def _espn_soccer_live_event():
+    """A scoreboard event shaped exactly like ESPN's in-play soccer payload."""
+    return {
+        "id": "401931997",
+        "date": "2026-11-29T01:00Z",
+        "status": {
+            "displayClock": "89'",
+            "period": 2,
+            "type": {
+                "name": "STATUS_SECOND_HALF",
+                "state": "in",
+                "completed": False,
+                "description": "Second Half",
+                "detail": "89'",
+            },
+        },
+        "season": {"year": 2026},
+        "competitions": [
+            {
+                "competitors": [
+                    {"homeAway": "home", "score": "2", "team": {"id": "1", "displayName": "Home FC"}},
+                    {"homeAway": "away", "score": "1", "team": {"id": "2", "displayName": "Away FC"}},
+                ]
+            }
+        ],
+    }
+
+
+def _espn_nba_live_event():
+    return {
+        "id": "401910050",
+        "date": "2026-11-29T01:30Z",
+        "season": {"year": 2027, "type": 2},
+        "competitions": [
+            {
+                "status": {
+                    "displayClock": "6:17",
+                    "period": 3,
+                    "type": {"name": "STATUS_IN_PROGRESS", "state": "in", "detail": "6:17 - 3rd Quarter"},
+                },
+                "competitors": [
+                    {
+                        "homeAway": "home",
+                        "score": "73",
+                        "team": {"id": "5", "displayName": "Home Five"},
+                    },
+                    {
+                        "homeAway": "away",
+                        "score": "60",
+                        "team": {"id": "6", "displayName": "Away Six"},
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def test_espn_soccer_in_play_payload_maps_to_canonical_live_state(monkeypatch):
+    """In-play ESPN soccer carries a period and minute; it must not be called NS."""
+    import historical_match_policy
+    import main as app_main
+
+    parsed = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    assert parsed["fixture"]["status"]["short"] == "2H"
+    assert parsed["fixture"]["status"]["elapsed"] == 89
+    assert parsed["goals"] == {"home": 2, "away": 1}
+    assert parsed["retrieved_at"]
+    assert historical_match_policy.is_live_match(parsed, sport="football")
+    # A provider that only reports a generic in-play state must still count as
+    # live, never as pre-match.
+    assert "LIVE" in app_main.FOOTBALL_LIVE_STATUSES
+    assert historical_match_policy.is_live_match(
+        {"fixture": {"status": {"short": "LIVE"}}}, sport="football"
+    )
+
+
+def test_espn_nba_live_payload_exposes_quarter_clock_and_score():
+    import historical_match_policy
+
+    game = live_providers._espn_nba_game(_espn_nba_live_event())
+    assert game["status"]["short"] == "Q3"
+    assert game["status"]["period"] == 3
+    assert game["status"]["timer"] == "6:17"
+    assert game["scores"] == {"home": {"total": 73}, "away": {"total": 60}}
+    assert game["retrieved_at"]
+    assert historical_match_policy.is_live_match(game, sport="basketball")
+
+
+def test_monitor_polls_espn_fixture_when_provider_has_no_bulk_live_endpoint(monkeypatch):
+    """A tracked ESPN fixture must be polled per id; only in-play payloads count."""
+    row = _seed(
+        lifecycle_id="football:espn_soccer:401931997",
+        canonical_fixture_key="espn_soccer:401931997",
+        provider="espn_soccer",
+        provider_fixture_id="401931997",
+        stage="PREMATCH_SNAPSHOT_SAVED",
+        kickoff_at=_iso(-1),
+    )
+    _save_snapshot(row)
+    live_payload = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
+    monkeypatch.setattr(live_lifecycle, "_live_index", lambda sport, provider: {})
+    monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *a, **k: dict(live_payload))
+    inplay = []
+    monkeypatch.setattr(
+        live_lifecycle,
+        "_inplay_snapshot",
+        lambda r, p: inplay.append((r["lifecycle_id"], p["fixture"]["status"]["short"])),
+    )
+
+    result = live_lifecycle.monitor()
+    assert result["live_observations"] == 1
+    updated = lstore.get_lifecycle(row["lifecycle_id"])
+    assert updated["stage"] == "INPLAY_OBSERVATION_RECORDED"
+    assert inplay == [(row["lifecycle_id"], "2H")]
+    observations = lstore.get_observations(row["lifecycle_id"])
+    assert observations and observations[0]["provider_status"] == "2H"
+
+
+def test_monitor_does_not_record_finished_payload_as_live(monkeypatch):
+    row = _seed(
+        lifecycle_id="football:espn_soccer:401931998",
+        canonical_fixture_key="espn_soccer:401931998",
+        provider="espn_soccer",
+        provider_fixture_id="401931998",
+        stage="PREMATCH_SNAPSHOT_SAVED",
+        kickoff_at=_iso(-4),
+    )
+    _save_snapshot(row)
+    monkeypatch.setattr(live_lifecycle, "_live_index", lambda sport, provider: {})
+    monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *a, **k: _finished_payload())
+    monkeypatch.setattr(live_lifecycle, "_inplay_snapshot", lambda r, p: (_ for _ in ()).throw(AssertionError("no snapshot")))
+
+    live_lifecycle.monitor()
+    assert lstore.get_observations(row["lifecycle_id"]) == []
+    assert lstore.get_lifecycle(row["lifecycle_id"])["stage"] == "FINAL_RESULT_PENDING"
+
+
+def test_inplay_snapshot_refuses_clockless_live_payload(monkeypatch):
+    """A live status without a match clock must not be turned into a prediction."""
+    row = _seed(
+        lifecycle_id="football:espn_soccer:401931999",
+        canonical_fixture_key="espn_soccer:401931999",
+        provider="espn_soccer",
+        provider_fixture_id="401931999",
+        stage="INPLAY_OBSERVATION_RECORDED",
+        kickoff_at=_iso(-1),
+    )
+    calls = []
+    import main as app_main
+
+    monkeypatch.setattr(app_main, "predict_fixture", lambda *a, **k: calls.append(a) or {"markets": {}})
+    payload = {
+        "fixture": {"id": 401931999, "date": row["kickoff_at"], "status": {"short": "LIVE", "elapsed": None}},
+        "league": {"id": 39, "season": 2026},
+        "teams": {"home": {"id": 1, "name": "A"}, "away": {"id": 2, "name": "B"}},
+        "goals": {"home": 0, "away": 0},
+    }
+
+    assert live_lifecycle._inplay_snapshot(row, payload) is None
+    assert calls == []
+    observations = lstore.get_observations(row["lifecycle_id"])
+    assert observations
+    assert observations[0]["observed_fields"]["inplay_prediction"] == "unsupported_without_match_clock"

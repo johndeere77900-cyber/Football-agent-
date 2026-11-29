@@ -216,8 +216,35 @@ def _espn_status(event: Dict[str, Any]) -> str:
             return "AET"
         return "FT"
     if state == "in":
-        return "LIVE"
+        # Canonical in-play codes: the football live model conditions on the
+        # period and elapsed minute, so a generic "LIVE" is not enough.
+        if "HALFTIME" in name or "HALFTIME" in detail:
+            return "HT"
+        if "SHOOTOUT" in name or "PENALT" in name or "PENALT" in detail:
+            return "P"
+        if "EXTRA_TIME" in name or "OVERTIME" in name or "EXTRA TIME" in detail:
+            return "ET"
+        if "SECOND_HALF" in name or "2ND_HALF" in name or "SECOND HALF" in detail:
+            return "2H"
+        return "1H"
     return "NS"
+
+
+def _espn_elapsed_minutes(display_clock: Any) -> Optional[int]:
+    """Match minute from ESPN's display clock ("67'", "45'+2'", "90'+7'")."""
+    text = str(display_clock or "").strip()
+    if not text:
+        return None
+    digits = ""
+    for char in text:
+        if char.isdigit():
+            digits += char
+        else:
+            break
+    try:
+        return int(digits) if digits else None
+    except ValueError:
+        return None
 
 
 def _espn_event_to_fixture(event: Dict[str, Any], league_id: int) -> Optional[Dict[str, Any]]:
@@ -265,7 +292,7 @@ def _espn_event_to_fixture(event: Dict[str, Any], league_id: int) -> Optional[Di
             "status": {
                 "short": _espn_status(event),
                 "long": ((status_obj.get("type") or {}).get("description")),
-                "elapsed": None,
+                "elapsed": _espn_elapsed_minutes(status_obj.get("displayClock")),
             },
         },
         "league": {
@@ -281,9 +308,10 @@ def _espn_event_to_fixture(event: Dict[str, Any], league_id: int) -> Optional[Di
         "provider_provenance": {
             "provider": "espn_soccer",
             "provider_fixture_id": str(fixture_id),
-            "parser_version": "espn_soccer.live.v1",
+            "parser_version": "espn_soccer.live.v2",
             "endpoint": "scoreboard",
         },
+        "retrieved_at": _iso_now(),
     }
 
 
@@ -387,6 +415,10 @@ def _fotmob_status(match: Dict[str, Any]) -> str:
             return "AET"
         return "FT"
     if status.get("started"):
+        # FotMob reports the period in reason.short for in-play matches; keep a
+        # generic "LIVE" only when it publishes nothing more specific.
+        if short in ("1H", "HT", "2H", "ET", "BT", "P", "SUSP", "INT"):
+            return short
         return "LIVE"
     return "NS"
 
@@ -415,7 +447,7 @@ def _fotmob_match_to_fixture(match: Dict[str, Any], league_id: int) -> Optional[
                 "long": ((match.get("status") or {}).get("reason") or {}).get("long")
                 if isinstance((match.get("status") or {}).get("reason"), dict)
                 else None,
-                "elapsed": None,
+                "elapsed": _int_or_none((match.get("status") or {}).get("elapsed")),
             },
         },
         "league": {
@@ -850,12 +882,18 @@ def _espn_nba_game(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         or not away_side["name"]
     ):
         return None
-    status = _espn_nba_status(competition.get("status") or {})
+    competition_status = competition.get("status") or {}
+    status = _espn_nba_status(competition_status)
     season_type = _espn_nba_season_type(event, competition)
     return {
         "id": game_id,
         "date": date,
-        "status": {"short": status, "long": None, "timer": None},
+        "status": {
+            "short": status,
+            "long": ((competition_status.get("type") or {}).get("description")),
+            "timer": competition_status.get("displayClock"),
+            "period": _int_or_none(competition_status.get("period")),
+        },
         "league": {"id": NBA_LEAGUE_ID, "season": season, "name": "NBA"},
         "teams": {
             "home": {"id": home_side["id"], "name": home_side["name"]},
@@ -876,6 +914,7 @@ def _espn_nba_game(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             if isinstance(event.get("season"), dict)
             else None,
         },
+        "retrieved_at": _iso_now(),
     }
 
 
