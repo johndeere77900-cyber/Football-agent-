@@ -399,8 +399,20 @@ def list_tracked(
     return rows
 
 
-def diagnostics(sport: str, date_str: Optional[str] = None, league_id: Any = None) -> Dict[str, Any]:
-    """Counts and recorded reasons behind an empty fixture list or prediction run."""
+def diagnostics(
+    sport: str,
+    date_str: Optional[str] = None,
+    league_id: Any = None,
+    horizon_days: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Counts and recorded reasons behind an empty fixture list or prediction run.
+
+    ``total`` is a real count of every stored row for the sport, so an empty
+    listing can never be explained by a number that was itself date-scoped.
+    ``on_date``/``tracked`` describe the requested local day, and
+    ``tracked_in_horizon`` describes the same forward window a
+    ``next``/``week`` listing used.
+    """
     result: Dict[str, Any] = {
         "sport": sport,
         "date": date_str,
@@ -408,16 +420,17 @@ def diagnostics(sport: str, date_str: Optional[str] = None, league_id: Any = Non
         "total": 0,
         "on_date": 0,
         "tracked": 0,
+        "tracked_in_horizon": 0,
         "unresolved": 0,
         "errors": [],
     }
     day = str(date_str)[:10] if date_str else None
     try:
+        result["total"] = lstore.count_lifecycles(sport=sport)
         rows = lstore.list_lifecycles(sport=sport, limit=2000, kickoff_on=day)
     except Exception as exc:
         result["schema_error"] = f"{type(exc).__name__}: {exc}"[:300]
         return result
-    result["total"] = len(rows)
     # Re-check membership in the same half-open local-day UTC interval the SQL
     # filter used, instead of comparing the stored string's first ten
     # characters (which is a UTC date, not the requested local date).
@@ -427,6 +440,28 @@ def diagnostics(sport: str, date_str: Optional[str] = None, league_id: Any = Non
     result["on_date"] = len(scoped)
     result["tracked"] = sum(1 for row in scoped if row.get("stage") in ACTIVE_TRACKED_STAGES)
     result["unresolved"] = sum(1 for row in scoped if row.get("stage") in ("DISCOVERED", "IDENTITY_RESOLVED"))
+    if horizon_days:
+        # Same window the listing itself queries: kickoff between now and
+        # now + horizon_days, restricted to genuinely tracked stages.
+        now = dt.datetime.now(dt.timezone.utc)
+        horizon_end = now + dt.timedelta(days=max(0, int(horizon_days)))
+        try:
+            candidates = lstore.list_lifecycles(
+                sport=sport,
+                stages=ACTIVE_TRACKED_STAGES,
+                limit=2000,
+                kickoff_from=time_utils.local_today(now).isoformat(),
+            )
+        except Exception as exc:
+            result["schema_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            return result
+        result["tracked_in_horizon"] = sum(
+            1
+            for row in candidates
+            if league_id is None or str(row.get("league_id")) == str(league_id)
+            for kickoff in (_parse(row.get("kickoff_at")),)
+            if kickoff is not None and now <= kickoff <= horizon_end
+        )
     result["errors"] = [
         {
             "lifecycle_id": row.get("lifecycle_id"),

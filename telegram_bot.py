@@ -69,6 +69,13 @@ GREETINGS = {
     "good evening",
 }
 
+# A request naming a week must be answered over that window. Reading only a
+# single calendar day silently discards the other six days of tracked fixtures.
+WEEK_WINDOW_DAYS = 7
+DEFAULT_HORIZON_DAYS = 14
+_WEEK_PATTERN = re.compile(r"\b(?:whole|this|next|the|coming|full)\s+week\b|\bweekly\b")
+_UPCOMING_MARKERS = ("next", "upcoming", "up coming", "coming up", "ahead of us")
+
 WEEKDAYS = [
     "monday",
     "tuesday",
@@ -430,6 +437,22 @@ def resolve_date(text):
     return today.isoformat(), "today"
 
 
+def sports_named_in(text):
+    """Every sport a message actually names, in a stable order."""
+    normalized = normalize_text(text)
+    named = []
+    if "football" in normalized or "soccer" in normalized:
+        named.append("football")
+    if "basketball" in normalized or re.search(r"\bnba\b", normalized):
+        named.append("basketball")
+    return named
+
+
+def week_requested_in(text):
+    """True when the message asks for a whole week rather than one day."""
+    return bool(_WEEK_PATTERN.search(normalize_text(text)))
+
+
 def parse_season(text):
     """Parse season year from text."""
     normalized = normalize_text(text)
@@ -720,19 +743,31 @@ def _redact(text):
     )
 
 
-def _fixture_diagnostics_text(sport, date_str, league_id=None):
-    """Explain why a fixture list is empty instead of claiming nothing exists."""
+def _fixture_diagnostics_text(sport, date_str, league_id=None, horizon_days=None):
+    """Explain why a fixture list is empty instead of claiming nothing exists.
+
+    ``total`` is the real all-dates count and the horizon line reports the same
+    forward window the listing just queried, so the numbers cannot disagree
+    with the answer that was requested.
+    """
     import live_lifecycle
     import provider_registry
 
-    diag = live_lifecycle.diagnostics(sport, date_str=date_str, league_id=league_id)
+    diag = live_lifecycle.diagnostics(
+        sport, date_str=date_str, league_id=league_id, horizon_days=horizon_days
+    )
     lines = [
         "🔍 *Lifecycle diagnostics:*",
         f"• Persisted {sport} fixtures (all dates): {diag.get('total', 0)}",
-        f"• Persisted on {date_str}: {diag.get('on_date', 0)}",
-        f"• Tracked on date: {diag.get('tracked', 0)}",
-        f"• Unresolved identity: {diag.get('unresolved', 0)}",
     ]
+    if horizon_days:
+        lines.append(
+            f"• Tracked within the next {horizon_days} days: {diag.get('tracked_in_horizon', 0)}"
+        )
+    if date_str:
+        lines.append(f"• Persisted on {date_str}: {diag.get('on_date', 0)}")
+        lines.append(f"• Tracked on date: {diag.get('tracked', 0)}")
+    lines.append(f"• Unresolved identity: {diag.get('unresolved', 0)}")
     if diag.get("schema_error"):
         lines.append(f"• Lifecycle storage error: {_redact(diag['schema_error'])}")
     for error in (diag.get("errors") or [])[:3]:
@@ -1293,7 +1328,13 @@ def parse_operation_parameters(operation, text):
     quantity = parse_quantity(normalized, default=10 if operation == "fixtures" else 1)
     season = parse_season(normalized)
 
-    is_next_query = any(k in normalized for k in ("next", "upcoming")) and not any(k in normalized for k in ("today", "tomorrow", "tonight"))
+    # "the whole week" / "next week" is a forward window, never a single day.
+    week_requested = week_requested_in(normalized)
+    is_next_query = (
+        any(k in normalized for k in _UPCOMING_MARKERS) or week_requested
+    ) and not any(k in normalized for k in ("today", "tomorrow", "tonight"))
+    named_sports = sports_named_in(normalized)
+    days_ahead = WEEK_WINDOW_DAYS if week_requested else DEFAULT_HORIZON_DAYS
 
     req_match = re.search(r"\b(req_[a-zA-Z0-9]+)\b", text)
     extracted_req_id = req_match.group(1) if req_match else None
@@ -1307,6 +1348,10 @@ def parse_operation_parameters(operation, text):
         "league_id": league_id,
         "quantity": quantity,
         "is_next_query": is_next_query,
+        "days_ahead": days_ahead,
+        # Every sport the message named, so a combined request is not answered
+        # for only the first one ``detect_sport`` happens to match.
+        "sports": [sport] if league_sport else (named_sports or [sport]),
         "season": season,
         "sample": parse_quantity(normalized, default=20),
         "request_id": extracted_req_id,
@@ -1526,18 +1571,30 @@ def handle_predict_op(params):
 
 
 def handle_fixtures_op(params):
-    """Execute fixtures/games list operation for Football or Basketball."""
-    sport = params.get("sport", "football")
+    """Execute fixtures/games list operation for Football and/or Basketball.
+
+    A message that names both sports is answered for both: answering only the
+    first sport ``detect_sport`` matched silently discarded half the request.
+    """
+    sports = params.get("sports") or [params.get("sport", "football")]
+    return "\n\n".join(_fixtures_reply(params, sport) for sport in sports)
+
+
+def _fixtures_reply(params, sport):
     date_str = params.get("date")
     date_label = params.get("date_label", "today")
     league_id = params.get("league_id")
     league_name = params.get("league_name")
     quantity = params.get("quantity", 10)
     is_next = params.get("is_next_query", False)
+    days_ahead = int(params.get("days_ahead") or DEFAULT_HORIZON_DAYS)
+    horizon_days = days_ahead if is_next else None
 
     if sport == "basketball":
         if is_next:
-            games, horizon_exhausted = get_upcoming_basketball_games(league_id=league_id, quantity=quantity)
+            games, horizon_exhausted = get_upcoming_basketball_games(
+                league_id=league_id, quantity=quantity, max_days_ahead=days_ahead
+            )
             header_label = f"Next {quantity} Basketball Games" if quantity > 1 else "Next Basketball Game"
         else:
             games = get_tracked_basketball_games_for_date(date_str, league_id=league_id)[:quantity]
@@ -1546,10 +1603,10 @@ def handle_fixtures_op(params):
 
         if not games:
             title_lg = f" {league_name.upper()}" if league_name else " NBA"
-            horizon_msg = " within 14-day horizon" if is_next else ""
+            horizon_msg = f" within {days_ahead}-day horizon" if is_next else ""
             return (
                 f"🏀 No tracked basketball games found for{title_lg}{horizon_msg}.\n\n"
-                + _fixture_diagnostics_text("basketball", date_str, league_id)
+                + _fixture_diagnostics_text("basketball", date_str, league_id, horizon_days)
             )
 
         title_lg = f" ({league_name.upper()})" if league_name else ""
@@ -1565,13 +1622,17 @@ def handle_fixtures_op(params):
             lines.append(f"• {h_name} vs {a_name} — {date_info} ({lg_str})")
 
         if is_next and horizon_exhausted:
-            lines.append(f"\nℹ️ (Found {len(games)} qualifying games within 14-day safety horizon)")
+            lines.append(
+                f"\nℹ️ (Found {len(games)} qualifying games within {days_ahead}-day safety horizon)"
+            )
 
         return "\n".join(lines)
 
     else:
         if is_next:
-            fixtures, horizon_exhausted = get_upcoming_fixtures(league_id=league_id, quantity=quantity)
+            fixtures, horizon_exhausted = get_upcoming_fixtures(
+                league_id=league_id, quantity=quantity, max_days_ahead=days_ahead
+            )
             header_label = f"Next {quantity} Football Fixtures" if quantity > 1 else "Next Football Fixture"
         else:
             fixtures = get_tracked_fixtures_for_date(date_str, league_id=league_id)[:quantity]
@@ -1580,10 +1641,10 @@ def handle_fixtures_op(params):
 
         if not fixtures:
             title_lg = f" {league_name.title()}" if league_name else " tracked"
-            horizon_msg = " within 14-day horizon" if is_next else ""
+            horizon_msg = f" within {days_ahead}-day horizon" if is_next else ""
             return (
                 f"📅 No{title_lg} football fixtures found{horizon_msg}.\n\n"
-                + _fixture_diagnostics_text("football", date_str, league_id)
+                + _fixture_diagnostics_text("football", date_str, league_id, horizon_days)
             )
 
         title_lg = f" ({league_name.title()})" if league_name else ""
@@ -1598,7 +1659,9 @@ def handle_fixtures_op(params):
             lines.append(f"• {h_name} vs {a_name} — {f_date}, {time_str} ({league})")
 
         if is_next and horizon_exhausted:
-            lines.append(f"\nℹ️ (Found {len(fixtures)} qualifying fixtures within 14-day safety horizon)")
+            lines.append(
+                f"\nℹ️ (Found {len(fixtures)} qualifying fixtures within {days_ahead}-day safety horizon)"
+            )
 
         return "\n".join(lines)
 
