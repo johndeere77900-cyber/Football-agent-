@@ -628,6 +628,41 @@ def list_lifecycles(
         conn.close()
 
 
+def count_lifecycles(
+    sport: Optional[str] = None,
+    stages: Optional[List[str]] = None,
+) -> int:
+    """Exact number of stored lifecycle rows for one sport and/or stage set.
+
+    ``list_lifecycles`` is bounded, so counting a date-scoped list cannot answer
+    "how many rows exist at all". Diagnostics needs both numbers from the same
+    database, and this makes the all-dates figure a real count instead of the
+    length of a filtered page.
+    """
+    ensure_schema()
+    conn, db_type = storage._connect()
+    ph = "%s" if db_type == "postgres" else "?"
+    clauses = []
+    params: List[Any] = []
+    if sport:
+        clauses.append(f"sport = {ph}")
+        params.append(str(sport).lower())
+    if stages:
+        placeholders = ", ".join(ph for _ in stages)
+        clauses.append(f"stage IN ({placeholders})")
+        params.extend(stages)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"SELECT COUNT(*) FROM live_match_lifecycle {where}"
+    try:
+        if db_type == "postgres":
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return int(cur.fetchone()[0])
+        return int(conn.execute(sql, params).fetchone()[0])
+    finally:
+        conn.close()
+
+
 def record_observation(
     lifecycle_id: str,
     provider: str,
