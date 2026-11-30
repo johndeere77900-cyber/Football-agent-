@@ -100,6 +100,49 @@ MIN_EDGE_THRESHOLD = 0.02
 MIN_EV_THRESHOLD = 0.00
 MAX_ODDS_AGE_HOURS = 24.0
 
+# --- Phase 2 controlled calibration learning --------------------------------
+# Version of the learning decision procedure itself. It is part of every
+# candidate version identity, so evidence produced by an older procedure can
+# never be confused with a current one.
+CALIBRATION_LEARNING_VERSION = "phase2.calibration_learning.v2"
+# A calibrator is only fitted above the historical fit floor; promotion
+# additionally requires the gates below. Defaults are deliberately conservative:
+# - 60 training fixtures is the smallest set where three-class Platt scaling can
+#   be identified without fitting noise.
+# - 100 held-out fixtures keeps a paired bootstrap interval from being dominated
+#   by one or two matches.
+# - 0.005 Brier improvement over three outcomes (~0.0017 per outcome) is roughly
+#   a 1-2% relative gain on a typical 0.20-0.30 Brier baseline: large enough to
+#   be practically meaningful rather than numerical noise.
+CALIBRATION_MIN_TRAIN_SAMPLES = 60
+CALIBRATION_MIN_EVAL_SAMPLES = 100
+CALIBRATION_MIN_BRIER_IMPROVEMENT = 0.005
+# The paired bootstrap interval must exclude zero at this confidence level; the
+# interval is also recorded so the decision can be re-audited.
+CALIBRATION_CONFIDENCE_LEVEL = 0.95
+CALIBRATION_BOOTSTRAP_RESAMPLES = 2000
+CALIBRATION_BOOTSTRAP_SEED = 20260101
+# Deterioration tolerances. A candidate may not buy Brier improvement by
+# becoming worse at log loss or calibration.
+CALIBRATION_MAX_LOG_LOSS_DETERIORATION = 0.005
+CALIBRATION_MAX_ECE_DETERIORATION = 0.010
+# Every required chronological evaluation window must stay within this Brier
+# regression tolerance, so a gain concentrated in one period cannot promote.
+CALIBRATION_MAX_WINDOW_BRIER_REGRESSION = 0.010
+CALIBRATION_EVAL_WINDOWS = 2
+CALIBRATION_MIN_WINDOW_SAMPLES = 25
+# Drift monitoring: recent versus preceding equally sized evaluation windows.
+CALIBRATION_DRIFT_WINDOW_SAMPLES = 50
+CALIBRATION_DRIFT_BRIER_THRESHOLD = 0.010
+CALIBRATION_DRIFT_LOG_LOSS_THRESHOLD = 0.010
+CALIBRATION_DRIFT_ECE_THRESHOLD = 0.010
+CALIBRATION_DRIFT_CONFIDENCE_SHIFT_THRESHOLD = 0.050
+CALIBRATION_DRIFT_OUTCOME_SHIFT_THRESHOLD = 0.100
+# A rollback needs an independent incumbent comparison: the recent window must
+# be worse than the preceding window by more than this Brier regression AND the
+# paired interval must exclude zero.
+CALIBRATION_ROLLBACK_BRIER_REGRESSION = 0.010
+
 # --- Confidence flag thresholds ----------------------------------------------
 CONFIDENCE_HIGH_GAP = 0.20
 CONFIDENCE_MODERATE_GAP = 0.08

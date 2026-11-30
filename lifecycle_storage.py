@@ -964,13 +964,372 @@ def get_active_calibration(sport: str, scope: str) -> Optional[Dict[str, Any]]:
         }
     finally:
         conn.close()
-def get_graded_samples(sport, before=None, limit=5000):
+class CalibrationTransactionError(RuntimeError):
+    """A calibration promotion/rollback could not be applied atomically."""
+
+
+class CalibrationConflictError(CalibrationTransactionError):
+    """The incumbent changed while a promotion/rollback was being prepared."""
+
+
+_CALIBRATION_COLUMNS = (
+    "sport, competition_scope, model_version, calibration_version, training_cutoff, "
+    "training_sample_count, evaluation_metrics_json, status, promoted_at, "
+    "rollback_reference, dataset_identity, created_at"
+)
+
+
+def _calibration_dict(row):
+    if not row:
+        return None
+    return {
+        "sport": row[0],
+        "competition_scope": row[1],
+        "model_version": row[2],
+        "calibration_version": row[3],
+        "training_cutoff": row[4],
+        "training_sample_count": row[5],
+        "evaluation_metrics": _loads(row[6]),
+        "status": row[7],
+        "promoted_at": row[8],
+        "rollback_reference": row[9],
+        "dataset_identity": row[10],
+        "created_at": row[11],
+    }
+
+
+def _calibration_lock(conn, db_type, sport, scope):
+    """Serialise calibration changes for one sport/scope.
+
+    PostgreSQL uses a transaction-scoped advisory lock, so two learning workers
+    cannot interleave promotion decisions. SQLite takes an immediate write lock
+    so the read-check-write sequence cannot race another writer.
+    """
+    if db_type == "postgres":
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"model_calibration_versions:{sport}:{scope}",),
+            )
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def _calibration_select(conn, db_type, sql, params):
+    if db_type == "postgres":
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+    return conn.execute(sql, params).fetchall()
+
+
+def _calibration_active_row(conn, db_type, sport, scope):
+    ph = "%s" if db_type == "postgres" else "?"
+    rows = _calibration_select(
+        conn,
+        db_type,
+        f"SELECT {_CALIBRATION_COLUMNS} FROM model_calibration_versions "
+        f"WHERE sport = {ph} AND competition_scope = {ph} AND status = 'active' "
+        "ORDER BY promoted_at DESC, id DESC LIMIT 1",
+        (sport, scope),
+    )
+    return _calibration_dict(rows[0]) if rows else None
+
+
+def _calibration_version_row(conn, db_type, sport, scope, version):
+    ph = "%s" if db_type == "postgres" else "?"
+    rows = _calibration_select(
+        conn,
+        db_type,
+        f"SELECT {_CALIBRATION_COLUMNS} FROM model_calibration_versions "
+        f"WHERE sport = {ph} AND competition_scope = {ph} AND calibration_version = {ph}",
+        (sport, scope, version),
+    )
+    return _calibration_dict(rows[0]) if rows else None
+
+
+def _calibration_count_active(conn, db_type, sport, scope):
+    ph = "%s" if db_type == "postgres" else "?"
+    rows = _calibration_select(
+        conn,
+        db_type,
+        "SELECT COUNT(*) FROM model_calibration_versions "
+        f"WHERE sport = {ph} AND competition_scope = {ph} AND status = 'active'",
+        (sport, scope),
+    )
+    return int(rows[0][0]) if rows else 0
+
+
+def _calibration_upsert(conn, db_type, record, *, now):
+    """Upsert one calibration record inside the caller's transaction."""
+    values = (
+        record["sport"],
+        record["competition_scope"],
+        record.get("model_version"),
+        record["calibration_version"],
+        record.get("training_cutoff"),
+        record.get("training_sample_count"),
+        _json(record.get("evaluation_metrics")),
+        record.get("status") or "candidate",
+        record.get("promoted_at"),
+        record.get("rollback_reference"),
+        record.get("dataset_identity"),
+        now,
+    )
+    if db_type == "postgres":
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO model_calibration_versions (
+                    sport, competition_scope, model_version, calibration_version,
+                    training_cutoff, training_sample_count, evaluation_metrics_json,
+                    status, promoted_at, rollback_reference, dataset_identity, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (sport, competition_scope, calibration_version) DO UPDATE
+                SET status = EXCLUDED.status,
+                    model_version = EXCLUDED.model_version,
+                    training_cutoff = EXCLUDED.training_cutoff,
+                    training_sample_count = EXCLUDED.training_sample_count,
+                    evaluation_metrics_json = EXCLUDED.evaluation_metrics_json,
+                    promoted_at = EXCLUDED.promoted_at,
+                    rollback_reference = EXCLUDED.rollback_reference,
+                    dataset_identity = EXCLUDED.dataset_identity
+                """,
+                values,
+            )
+    else:
+        conn.execute(
+            """
+            INSERT INTO model_calibration_versions (
+                sport, competition_scope, model_version, calibration_version,
+                training_cutoff, training_sample_count, evaluation_metrics_json,
+                status, promoted_at, rollback_reference, dataset_identity, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (sport, competition_scope, calibration_version) DO UPDATE
+            SET status = excluded.status,
+                model_version = excluded.model_version,
+                training_cutoff = excluded.training_cutoff,
+                training_sample_count = excluded.training_sample_count,
+                evaluation_metrics_json = excluded.evaluation_metrics_json,
+                promoted_at = excluded.promoted_at,
+                rollback_reference = excluded.rollback_reference,
+                dataset_identity = excluded.dataset_identity
+            """,
+            values,
+        )
+
+
+def _calibration_retire_others(conn, db_type, sport, scope, version):
+    ph = "%s" if db_type == "postgres" else "?"
+    sql = (
+        "UPDATE model_calibration_versions SET status = 'retired' "
+        f"WHERE sport = {ph} AND competition_scope = {ph} AND status = 'active' "
+        f"AND calibration_version <> {ph}"
+    )
+    params = (sport, scope, version)
+    if db_type == "postgres":
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+    else:
+        conn.execute(sql, params)
+
+
+def promote_calibration_version_atomic(candidate, expected_incumbent_version=None):
+    """Activate a candidate calibration version in one transaction.
+
+    The incumbent is verified inside the transaction, the candidate's complete
+    evidence is persisted, the candidate is activated, the previous active
+    version is retired and kept as the rollback reference, and the result is
+    only committed when exactly one active version remains. Any failure rolls
+    back, so the previous active calibration stays intact.
+    """
+    ensure_schema()
+    sport = str(candidate.get("sport") or "football").lower()
+    scope = str(candidate.get("competition_scope") or "all")
+    version = str(candidate.get("calibration_version") or "").strip()
+    if not version:
+        raise ValueError("calibration_version is required")
+    now = _now()
+    conn, db_type = storage._connect()
+    try:
+        _calibration_lock(conn, db_type, sport, scope)
+        incumbent = _calibration_active_row(conn, db_type, sport, scope)
+        current_version = (incumbent or {}).get("calibration_version")
+        if expected_incumbent_version != current_version:
+            raise CalibrationConflictError(
+                f"incumbent changed: expected {expected_incumbent_version!r}, "
+                f"found {current_version!r}"
+            )
+        if current_version == version:
+            # Idempotent re-promotion of the already active version.
+            _calibration_upsert(
+                conn, db_type, {**candidate, "status": "active", "promoted_at": now}, now=now
+            )
+            conn.commit()
+            return {"status": "already_active", "version": version, "incumbent": current_version}
+        record = {
+            **candidate,
+            "sport": sport,
+            "competition_scope": scope,
+            "status": "active",
+            "promoted_at": now,
+            "rollback_reference": current_version,
+        }
+        _calibration_upsert(conn, db_type, record, now=now)
+        _calibration_retire_others(conn, db_type, sport, scope, version)
+        active_count = _calibration_count_active(conn, db_type, sport, scope)
+        if active_count != 1:
+            raise CalibrationTransactionError(
+                f"promotion would leave {active_count} active versions"
+            )
+        conn.commit()
+        return {
+            "status": "promoted",
+            "version": version,
+            "incumbent": current_version,
+            "rollback_reference": current_version,
+            "promoted_at": now,
+        }
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def rollback_calibration_version_atomic(sport, scope, expected_active_version, reason, evidence=None):
+    """Restore the previous active calibration version in one transaction.
+
+    The exact previous version record (training cutoff, model identity, dataset
+    identity and evaluation evidence) is reactivated, the regressing version is
+    retained as ``rolled_back`` with the rollback evidence, and the change is
+    committed only when exactly one active version remains. Failure leaves the
+    currently active version untouched. Repeated rollback is idempotent.
+    """
+    ensure_schema()
+    sport_clean = str(sport).lower()
+    scope = str(scope or "all")
+    now = _now()
+    conn, db_type = storage._connect()
+    try:
+        _calibration_lock(conn, db_type, sport_clean, scope)
+        active = _calibration_active_row(conn, db_type, sport_clean, scope)
+        if not active:
+            conn.rollback()
+            return {"status": "no_active_version"}
+        if expected_active_version is not None and active["calibration_version"] != expected_active_version:
+            raise CalibrationConflictError(
+                f"active version changed: expected {expected_active_version!r}, "
+                f"found {active['calibration_version']!r}"
+            )
+        target = active.get("rollback_reference")
+        if not target:
+            conn.rollback()
+            return {"status": "no_rollback_target"}
+        if target == active["calibration_version"]:
+            conn.rollback()
+            return {"status": "already_rolled_back", "restored": target}
+        previous = _calibration_version_row(conn, db_type, sport_clean, scope, target)
+        if not previous:
+            conn.rollback()
+            return {"status": "rollback_target_missing", "target": target}
+        history = list((active.get("evaluation_metrics") or {}).get("rollback_history") or [])
+        history.append({"reason": reason, "restored": target, "rolled_back_at": now, "evidence": evidence or {}})
+        _calibration_upsert(
+            conn,
+            db_type,
+            {
+                **active,
+                "status": "rolled_back",
+                "evaluation_metrics": {**(active.get("evaluation_metrics") or {}), "rollback_history": history},
+            },
+            now=now,
+        )
+        previous_metrics = dict(previous.get("evaluation_metrics") or {})
+        previous_history = list(previous_metrics.get("restoration_history") or [])
+        previous_history.append({"restored_at": now, "replaced": active["calibration_version"], "reason": reason})
+        previous_metrics["restoration_history"] = previous_history
+        _calibration_upsert(
+            conn,
+            db_type,
+            {
+                **previous,
+                "status": "active",
+                "promoted_at": now,
+                "evaluation_metrics": previous_metrics,
+            },
+            now=now,
+        )
+        active_count = _calibration_count_active(conn, db_type, sport_clean, scope)
+        if active_count != 1:
+            raise CalibrationTransactionError(
+                f"rollback would leave {active_count} active versions"
+            )
+        conn.commit()
+        return {
+            "status": "rolled_back",
+            "restored": target,
+            "replaced": active["calibration_version"],
+            "reason": reason,
+            "restored_training_cutoff": previous.get("training_cutoff"),
+            "restored_model_version": previous.get("model_version"),
+            "restored_dataset_identity": previous.get("dataset_identity"),
+        }
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def list_calibration_versions(sport, scope="all", limit=100):
+    """Every persisted calibration version for one sport/scope, newest first."""
+    ensure_schema()
+    conn, db_type = storage._connect()
+    ph = "%s" if db_type == "postgres" else "?"
+    try:
+        rows = _calibration_select(
+            conn,
+            db_type,
+            f"SELECT {_CALIBRATION_COLUMNS} FROM model_calibration_versions "
+            f"WHERE sport = {ph} AND competition_scope = {ph} "
+            f"ORDER BY created_at DESC, id DESC LIMIT {ph}",
+            (str(sport).lower(), str(scope), int(limit)),
+        )
+    finally:
+        conn.close()
+    return [_calibration_dict(row) for row in rows]
+
+
+def active_calibration_count(sport, scope="all"):
+    """Number of active calibration versions for a sport/scope (must be 0 or 1)."""
+    ensure_schema()
+    conn, db_type = storage._connect()
+    try:
+        return _calibration_count_active(conn, db_type, str(sport).lower(), str(scope))
+    finally:
+        conn.close()
+
+
+def get_graded_samples(sport, before=None, limit=5000, context="PRE_MATCH"):
     """
     Verified, graded snapshots in chronological order.
 
     Only ledger rows settled as WON/LOST are returned, so learning never trains
-    on unverified or conflicting results.
+    on unverified, conflicting or incomplete results. ``context`` selects the
+    snapshot kind: PRE_MATCH snapshots are the only ones a pre-match calibration
+    may learn from, so LIVE snapshots are excluded unless explicitly requested.
+    Samples are deduplicated by snapshot id and ordered by the parsed
+    prediction timestamp (then id), never by raw text ordering.
     """
+    from time_utils import parse_utc_datetime
+
     ensure_schema()
     conn, db_type = storage._connect()
     ph = "%s" if db_type == "postgres" else "?"
@@ -981,11 +1340,15 @@ def get_graded_samples(sport, before=None, limit=5000):
         "g.market = " + ph,
     ]
     params = [str(sport).lower(), primary_market]
+    if context is not None:
+        clauses.append("COALESCE(s.prediction_context, 'PRE_MATCH') = " + ph)
+        params.append(str(context))
     if before:
         clauses.append("s.prediction_timestamp < " + ph)
         params.append(before)
     sql = (
-        "SELECT s.id, s.prediction_timestamp, s.markets_json, g.actual_outcome_json "
+        "SELECT s.id, s.prediction_timestamp, s.markets_json, g.actual_outcome_json, "
+        "COALESCE(s.prediction_context, 'PRE_MATCH') "
         "FROM prediction_snapshots s JOIN prediction_grading_ledger g ON g.snapshot_id = s.id "
         f"WHERE {' AND '.join(clauses)} "
         f"ORDER BY s.prediction_timestamp ASC, s.id ASC LIMIT {ph}"
@@ -1001,12 +1364,20 @@ def get_graded_samples(sport, before=None, limit=5000):
     finally:
         conn.close()
 
+    cutoff_dt = parse_utc_datetime(before) if before else None
     samples = []
     seen_snapshots = set()
     for row in rows:
         if row[0] in seen_snapshots:
             continue
         seen_snapshots.add(row[0])
+        sample_dt = parse_utc_datetime(row[1])
+        if sample_dt is None:
+            # An unparseable prediction timestamp cannot be ordered or proven
+            # point-in-time, so it never enters learning.
+            continue
+        if cutoff_dt is not None and not sample_dt < cutoff_dt:
+            continue
         markets = _loads(row[2]) or {}
         actual = _loads(row[3]) or {}
         result = None
@@ -1026,10 +1397,13 @@ def get_graded_samples(sport, before=None, limit=5000):
             {
                 "snapshot_id": row[0],
                 "timestamp": row[1],
+                "timestamp_dt": sample_dt,
                 "raw_probabilities": markets,
                 "actual": result,
+                "prediction_context": row[4],
             }
         )
+    samples.sort(key=lambda s: (s["timestamp_dt"], s["snapshot_id"]))
     return samples
 
 
