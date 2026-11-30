@@ -7645,6 +7645,19 @@ def save_prediction_snapshot_cycle(params):
 
     conn, db_type = _connect()
     try:
+        if key and db_type == "postgres":
+            # The reviewed migration defines a unique index on idempotency_key,
+            # but that index is silently a no-op wherever an older non-unique
+            # index with the same name already exists: ``CREATE UNIQUE INDEX IF
+            # NOT EXISTS`` does nothing when the name is taken. Snapshot
+            # idempotency must therefore not depend on it. Serialise the
+            # check-then-insert on the key itself so two workers can never both
+            # insert the same prediction cycle.
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (key,),
+                )
         if key:
             existing = _snapshot_id_by_key(conn, db_type, key)
             if existing is not None:

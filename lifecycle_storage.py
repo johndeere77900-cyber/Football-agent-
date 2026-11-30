@@ -255,6 +255,14 @@ def ensure_schema() -> None:
                 conn.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_pred_snapshots_idem ON prediction_snapshots (idempotency_key) WHERE idempotency_key IS NOT NULL"
                 )
+                # A database created before this index was declared unique still
+                # holds a non-unique index under the same name, which makes the
+                # statement above a no-op. Keep an independently named unique
+                # index so snapshot idempotency is enforced on those databases
+                # too, without dropping anything.
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_pred_snapshots_idem ON prediction_snapshots (idempotency_key) WHERE idempotency_key IS NOT NULL"
+                )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_pred_snapshots_lifecycle ON prediction_snapshots (lifecycle_id)"
                 )

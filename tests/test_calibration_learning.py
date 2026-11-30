@@ -985,3 +985,75 @@ def test_large_cohort_keeps_evaluation_and_drift_windows_recent():
     assert evidence["eligible_sample_count"] == 600
     assert evidence["split"]["evaluation_end"] == samples[-1]["timestamp"]
     assert result["status"] in {"promoted", "candidate_kept", "rejected"}
+
+
+def test_concurrent_cycle_snapshot_saves_never_duplicate(disposable_postgres):
+    """A pre-existing non-unique idempotency index must not allow duplicates.
+
+    ``CREATE UNIQUE INDEX IF NOT EXISTS idx_pred_snapshots_idem`` is silently a
+    no-op when an index of that name already exists without the uniqueness
+    property, which is the state observed on the validation database. Concurrent
+    workers saving the same prediction cycle must still persist exactly one
+    snapshot.
+    """
+    import threading
+
+    import psycopg
+
+    with psycopg.connect(disposable_postgres, autocommit=True, connect_timeout=15) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_pred_snapshots_idem")
+        conn.execute(
+            "CREATE INDEX idx_pred_snapshots_idem ON prediction_snapshots (idempotency_key) "
+            "WHERE idempotency_key IS NOT NULL"
+        )
+        unique = conn.execute(
+            "SELECT indisunique FROM pg_index "
+            "WHERE indexrelid = 'idx_pred_snapshots_idem'::regclass"
+        ).fetchone()[0]
+    assert unique is False, "test setup must reproduce the non-unique index state"
+
+    key = "cycle|basketball|401910060|PRE_MATCH"
+    params = {
+        "fixture_id": 401910060,
+        "sport": "basketball",
+        "prediction_context": "PRE_MATCH",
+        "markets": {"moneyline": {"home_win": 0.6, "away_win": 0.4}},
+        "model_inputs": {"features": {"form_delta": 0.1}},
+        "data_cutoff_timestamp": "2026-11-30T02:00:00+00:00",
+        "kickoff_at": "2026-12-01T00:00:00+00:00",
+        "home_team": "Sacramento Kings",
+        "away_team": "Minnesota Timberwolves",
+        "idempotency_key": key,
+        "lifecycle_id": "basketball:espn_nba:401910060",
+    }
+
+    results = []
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        try:
+            barrier.wait(timeout=10)
+            results.append(storage.save_prediction_snapshot_cycle(dict(params)))
+        except Exception as exc:  # noqa: BLE001 - reported through the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert errors == []
+    assert len(results) == 2
+    assert len(set(results)) == 1, f"concurrent cycle saves returned {results}"
+
+    conn, backend = storage._connect()
+    try:
+        assert backend == "postgres"
+        row = conn.execute(
+            "SELECT count(*) FROM prediction_snapshots WHERE idempotency_key = %s", (key,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row[0] == 1, "the same prediction cycle was persisted more than once"
