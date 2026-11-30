@@ -8,6 +8,7 @@ Pipeline:
 DATA → VALIDATION → POINT-IN-TIME FEATURES → MODEL → RAW PROBABILITIES → PROBABILITY VALIDATION → CALIBRATION → MARKET PROBABILITIES → ODDS / IMPLIED PROBABILITY → EDGE / EV → UNCERTAINTY → QUALITY GATE → SIGNAL / PASS → PERSISTENCE
 """
 
+import datetime as dt
 import math
 from typing import Any, Dict, Optional
 
@@ -25,6 +26,28 @@ import uncertainty
 MARGIN_STD_DEV = 12.0
 TOTAL_STD_DEV = 15.0
 TOTAL_LINE = 224.5
+
+# In-play model. The pre-match scoring expectations are conditioned on the
+# observed score and the time actually left, so a LIVE prediction is a genuine
+# recalculation from the current game state rather than a relabelled pre-match
+# view. Version identifiers are persisted with every live snapshot.
+LIVE_MODEL_VERSION = "basketball.live.v1"
+LIVE_FEATURE_VERSION = "basketball.live.features.v1"
+QUARTER_SECONDS = 12 * 60
+REGULATION_PERIODS = 4
+REGULATION_SECONDS = QUARTER_SECONDS * REGULATION_PERIODS
+OVERTIME_SECONDS = 5 * 60
+# A normal approximation cannot represent the discrete 1/2/3-point swing of a
+# single possession, so late-game (and overtime) uncertainty never collapses
+# below one possession's worth of margin and total points.
+MARGIN_SD_FLOOR = 3.0
+TOTAL_SD_FLOOR = 4.0
+# Live scoring pace is only trusted gradually: the weight ramps with the share
+# of the game observed and is capped, and an implausible extrapolation is
+# ignored entirely instead of being allowed to dominate the prediction.
+LIVE_MAX_PACE_WEIGHT = 0.35
+LIVE_PACE_MIN_RATIO = 0.5
+LIVE_PACE_MAX_RATIO = 2.0
 
 
 def _valid_number(value):
@@ -73,31 +96,418 @@ def _validate_probability(value):
     return float(value)
 
 
-def _win_probability(point_diff):
+def _win_probability(point_diff, std_dev=None):
     if not _valid_number(point_diff):
         raise ValueError("point_diff must be a finite number.")
 
+    if std_dev is None:
+        std_dev = MARGIN_STD_DEV
+    if not _valid_number(std_dev) or float(std_dev) <= 0:
+        raise ValueError("std_dev must be a positive finite number.")
+
     probability = 0.5 * (
-        1 + math.erf(float(point_diff) / (MARGIN_STD_DEV * math.sqrt(2)))
+        1 + math.erf(float(point_diff) / (float(std_dev) * math.sqrt(2)))
     )
 
     return _validate_probability(probability)
 
 
-def _over_probability(expected_total, line):
+def _over_probability(expected_total, line, std_dev=None):
     if not _valid_number(expected_total):
         raise ValueError("expected_total must be a finite number.")
 
     if not _valid_number(line):
         raise ValueError("line must be a finite number.")
 
+    if std_dev is None:
+        std_dev = TOTAL_STD_DEV
+    if not _valid_number(std_dev) or float(std_dev) <= 0:
+        raise ValueError("std_dev must be a positive finite number.")
+
     diff = float(expected_total) - float(line)
 
     probability = 0.5 * (
-        1 + math.erf(diff / (TOTAL_STD_DEV * math.sqrt(2)))
+        1 + math.erf(diff / (float(std_dev) * math.sqrt(2)))
     )
 
     return _validate_probability(probability)
+
+
+def parse_clock_seconds(clock):
+    """Parse a basketball period clock ("6:17", "0:04.5", "5.8") into seconds.
+
+    Returns None for anything that cannot be trusted. The value is floored so
+    the remaining time is never over-estimated. ESPN reports the last minute of
+    a period as bare seconds ("5.8", "0.0") rather than "0:05.8", and a period
+    clock never exceeds one minute, so a bare number in that range is seconds;
+    a larger bare number is ambiguous and refused.
+    """
+    if clock is None or isinstance(clock, bool):
+        return None
+    if isinstance(clock, (int, float)):
+        value = float(clock)
+        if not math.isfinite(value) or value < 0 or value > QUARTER_SECONDS:
+            return None
+        return int(value)
+    text = str(clock).strip()
+    if not text:
+        return None
+    if ":" not in text:
+        try:
+            seconds_only = float(text)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(seconds_only) or not 0 <= seconds_only <= 60:
+            return None
+        return int(seconds_only)
+    minutes_text, _, seconds_text = text.partition(":")
+    try:
+        minutes = int(minutes_text)
+        seconds = float(seconds_text)
+    except (TypeError, ValueError):
+        return None
+    if minutes < 0 or seconds < 0 or seconds >= 60:
+        return None
+    return int(minutes * 60 + seconds)
+
+
+def live_remaining(period, clock_seconds):
+    """Remaining game time from a period and its clock.
+
+    ``remaining_seconds`` is the time left before the game can end if no
+    further overtime is required. Regulation and overtime are distinguished so
+    a caller never has to infer one from the other.
+    """
+    if isinstance(period, bool) or not isinstance(period, int) or period < 1:
+        return None
+    if isinstance(clock_seconds, bool) or not isinstance(clock_seconds, int) or clock_seconds < 0:
+        return None
+    if period <= REGULATION_PERIODS:
+        if clock_seconds > QUARTER_SECONDS:
+            return None
+        return {
+            "period": period,
+            "overtime": False,
+            "period_seconds_remaining": clock_seconds,
+            "remaining_seconds": (REGULATION_PERIODS - period) * QUARTER_SECONDS + clock_seconds,
+        }
+    if clock_seconds > OVERTIME_SECONDS:
+        return None
+    return {
+        "period": period,
+        "overtime": True,
+        "period_seconds_remaining": clock_seconds,
+        "remaining_seconds": clock_seconds,
+    }
+
+
+def _live_insufficient(game, reason, live_state=None):
+    teams = game.get("teams") or {}
+    league = game.get("league") or {}
+    return {
+        "sport": "basketball",
+        "fixture_id": game.get("id"),
+        "home_team": (teams.get("home") or {}).get("name"),
+        "away_team": (teams.get("away") or {}).get("name"),
+        "league": league.get("name", "NBA"),
+        "is_live": False,
+        "prediction_context": "LIVE",
+        "insufficient_data": True,
+        "reason": reason,
+        "markets": {},
+        "live_state": live_state,
+        "model_version": LIVE_MODEL_VERSION,
+        "feature_version": LIVE_FEATURE_VERSION,
+    }
+
+
+def predict_live_game(
+    game: Dict[str, Any],
+    live_state: Dict[str, Any],
+    home_stats_override: Optional[Dict[str, Any]] = None,
+    away_stats_override: Optional[Dict[str, Any]] = None,
+    calibrator: Optional[Any] = None,
+    pre_match_prediction: Optional[Dict[str, Any]] = None,
+    prediction_timestamp: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Genuine basketball in-play prediction from the current game state.
+
+    The pre-match expected scoring is converted to a regulation-time scoring
+    rate, scaled to the time actually remaining (with a bounded,
+    observation-weighted pace adjustment inside regulation), added to the
+    current score, and converted to win/total probabilities with a variance
+    that shrinks with the remaining time. Overtime is extrapolated from that
+    scoring rate over the overtime clock, never from a fraction of the
+    full-regulation total. Nothing about the final result is used, and no input
+    is invented: an unusable clock, a missing score or unavailable pre-match
+    expectations refuse the prediction instead.
+    """
+    if not isinstance(game, dict):
+        raise ValueError("game must be a dictionary.")
+    if not isinstance(live_state, dict):
+        raise ValueError("live_state must be a dictionary.")
+
+    home_score = live_state.get("home_score")
+    away_score = live_state.get("away_score")
+    for value in (home_score, away_score):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("live_state requires non-negative integer home_score and away_score.")
+
+    status = str(live_state.get("status") or "").strip().upper()
+    if status in ("FT", "AOT", "PST", "CANC", "ABD"):
+        raise ValueError(f"live_state is not an in-play game state ({status}).")
+
+    timing = live_remaining(live_state.get("period"), live_state.get("clock_seconds"))
+    if timing is None:
+        raise ValueError("live_state has an unknown or invalid period/clock.")
+    if timing["remaining_seconds"] <= 0:
+        raise ValueError("live_state has no remaining game time.")
+
+    kickoff = live_state.get("kickoff_at") or game.get("date")
+    if prediction_timestamp is None:
+        prediction_timestamp = live_state.get("observed_at") or dt.datetime.now(dt.timezone.utc).isoformat()
+
+    if pre_match_prediction is None:
+        pre_match_prediction = predict_game(
+            game,
+            home_stats_override=home_stats_override,
+            away_stats_override=away_stats_override,
+            calibrator=calibrator,
+            data_cutoff_timestamp=kickoff,
+            prediction_timestamp=kickoff,
+        )
+
+    if not isinstance(pre_match_prediction, dict) or pre_match_prediction.get("insufficient_data"):
+        reason = (pre_match_prediction or {}).get("reason") if isinstance(pre_match_prediction, dict) else None
+        return _live_insufficient(
+            game,
+            f"Pre-match expectations unavailable for live conditioning: {reason or 'unknown reason'}",
+            live_state,
+        )
+
+    expected = ((pre_match_prediction.get("markets") or {}).get("expected_points")) or {}
+    home_full = expected.get("home")
+    away_full = expected.get("away")
+    if not _valid_number(home_full) or not _valid_number(away_full):
+        return _live_insufficient(
+            game, "Pre-match expected points missing from the model output.", live_state
+        )
+    home_full = float(home_full)
+    away_full = float(away_full)
+    if home_full < 0 or away_full < 0:
+        return _live_insufficient(game, "Pre-match expected points are not valid.", live_state)
+
+    # Remaining scoring is a rate x time calculation on a regulation-time
+    # basis (expected points per regulation second). Overtime is NOT a fraction
+    # of the full-regulation expected score: a five-minute overtime is about a
+    # ninth of a 48-minute game, so scaling the whole game's points by the
+    # overtime clock would forecast a full game's worth of scoring in five
+    # minutes. Every overtime period (including the second and beyond) resets
+    # to its own clock and is extrapolated from the same scoring rate.
+    remaining_seconds = timing["remaining_seconds"]
+    remaining_fraction = min(1.0, remaining_seconds / REGULATION_SECONDS)
+    if timing["overtime"]:
+        overtime_index = timing["period"] - REGULATION_PERIODS - 1
+        elapsed_seconds = (
+            REGULATION_SECONDS
+            + overtime_index * OVERTIME_SECONDS
+            + (OVERTIME_SECONDS - timing["period_seconds_remaining"])
+        )
+    else:
+        elapsed_seconds = (
+            (REGULATION_PERIODS - timing["period"]) * QUARTER_SECONDS
+            + (QUARTER_SECONDS - timing["period_seconds_remaining"])
+        )
+    elapsed_fraction = elapsed_seconds / REGULATION_SECONDS
+
+    expected_full_total = home_full + away_full
+    current_total = home_score + away_score
+    pace_factor = 1.0
+    pace_applied = False
+    if (
+        not timing["overtime"]
+        and 0 < elapsed_fraction < 1
+        and expected_full_total > 0
+        and current_total > 0
+    ):
+        live_pace_total = current_total / elapsed_fraction
+        ratio = live_pace_total / expected_full_total
+        if LIVE_PACE_MIN_RATIO <= ratio <= LIVE_PACE_MAX_RATIO:
+            pace_factor = 1.0 + (ratio - 1.0) * min(LIVE_MAX_PACE_WEIGHT, elapsed_fraction)
+            pace_applied = True
+
+    expected_remaining_home = home_full * remaining_fraction * pace_factor
+    expected_remaining_away = away_full * remaining_fraction * pace_factor
+    expected_final_home = home_score + expected_remaining_home
+    expected_final_away = away_score + expected_remaining_away
+
+    # Scoring variance is proportional to the play time left (regulation and
+    # overtime alike), with a discrete-possession floor so that a leading team
+    # late in the game is never reported as a near-certainty.
+    margin_sd = max(MARGIN_STD_DEV * math.sqrt(remaining_fraction), MARGIN_SD_FLOOR)
+    total_sd = max(TOTAL_STD_DEV * math.sqrt(remaining_fraction), TOTAL_SD_FLOOR)
+
+    diff = expected_final_home - expected_final_away
+    p_home = _win_probability(diff, std_dev=margin_sd)
+    p_away = _validate_probability(1.0 - p_home)
+    total_expected = expected_final_home + expected_final_away
+    over_prob = _over_probability(total_expected, TOTAL_LINE, std_dev=total_sd)
+    under_prob = _validate_probability(1.0 - over_prob)
+
+    raw_markets = {
+        "expected_points": {
+            "home": round(expected_final_home, 1),
+            "away": round(expected_final_away, 1),
+        },
+        "moneyline": {"home_win": p_home, "away_win": p_away},
+        "total_points": {
+            "line": TOTAL_LINE,
+            "expected_total": round(total_expected, 1),
+            "over": over_prob,
+            "under": under_prob,
+        },
+    }
+    validated_markets = probability_validation.validate_all_probabilities(
+        raw_markets, sport="basketball"
+    )
+
+    teams = game.get("teams") or {}
+    home_team = teams.get("home") or {}
+    away_team = teams.get("away") or {}
+    league = game.get("league") or {}
+    league_id = league.get("id", 12)
+    season = league.get("season", 2024)
+
+    pre_inputs = pre_match_prediction.get("model_inputs") or {}
+    sample_counts = pre_inputs.get("historical_sample_count") or {}
+    samples = min(
+        int(sample_counts.get("home") or 0), int(sample_counts.get("away") or 0)
+    )
+
+    lives = {
+        "status": status,
+        "period": timing["period"],
+        "overtime": timing["overtime"],
+        "clock_seconds": timing["period_seconds_remaining"],
+        "remaining_seconds": remaining_seconds,
+        "remaining_game_fraction": round(remaining_fraction, 4),
+        "elapsed_seconds": elapsed_seconds,
+        "regulation_seconds": REGULATION_SECONDS,
+        "home_score": home_score,
+        "away_score": away_score,
+        "score_differential": home_score - away_score,
+        "observed_at": live_state.get("observed_at") or prediction_timestamp,
+    }
+
+    live_inputs = {
+        "model_version": LIVE_MODEL_VERSION,
+        "feature_version": LIVE_FEATURE_VERSION,
+        "calibration_version": getattr(config, "CALIBRATION_VERSION", None),
+        "prediction_timestamp": prediction_timestamp,
+        "game_state_timestamp": lives["observed_at"],
+        "data_cutoff_timestamp": kickoff,
+        "live_state": lives,
+        "pre_match_expectations": {
+            "expected_home": round(home_full, 2),
+            "expected_away": round(away_full, 2),
+            "expected_total": round(expected_full_total, 2),
+            "source": "basketball_model.predict_game",
+        },
+        "expected_remaining_points": {
+            "home": round(expected_remaining_home, 2),
+            "away": round(expected_remaining_away, 2),
+        },
+        "scoring_basis": {
+            "method": "regulation_points_per_second",
+            "regulation_seconds": REGULATION_SECONDS,
+            "overtime_seconds": OVERTIME_SECONDS,
+            "remaining_fraction": round(remaining_fraction, 4),
+            "elapsed_fraction": round(elapsed_fraction, 4),
+            "overtime_uses_rate_not_full_game": True,
+        },
+        "probability_basis": {
+            "distribution": "normal_approximation",
+            "margin_std_dev": round(margin_sd, 4),
+            "total_std_dev": round(total_sd, 4),
+            "variance_scales_with_remaining_time": True,
+        },
+        "pace": {
+            "factor": round(pace_factor, 4),
+            "applied": pace_applied,
+            "weight_cap": LIVE_MAX_PACE_WEIGHT,
+        },
+        "historical_sample_count": {
+            "home": int(sample_counts.get("home") or 0),
+            "away": int(sample_counts.get("away") or 0),
+        },
+        "input_completeness": 1.0,
+        "provenance": {
+            "provider": (game.get("provider_provenance") or {}).get("provider"),
+            "game_payload_retrieved_at": game.get("retrieved_at"),
+            "pre_match_prediction_timestamp": pre_match_prediction.get("prediction_timestamp")
+            or pre_match_prediction.get("data_cutoff_timestamp"),
+        },
+    }
+
+    unc_info = uncertainty.calculate_uncertainty(
+        feature_coverage=1.0 if samples >= getattr(config, "MIN_HISTORICAL_SAMPLE", 5) else (samples / 5.0),
+        sample_count=samples,
+        top_probability=max(p_home, p_away),
+        calibration_status="UNAVAILABLE",
+        odds_status="MISSING",
+        is_live=True,
+    )
+    gate_res = quality_gate.evaluate_quality_gate(
+        uncertainty_info=unc_info,
+        probability_valid=True,
+        odds_status="MISSING",
+        calibration_status="UNAVAILABLE",
+    )
+
+    contract = prediction_contract.build_prediction_contract(
+        sport="basketball",
+        fixture_id=game.get("id"),
+        league_id=league_id,
+        season=season,
+        raw_markets=validated_markets,
+        calibrated_markets={},
+        calibration_metadata={
+            "calibration_version": getattr(config, "CALIBRATION_VERSION", "v3.0.0"),
+            "calibration_method": "NONE",
+            "calibration_status": "UNAVAILABLE",
+            "calibration_dataset_identity": f"basketball_{league_id}_{season}",
+            "calibration_cutoff_timestamp": prediction_timestamp,
+        },
+        market_analysis={},
+        uncertainty_info=unc_info,
+        quality_gate_result=gate_res,
+        data_cutoff_timestamp=prediction_timestamp,
+        prediction_timestamp=prediction_timestamp,
+        home_team=home_team.get("name"),
+        away_team=away_team.get("name"),
+        league_name=league.get("name", "NBA"),
+        additional_metadata={
+            "is_live": True,
+            "live_state": lives,
+            "model_version": LIVE_MODEL_VERSION,
+            "feature_version": LIVE_FEATURE_VERSION,
+        },
+    )
+    contract["is_live"] = True
+    contract["prediction_context"] = "LIVE"
+    contract["model_version"] = LIVE_MODEL_VERSION
+    contract["feature_version"] = LIVE_FEATURE_VERSION
+    contract["live_state"] = lives
+    contract["model_inputs"] = live_inputs
+    active_moneyline = contract.get("markets", {}).get("moneyline", raw_markets["moneyline"])
+    contract.setdefault(
+        "confidence",
+        confidence.confidence_flag(active_moneyline, calibration_status="UNAVAILABLE"),
+    )
+    contract.setdefault(
+        "safest", confidence.safest_pick(build_basketball_safest_candidates(validated_markets))
+    )
+    return contract
 
 
 def build_basketball_safest_candidates(markets):
@@ -216,9 +626,13 @@ def predict_game(
     if isinstance(season, bool) or not isinstance(season, int) or season <= 0:
         raise ValueError("Invalid season.")
 
+    _home_source = "provider"
+    _away_source = "provider"
+
     if home_stats_override is not None and away_stats_override is not None:
         home_stats = home_stats_override
         away_stats = away_stats_override
+        _home_source = _away_source = "override"
     else:
         import storage
         import historical_basketball_features
@@ -233,15 +647,38 @@ def predict_game(
             if h_reconstructed is not None and a_reconstructed is not None:
                 home_stats = h_reconstructed
                 away_stats = a_reconstructed
+                _home_source = _away_source = "historical_reconstruction"
             else:
                 home_stats = basketball_api.get_team_statistics(home_id, league_id, season)
                 away_stats = basketball_api.get_team_statistics(away_id, league_id, season)
+                _home_source = _away_source = "provider"
         else:
             home_stats = basketball_api.get_team_statistics(home_id, league_id, season)
             away_stats = basketball_api.get_team_statistics(away_id, league_id, season)
+            _home_source = _away_source = "provider"
 
     home_for, home_against = _extract_scoring(home_stats)
+
     away_for, away_against = _extract_scoring(away_stats)
+
+    # Captured after both scoring pairs are resolved: the previous ordering
+    # referenced away_for before assignment and could raise UnboundLocalError.
+    _model_inputs_payload = {
+        "home_stats": home_stats,
+        "away_stats": away_stats,
+        "stats_source": {"home": _home_source, "away": _away_source},
+        "historical_sample_count": {
+            "home": int(home_stats.get("matches", 0) or 0) if isinstance(home_stats, dict) else 0,
+            "away": int(away_stats.get("matches", 0) or 0) if isinstance(away_stats, dict) else 0,
+        },
+        "home_scoring": {"for": home_for, "against": home_against},
+        "away_scoring": {"for": away_for, "against": away_against},
+        "prediction_timestamp": prediction_timestamp,
+        "data_cutoff_timestamp": data_cutoff_timestamp or game.get("date"),
+        "model_version": getattr(config, "MODEL_VERSION", None),
+        "feature_version": getattr(config, "FEATURE_VERSION", None),
+        "calibration_version": getattr(config, "CALIBRATION_VERSION", None),
+    }
 
     if home_for is None or home_against is None:
         return _insufficient_prediction(game, "Missing or invalid home-team scoring statistics.")
@@ -324,6 +761,7 @@ def predict_game(
         contract["status"] = "INVALID_PROBABILITY"
         contract["insufficient_data"] = True
         contract["reason"] = f"Model probability validation error: {exc}"
+        contract.setdefault("model_inputs", _model_inputs_payload)
         return contract
 
     if prediction_timestamp is None and data_cutoff_timestamp is None:
@@ -397,6 +835,7 @@ def predict_game(
             contract["status"] = "INVALID_CALIBRATED_PROBABILITY"
             contract["insufficient_data"] = True
             contract["reason"] = f"Calibrated probability validation error: {exc}"
+            contract.setdefault("model_inputs", _model_inputs_payload)
             return contract
     elif calib_meta["calibration_status"] == "ERROR":
         calibrated_markets = {}
@@ -514,6 +953,8 @@ def predict_game(
             "source": "sports_knowledge",
             "evidence_status": "UNKNOWN",
         }
+
+    contract.setdefault("model_inputs", _model_inputs_payload)
 
     return contract
 

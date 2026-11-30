@@ -576,7 +576,7 @@ def test_predict_fixture_live_with_valid_scores(monkeypatch, football_fixture):
     assert called_args["away_goals"] == 1
 
 
-def test_predict_fixture_live_with_invalid_scores_defaults_to_zero(monkeypatch, football_fixture):
+def test_predict_fixture_live_with_invalid_scores_refuses_the_prediction(monkeypatch, football_fixture):
     live_fixture = dict(football_fixture)
     live_fixture["fixture"] = dict(football_fixture["fixture"])
     live_fixture["fixture"]["status"] = {"short": "1H", "elapsed": 30}
@@ -595,10 +595,11 @@ def test_predict_fixture_live_with_invalid_scores_defaults_to_zero(monkeypatch, 
 
     monkeypatch.setattr(main.live_model, "live_market_probabilities", fake_live)
 
-    result = main.predict_fixture(live_fixture, 1.35)
-    assert result["is_live"] is True
-    assert called_args["home_goals"] == 0
-    assert called_args["away_goals"] == 0
+    # A live fixture without a trustworthy current score must not be labelled
+    # 0-0: the prediction refuses instead of inventing a match state.
+    with pytest.raises(ValueError):
+        main.predict_fixture(live_fixture, 1.35)
+    assert called_args == {}
 
 
 def test_odds_are_only_fetched_when_requested(

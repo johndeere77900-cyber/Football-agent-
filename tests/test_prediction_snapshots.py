@@ -111,3 +111,57 @@ def test_get_prediction_snapshots_filtering(tmp_path, monkeypatch):
     f201_snaps = storage.get_prediction_snapshots(fixture_id=201)
     assert len(f201_snaps) == 1
     assert f201_snaps[0]["sport"] == "football"
+
+
+def test_snapshot_cycle_identity_and_model_inputs_round_trip(tmp_path, monkeypatch):
+    """A cycle snapshot returns its idempotency key, lifecycle link and exact inputs."""
+    monkeypatch.setattr(storage, "is_neon", lambda: False)
+    monkeypatch.setattr(storage.config, "DB_PATH", str(tmp_path / "test_cycle.db"))
+    storage.init_db()
+
+    key = "football:301:PRE_MATCH:2026-03-30T15:00:00Z"
+    lifecycle_id = "football:espn_soccer:301"
+    model_inputs = {
+        "features": {"home_attack": 1.1, "away_attack": 0.9, "feature_coverage": 1.0},
+        "elo_probabilities": {"home": 0.4, "draw": 0.3, "away": 0.3},
+        "elo_weight": 0.15,
+        "model_version": "v3.0.0",
+        "feature_version": "v3.0.0",
+    }
+    markets = {"match_result": {"home_win": 0.4, "draw": 0.3, "away_win": 0.3}}
+
+    def save():
+        return storage.save_prediction_snapshot(
+            fixture_id=301,
+            prediction_timestamp="2026-03-30T10:00:00Z",
+            kickoff_at="2026-03-30T15:00:00Z",
+            sport="football",
+            league_id=39,
+            season=2026,
+            canonical_home_id="football_team_arsenal",
+            canonical_away_id="football_team_chelsea",
+            home_team="Arsenal",
+            away_team="Chelsea",
+            prediction_context="PRE_MATCH",
+            data_cutoff_timestamp="2026-03-30T10:00:00Z",
+            markets=markets,
+            features=model_inputs["features"],
+            idempotency_key=key,
+            lifecycle_id=lifecycle_id,
+            model_inputs=model_inputs,
+        )
+
+    snap_id = save()
+    snapshots = storage.get_prediction_snapshots(fixture_id=301)
+    assert len(snapshots) == 1
+    snapshot = snapshots[0]
+    assert snapshot["id"] == snap_id
+    assert snapshot["idempotency_key"] == key
+    assert snapshot["lifecycle_id"] == lifecycle_id
+    assert snapshot["model_inputs"] == model_inputs
+    assert snapshot["features"] == model_inputs["features"]
+
+    # A retry with the same idempotency key is never a second snapshot.
+    assert save() == snap_id
+    assert len(storage.get_prediction_snapshots(fixture_id=301)) == 1
+    assert storage.get_prediction_snapshots(fixture_id=301)[0]["model_inputs"] == model_inputs
