@@ -1509,3 +1509,68 @@ def test_verify_results_grades_completed_in_play_fixture_and_defers_live_one(mon
     again = live_lifecycle.verify_results()
     assert again["graded_rows"] == 0
     assert [k for k in _grading_keys() if k.startswith(f"{snapshot_id}:")] == graded
+
+
+# ---------------------------------------------------------------------------
+# Telegram weekly listing and empty-result diagnostics
+# ---------------------------------------------------------------------------
+
+def test_week_request_lists_every_named_sport_over_a_seven_day_window():
+    """'whole week' must be a forward window and must not drop a named sport."""
+    _seed(
+        lifecycle_id="football:api_football:9101",
+        canonical_fixture_key="api_football:9101",
+        provider_fixture_id="9101",
+        kickoff_at=_iso(2),
+    )
+    _seed(
+        lifecycle_id="basketball:espn_basketball:9102",
+        canonical_fixture_key="espn_basketball:9102",
+        sport="basketball",
+        provider="espn_basketball",
+        provider_fixture_id="9102",
+        league_id=12,
+        home_team_id="hornets",
+        away_team_id="wizards",
+        kickoff_at=_iso(4),
+    )
+
+    params = telegram_bot.parse_operation_parameters(
+        "fixtures", "List up coming tracked football and basketball fixtures the whole week"
+    )
+    assert params["sports"] == ["football", "basketball"]
+    assert params["is_next_query"] is True
+    assert params["days_ahead"] == 7
+
+    message = telegram_bot.handle_fixtures_op(params)
+    assert "Arsenal vs Chelsea" in message
+    assert "Hornets vs Wizards" in message
+    # Both sports are answered in one reply, football first.
+    assert message.index("Football Fixtures") < message.index("Basketball Games")
+
+
+def test_fixture_diagnostics_all_dates_count_is_not_date_scoped():
+    """The 'all dates' line must be a real count, not the requested day's rows."""
+    _seed(
+        lifecycle_id="football:api_football:9201",
+        canonical_fixture_key="api_football:9201",
+        provider_fixture_id="9201",
+        kickoff_at=_iso(72),
+    )
+    _seed(
+        lifecycle_id="football:api_football:9202",
+        canonical_fixture_key="api_football:9202",
+        provider_fixture_id="9202",
+        kickoff_at=_iso(72 + 24 * 37),
+    )
+    target_day = (time_utils.local_today() + dt.timedelta(days=3)).isoformat()
+
+    diag = live_lifecycle.diagnostics("football", date_str=target_day, horizon_days=7)
+    assert diag["total"] == 2
+    assert diag["on_date"] == 1
+    assert diag["tracked"] == 1
+    assert diag["tracked_in_horizon"] == 1
+
+    text = telegram_bot._fixture_diagnostics_text("football", target_day, None, 7)
+    assert "Persisted football fixtures (all dates): 2" in text
+    assert "Tracked within the next 7 days: 1" in text
