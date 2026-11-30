@@ -142,6 +142,11 @@ CALIBRATION_DRIFT_OUTCOME_SHIFT_THRESHOLD = 0.100
 # be worse than the preceding window by more than this Brier regression AND the
 # paired interval must exclude zero.
 CALIBRATION_ROLLBACK_BRIER_REGRESSION = 0.010
+# Largest eligible sample cohort handed to the learner. Retrieval takes the most
+# recent eligible graded snapshots first and orders them chronologically
+# afterwards, so the bound can never silently starve evaluation or drift of the
+# newest results. Raise it only with the cost of fitting/bootstrap in mind.
+CALIBRATION_MAX_SAMPLE_COHORT = 5000
 
 # --- Confidence flag thresholds ----------------------------------------------
 CONFIDENCE_HIGH_GAP = 0.20

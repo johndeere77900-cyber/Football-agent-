@@ -8,6 +8,7 @@ disposable fixtures; they are never written to a data-bearing database.
 """
 
 import datetime as dt
+import json
 import os
 import math
 import random
@@ -822,3 +823,165 @@ def test_postgres_promotion_and_rollback_are_transactional(disposable_postgres, 
     assert len(errors) == 1, errors
     assert isinstance(errors[0], lstore.CalibrationConflictError)
     assert lstore.active_calibration_count("football", "all") == 1
+
+
+# ---------------------------------------------------------------------------
+# Retrieval correctness: the newest eligible cohort, not the oldest limited one
+# ---------------------------------------------------------------------------
+
+def _persist_samples(samples, *, status="WON", actual=None, key_prefix="cohort"):
+    """Write graded fixtures straight into the isolated SQLite database.
+
+    Snapshots are inserted in order so their autoincrement ids are deterministic
+    (1..N) and can be predicted by the assertions.
+    """
+    lstore.ensure_schema()
+    conn, _ = storage._connect()
+    try:
+        base_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM prediction_snapshots").fetchone()[0]
+        conn.executemany(
+            "INSERT INTO prediction_snapshots (fixture_id, prediction_timestamp, kickoff_at, "
+            "sport, prediction_context, markets_json, created_at, idempotency_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    900000 + index,
+                    sample["timestamp"],
+                    sample["timestamp"],
+                    "football",
+                    sample.get("prediction_context", "PRE_MATCH"),
+                    json.dumps(sample["raw_probabilities"]),
+                    sample["timestamp"],
+                    f"{key_prefix}:{index}",
+                )
+                for index, sample in enumerate(samples)
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO prediction_grading_ledger (snapshot_id, sport, market, "
+            "actual_outcome_json, settlement_status, graded_at, grading_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    base_id + index + 1,
+                    "football",
+                    "match_result",
+                    json.dumps(actual or {"regulation_goals": [2, 0]}),
+                    status,
+                    sample["timestamp"],
+                    f"{key_prefix}-grading:{index}",
+                )
+                for index, sample in enumerate(samples)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_retrieval_selects_the_newest_eligible_cohort():
+    samples = _dataset(5203, id_base=1)
+    _persist_samples(samples)
+
+    # The newest region also carries LIVE, unverified and duplicate ledger rows.
+    live_samples = _dataset(5, id_base=9000, context="LIVE", start=samples[-1]["timestamp_dt"] + dt.timedelta(days=1))
+    _persist_samples(live_samples, key_prefix="live")
+    # Two PRE_MATCH snapshots whose result was never verified sit at the very
+    # top of the timeline: they must be excluded without consuming cohort slots.
+    unverified = _dataset(
+        2, id_base=9500, start=samples[-1]["timestamp_dt"] + dt.timedelta(days=2)
+    )
+    _persist_samples(unverified, status="PENDING", key_prefix="pending")
+
+    conn, _ = storage._connect()
+    try:
+        conn.executemany(
+            "INSERT INTO prediction_grading_ledger (snapshot_id, sport, market, "
+            "actual_outcome_json, settlement_status, graded_at, grading_key) "
+            "VALUES (?, 'football', 'match_result', ?, 'WON', ?, ?)",
+            [
+                (5201, json.dumps({"regulation_goals": [2, 0]}), samples[-3]["timestamp"], "duplicate-1"),
+                (5200, json.dumps({"regulation_goals": [2, 0]}), samples[-4]["timestamp"], "duplicate-2"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    retrieved = lstore.get_graded_samples("football", limit=5000)
+    ids = [sample["snapshot_id"] for sample in retrieved]
+
+    # The newest 5,000 eligible PRE_MATCH ids, oldest of the cohort first.
+    assert len(retrieved) == 5000
+    assert ids == list(range(204, 5204))
+    # The 203 oldest records are outside the selected cohort.
+    assert not set(ids) & set(range(1, 204))
+    # Unverified snapshots are excluded and did not shorten the cohort.
+    assert not set(ids) & {5209, 5210}
+    # LIVE snapshots neither enter the PRE_MATCH cohort nor consume its slots.
+    assert all(sample["prediction_context"] == "PRE_MATCH" for sample in retrieved)
+    assert not set(ids) & {5204, 5205, 5206, 5207, 5208}
+    # Verified duplicates are collapsed; unverified newest rows are excluded and
+    # back-filled from older eligible records instead of shortening the cohort.
+    assert len({sample["snapshot_id"] for sample in retrieved}) == 5000
+    # Chronological ordering for training / walk-forward consumption.
+    stamps = [sample["timestamp_dt"] for sample in retrieved]
+    assert stamps == sorted(stamps)
+    assert [sample["timestamp"] for sample in lstore.get_graded_samples("football", limit=5000)] == [
+        sample["timestamp"] for sample in retrieved
+    ]
+
+    live_rows = lstore.get_graded_samples("football", context="LIVE")
+    assert [sample["snapshot_id"] for sample in live_rows] == [5204, 5205, 5206, 5207, 5208]
+
+    # Cutoff filtering stays strict and still selects the newest eligible subset.
+    cutoff = samples[5000]["timestamp"]
+    window = lstore.get_graded_samples("football", before=cutoff, limit=5000)
+    assert len(window) == 5000
+    assert all(sample["timestamp_dt"] < time_utils.parse_utc_datetime(cutoff) for sample in window)
+    assert [sample["snapshot_id"] for sample in window] == list(range(1, 5001))
+
+
+def test_large_cohort_keeps_evaluation_and_drift_windows_recent():
+    samples = _dataset(5203, id_base=1)
+    _persist_samples(samples)
+
+    cohort = lstore.get_graded_samples("football", limit=600)
+    assert [sample["snapshot_id"] for sample in cohort] == list(range(4604, 5204))
+
+    split = calibration.chronological_split(cohort, 100, 100, 2, 25)
+    assert split["reason"] is None
+    # Evaluation is the most recent part of the *retrieved* cohort, never a
+    # stale window sitting 4,600 samples behind the newest results.
+    assert split["evaluation_end"] == samples[-1]["timestamp"]
+    assert split["evaluation_start"] > split["train_start"]
+    assert len(split["train"]) + len(split["evaluation"]) == len(cohort)
+    assert {sample["snapshot_id"] for sample in split["train"]}.isdisjoint(
+        {sample["snapshot_id"] for sample in split["evaluation"]}
+    )
+    assert split["windows"][-1]["end"] == samples[-1]["timestamp"]
+
+    settings = calibration._learning_settings()
+    drift = calibration.drift_report(cohort, "football", None, settings)
+    assert drift["status"] == "evaluated"
+    assert drift["reference"]["start"] == cohort[-100]["timestamp"]
+    assert drift["reference"]["end"] == cohort[-51]["timestamp"]
+    assert drift["recent"]["start"] == cohort[-50]["timestamp"]
+    assert drift["recent"]["end"] == samples[-1]["timestamp"]
+
+    # The end-to-end learner honours the configured cohort bound and reports the
+    # exact window it used.
+    monkeypatch_limit = config.CALIBRATION_MAX_SAMPLE_COHORT
+    config.CALIBRATION_MAX_SAMPLE_COHORT = 600
+    try:
+        result = calibration.evaluate_and_promote("football", cutoff_timestamp=_cutoff(samples))
+    finally:
+        config.CALIBRATION_MAX_SAMPLE_COHORT = monkeypatch_limit
+    evidence = result["evidence"]
+    assert evidence["retrieval_limit"] == 600
+    assert evidence["sample_window"]["newest"] == samples[-1]["timestamp"]
+    assert evidence["sample_window"]["oldest"] == samples[-600]["timestamp"]
+    assert evidence["sample_window"]["truncated"] is True
+    assert evidence["eligible_sample_count"] == 600
+    assert evidence["split"]["evaluation_end"] == samples[-1]["timestamp"]
+    assert result["status"] in {"promoted", "candidate_kept", "rejected"}

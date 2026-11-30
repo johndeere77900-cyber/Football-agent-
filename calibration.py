@@ -1137,6 +1137,7 @@ def evaluate_and_promote(
     # observations were unusable (invalid/non-normalized probabilities, unknown
     # outcomes, missing timestamps) rather than only the surviving count.
     screening_rows, screening_excluded = _sample_losses(samples, sport_key, None)
+    cohort_limit = int(getattr(config, "CALIBRATION_MAX_SAMPLE_COHORT", 5000))
 
     evidence: Dict[str, Any] = {
         "learning_version": getattr(config, "CALIBRATION_LEARNING_VERSION", "unknown"),
@@ -1148,6 +1149,14 @@ def evaluate_and_promote(
         "evaluation_config": settings,
         "eligible_sample_count": len(samples),
         "usable_sample_count": len(screening_rows),
+        # The exact retrieval window, so evaluation/drift can be audited against
+        # the cohort that was actually selected (newest eligible records first).
+        "retrieval_limit": cohort_limit,
+        "sample_window": {
+            "oldest": samples[0].get("timestamp") if samples else None,
+            "newest": samples[-1].get("timestamp") if samples else None,
+            "truncated": bool(samples) and len(samples) >= cohort_limit,
+        },
         "excluded": dict(screening_excluded),
         "excluded_count": sum(screening_excluded.values()),
         "sample_filter": {

@@ -1317,20 +1317,35 @@ def active_calibration_count(sport, scope="all"):
         conn.close()
 
 
-def get_graded_samples(sport, before=None, limit=5000, context="PRE_MATCH"):
+def get_graded_samples(sport, before=None, limit=None, context="PRE_MATCH"):
     """
-    Verified, graded snapshots in chronological order.
+    The most recent verified, graded snapshots, returned chronologically.
 
     Only ledger rows settled as WON/LOST are returned, so learning never trains
     on unverified, conflicting or incomplete results. ``context`` selects the
     snapshot kind: PRE_MATCH snapshots are the only ones a pre-match calibration
     may learn from, so LIVE snapshots are excluded unless explicitly requested.
-    Samples are deduplicated by snapshot id and ordered by the parsed
-    prediction timestamp (then id), never by raw text ordering.
+
+    Selection takes the NEWEST eligible cohort (descending prediction timestamp,
+    then descending id) and only then orders it chronologically for training,
+    evaluation and walk-forward processing. Ordering the query ascending before
+    applying the limit would hand the learner the oldest records and silently
+    drop recent results once the database held more than ``limit`` samples, which
+    would stale the evaluation and drift windows.
+
+    Rows are paged newest-first with a keyset cursor so that samples which are
+    rejected during validation (unparseable timestamp, missing outcome) are
+    back-filled rather than silently shrinking the cohort; the cursor keeps the
+    selection deterministic for the same eligible dataset. Samples are
+    deduplicated by snapshot id and ordered by the parsed prediction timestamp
+    (then id), never by raw text ordering.
     """
     from time_utils import parse_utc_datetime
 
     ensure_schema()
+    if limit is None:
+        limit = getattr(config, "CALIBRATION_MAX_SAMPLE_COHORT", 5000)
+    page_size = max(1, int(limit))
     conn, db_type = storage._connect()
     ph = "%s" if db_type == "postgres" else "?"
     primary_market = "match_result" if str(sport).lower() == "football" else "moneyline"
@@ -1346,63 +1361,82 @@ def get_graded_samples(sport, before=None, limit=5000, context="PRE_MATCH"):
     if before:
         clauses.append("s.prediction_timestamp < " + ph)
         params.append(before)
-    sql = (
-        "SELECT s.id, s.prediction_timestamp, s.markets_json, g.actual_outcome_json, "
-        "COALESCE(s.prediction_context, 'PRE_MATCH') "
-        "FROM prediction_snapshots s JOIN prediction_grading_ledger g ON g.snapshot_id = s.id "
-        f"WHERE {' AND '.join(clauses)} "
-        f"ORDER BY s.prediction_timestamp ASC, s.id ASC LIMIT {ph}"
-    )
-    params.append(int(limit))
-    try:
-        if db_type == "postgres":
-            with conn.cursor() as cur:
-                cur.execute(sql, params)
-                rows = cur.fetchall()
-        else:
-            rows = conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
 
     cutoff_dt = parse_utc_datetime(before) if before else None
     samples = []
     seen_snapshots = set()
-    for row in rows:
-        if row[0] in seen_snapshots:
-            continue
-        seen_snapshots.add(row[0])
-        sample_dt = parse_utc_datetime(row[1])
-        if sample_dt is None:
-            # An unparseable prediction timestamp cannot be ordered or proven
-            # point-in-time, so it never enters learning.
-            continue
-        if cutoff_dt is not None and not sample_dt < cutoff_dt:
-            continue
-        markets = _loads(row[2]) or {}
-        actual = _loads(row[3]) or {}
-        result = None
-        if str(sport).lower() == "football":
-            reg = actual.get("regulation_goals")
-            if isinstance(reg, (list, tuple)) and len(reg) == 2 and None not in reg:
-                home, away = int(reg[0]), int(reg[1])
-                result = "home_win" if home > away else ("away_win" if away > home else "draw")
-        else:
-            pts = actual.get("match_goals")
-            if isinstance(pts, (list, tuple)) and len(pts) == 2 and None not in pts:
-                home, away = int(pts[0]), int(pts[1])
-                result = "home_win" if home > away else "away_win"
-        if result is None:
-            continue
-        samples.append(
-            {
-                "snapshot_id": row[0],
-                "timestamp": row[1],
-                "timestamp_dt": sample_dt,
-                "raw_probabilities": markets,
-                "actual": result,
-                "prediction_context": row[4],
-            }
-        )
+    keyset_timestamp = None
+    keyset_id = None
+    try:
+        while len(samples) < page_size:
+            page_clauses = list(clauses)
+            page_params = list(params)
+            if keyset_timestamp is not None:
+                page_clauses.append(
+                    "(s.prediction_timestamp < " + ph + " OR (s.prediction_timestamp = " + ph
+                    + " AND s.id < " + ph + "))"
+                )
+                page_params.extend([keyset_timestamp, keyset_timestamp, keyset_id])
+            sql = (
+                "SELECT s.id, s.prediction_timestamp, s.markets_json, g.actual_outcome_json, "
+                "COALESCE(s.prediction_context, 'PRE_MATCH') "
+                "FROM prediction_snapshots s JOIN prediction_grading_ledger g ON g.snapshot_id = s.id "
+                f"WHERE {' AND '.join(page_clauses)} "
+                f"ORDER BY s.prediction_timestamp DESC, s.id DESC LIMIT {ph}"
+            )
+            page_params.append(page_size)
+            if db_type == "postgres":
+                with conn.cursor() as cur:
+                    cur.execute(sql, page_params)
+                    rows = cur.fetchall()
+            else:
+                rows = conn.execute(sql, page_params).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                if len(samples) >= page_size:
+                    break
+                if row[0] in seen_snapshots:
+                    continue
+                sample_dt = parse_utc_datetime(row[1])
+                if sample_dt is None:
+                    # An unparseable prediction timestamp cannot be ordered or
+                    # proven point-in-time, so it never enters learning.
+                    continue
+                if cutoff_dt is not None and not sample_dt < cutoff_dt:
+                    continue
+                markets = _loads(row[2]) or {}
+                actual = _loads(row[3]) or {}
+                result = None
+                if str(sport).lower() == "football":
+                    reg = actual.get("regulation_goals")
+                    if isinstance(reg, (list, tuple)) and len(reg) == 2 and None not in reg:
+                        home, away = int(reg[0]), int(reg[1])
+                        result = "home_win" if home > away else ("away_win" if away > home else "draw")
+                else:
+                    pts = actual.get("match_goals")
+                    if isinstance(pts, (list, tuple)) and len(pts) == 2 and None not in pts:
+                        home, away = int(pts[0]), int(pts[1])
+                        result = "home_win" if home > away else "away_win"
+                if result is None:
+                    continue
+                seen_snapshots.add(row[0])
+                samples.append(
+                    {
+                        "snapshot_id": row[0],
+                        "timestamp": row[1],
+                        "timestamp_dt": sample_dt,
+                        "raw_probabilities": markets,
+                        "actual": result,
+                        "prediction_context": row[4],
+                    }
+                )
+            keyset_timestamp, keyset_id = rows[-1][1], rows[-1][0]
+            if keyset_timestamp is None or len(rows) < page_size:
+                break
+    finally:
+        conn.close()
+
     samples.sort(key=lambda s: (s["timestamp_dt"], s["snapshot_id"]))
     return samples
 
