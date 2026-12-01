@@ -89,7 +89,7 @@ def test_manual_routes_delegate_to_the_keyless_lifecycle(monkeypatch):
     main.run_grading_basketball()
 
     assert calls == [
-        ("discover", {"sport": "football", "horizon_days": 0, "start_date": "2025-01-10"}),
+        ("discover", {"sport": "football", "horizon_days": 1, "start_date": "2025-01-09"}),
         (
             "prematch",
             {
@@ -99,7 +99,7 @@ def test_manual_routes_delegate_to_the_keyless_lifecycle(monkeypatch):
                 "league_id": 39,
             },
         ),
-        ("discover", {"sport": "basketball", "horizon_days": 0, "start_date": "2025-01-10"}),
+        ("discover", {"sport": "basketball", "horizon_days": 1, "start_date": "2025-01-09"}),
         (
             "prematch",
             {"limit": 1, "sport": "basketball", "date_str": "2025-01-10"},

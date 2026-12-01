@@ -236,7 +236,7 @@ def test_manual_acquisition_commands_run_on_the_keyless_lifecycle(monkeypatch):
 
     assert (
         "discover",
-        {"sport": "basketball", "horizon_days": 0, "start_date": "2026-12-01"},
+        {"sport": "basketball", "horizon_days": 1, "start_date": "2026-11-30"},
     ) in calls
     assert (
         "prematch",
@@ -244,6 +244,35 @@ def test_manual_acquisition_commands_run_on_the_keyless_lifecycle(monkeypatch):
     ) in calls
     assert ("verify_results", {"sport": "basketball"}) in calls
     assert ("grade", {"sport": "basketball"}) in calls
+
+
+def test_manual_discovery_covers_the_adjacent_scoreboard_date(monkeypatch):
+    # A Lagos calendar day starts at the previous UTC date's 23:00Z, and provider
+    # scoreboards are labelled by their own (US) date, so a manual run for local
+    # day N must discover the N-1 and N scoreboards.
+    import main
+
+    windows = []
+    monkeypatch.setattr(main.storage, "init_db", lambda: None)
+    monkeypatch.setattr(
+        live_lifecycle,
+        "discover",
+        lambda **kwargs: windows.append(kwargs)
+        or {"discovered": 0, "provider_counts": {}},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "prematch",
+        lambda **kwargs: {"processed": 0, "snapshots_saved": 0},
+    )
+
+    main.run_daily("2026-12-01", limit=1)
+    main.run_daily_basketball("2026-12-01", 1)
+
+    assert windows == [
+        {"sport": "football", "horizon_days": 1, "start_date": "2026-11-30"},
+        {"sport": "basketball", "horizon_days": 1, "start_date": "2026-11-30"},
+    ]
 
 
 def test_retired_provider_diagnostics_refuse_to_run():

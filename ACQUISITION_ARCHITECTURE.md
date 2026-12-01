@@ -333,6 +333,14 @@ and the adapter modules are preserved; only reachability changed.
 | Historical basketball fallback | API-Basketball pagination | never attempted unless `ENABLE_RETIRED_PROVIDER_RESOLVER=1`; reports `api_basketball_retired_provider` |
 | `DataResolver` construction | raised unless opted in (broke keyless historical sync) | keyless; each retired *route* fails closed with `RuntimeError` |
 
+Manual runs discover the requested local date **and the previous provider
+scoreboard date**: a Lagos day starts at the previous UTC date's `23:00Z`, while
+ESPN labels a scoreboard by its own (US) date, so a single-label discovery missed
+late-UTC NBA games. `prematch` still filters strictly by the requested local date.
+Verified locally with no retired credentials in the environment: football
+`--date 2026-12-02 --limit 2` discovered 10 and saved 2 snapshots; basketball
+`--sport basketball --date 2026-12-02 --limit 3` discovered 19 and saved 3.
+
 Immutable snapshots and grading are untouched: `predictions` rows, 
 `prediction_snapshots`, `prediction_grading_ledger` and historical fixtures are
 never deleted or rewritten by this change.

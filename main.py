@@ -22,7 +22,7 @@ import argparse
 import math
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -2109,10 +2109,17 @@ def run_daily(
 
     import live_lifecycle
 
+    # A local calendar day spans the previous UTC day's 23:00Z onward, while a
+    # provider scoreboard is labelled by its own (US) date. Discovering the
+    # previous label as well is what keeps late-UTC fixtures on the requested
+    # local day; prematch then filters strictly by the local date.
+    discovery_start = (
+        datetime.strptime(date_str, "%Y-%m-%d").date() - timedelta(days=1)
+    ).isoformat()
     discovery = live_lifecycle.discover(
         sport="football",
-        horizon_days=0,
-        start_date=date_str,
+        horizon_days=1,
+        start_date=discovery_start,
     )
     providers = ", ".join(sorted(discovery.get("provider_counts") or {})) or "none"
     print(
@@ -2392,10 +2399,15 @@ def run_daily_basketball(
 
     import live_lifecycle
 
+    # See run_daily: the local day starts on the previous UTC date, and the NBA
+    # scoreboard is labelled by its own (US) date.
+    discovery_start = (
+        datetime.strptime(date_str, "%Y-%m-%d").date() - timedelta(days=1)
+    ).isoformat()
     discovery = live_lifecycle.discover(
         sport="basketball",
-        horizon_days=0,
-        start_date=date_str,
+        horizon_days=1,
+        start_date=discovery_start,
     )
     print(
         f"Discovered {discovery.get('discovered', 0)} basketball game(s) "
