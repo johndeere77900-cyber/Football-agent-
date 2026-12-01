@@ -169,3 +169,34 @@ def test_empty_listing_does_not_ask_for_a_retired_credential(monkeypatch):
     assert "No tracked basketball games found" in message
     assert "API_BASKETBALL_KEY" not in message
     assert "API_FOOTBALL_KEY" not in message
+
+
+def test_legacy_basketball_cli_paths_fail_closed_without_opt_in(monkeypatch):
+    # API-Basketball is retired from active operations. The legacy CLI entry
+    # points must refuse to run rather than quietly reaching the retired API.
+    monkeypatch.delenv("ENABLE_RETIRED_PROVIDER_RESOLVER", raising=False)
+    import main
+
+    assert main._retired_provider_opt_in_enabled() is False
+    with pytest.raises(SystemExit):
+        main.run_daily_basketball("2026-12-01", 1)
+    with pytest.raises(SystemExit):
+        main.run_grading_basketball()
+
+
+def test_insufficient_prediction_does_not_label_unknown_provenance_as_retired():
+    import main
+
+    result = main._insufficient_prediction(
+        {
+            "fixture": {"id": 1, "date": "2026-12-02T18:00:00Z"},
+            "league": {"id": 39, "season": 2026, "name": "Premier League"},
+            "teams": {
+                "home": {"id": "arsenal", "name": "Arsenal"},
+                "away": {"id": "chelsea", "name": "Chelsea"},
+            },
+        },
+        False,
+        "no upstream data",
+    )
+    assert result["provenance"]["provider"] not in RETIRED

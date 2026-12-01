@@ -688,3 +688,34 @@ def test_backtest_status_exact_request_id_lookup():
     # Fallback to latest when no ID given
     res_latest = telegram_bot.handle_backtest_status_op({})
     assert "req_bt_newer_000" in res_latest
+
+
+def test_basketball_only_fixture_request_routes_to_fixtures():
+    # "basketball games today" names no fixture keyword and no prediction verb;
+    # it used to fall through to the greeting and answer a fixture request with
+    # help text.
+    operation, params = telegram_bot.resolve_operation("basketball games today")
+    assert operation == "fixtures"
+    assert params["sports"] == ["basketball"]
+
+
+def test_per_sport_listing_routes_to_fixtures_with_the_right_date():
+    for text, expected_date_label in (
+        ("basketball games tomorrow", "tomorrow"),
+        ("football matches tonight", "today"),
+        ("nba games upcoming", "today"),
+    ):
+        operation, params = telegram_bot.resolve_operation(text)
+        assert operation == "fixtures", text
+        assert params["date_label"] == expected_date_label, text
+
+
+def test_prediction_request_is_not_treated_as_a_listing():
+    operation, _ = telegram_bot.resolve_operation("predict basketball games tomorrow")
+    assert operation == "basketball"
+
+
+def test_fixture_listing_helper_requires_a_horizon_or_a_sport():
+    assert telegram_bot.requests_fixture_list("the weather feels strange") is False
+    assert telegram_bot.requests_fixture_list("basketball games today") is True
+    assert telegram_bot.requests_fixture_list("football fixtures") is True

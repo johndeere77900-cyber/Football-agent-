@@ -1271,7 +1271,7 @@ def _insufficient_prediction(
         "odds_comparison": None,
         "elo_cross_check": None,
         "provenance": {
-            "provider": prov_meta.get("data_source") or prov_meta.get("provider", "api_football"),
+            "provider": prov_meta.get("data_source") or prov_meta.get("provider") or "unknown",
             "fallback_used": prov_meta.get("fallback_used", False),
             "fallback_reason": prov_meta.get("fallback_reason"),
             "data_scope": f"league_{league.get('id')}_season_{league.get('season')}",
@@ -1279,6 +1279,22 @@ def _insufficient_prediction(
             "as_of": now_utc,
         },
     }
+
+
+def _retired_provider_opt_in_enabled():
+    """True only for an explicitly authorized legacy/historical run.
+
+    API-Football, football-data.org and API-Basketball are retired from active
+    acquisition. The retired resolver and the legacy API-Basketball CLI paths
+    stay reachable behind this single opt-in so historical work is preserved,
+    but no default environment, scheduled workflow or Telegram operation can
+    reach them.
+    """
+    return os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def _load_active_calibrator(sport, league_id=None, season=None, cutoff_timestamp=None):
@@ -1356,7 +1372,7 @@ def predict_fixture(
         prov_meta.get("provider")
         or prov_meta.get("data_source")
         or fixture.get("source")
-        or ("api_football" if os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER") in ("1", "true", "TRUE", "yes") else "")
+        or ("api_football" if _retired_provider_opt_in_enabled() else "")
     )
 
     # Enforce Provider ID Isolation: a fixture's team ids belong to the namespace
@@ -1485,7 +1501,7 @@ def predict_fixture(
             # acquisition. Their resolver is reachable only for an explicitly
             # authorized legacy/historical run, so the autonomous lifecycle can
             # never treat a retired provider as a silent fallback.
-            if os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER") not in ("1", "true", "TRUE", "yes"):
+            if not _retired_provider_opt_in_enabled():
                 return _insufficient_prediction(
                     fixture,
                     is_live,
@@ -2692,6 +2708,12 @@ def run_daily_basketball(
     date_str,
     limit=None,
 ):
+    if not _retired_provider_opt_in_enabled():
+        raise SystemExit(
+            "Basketball acquisition now runs on ESPN NBA through the autonomous lifecycle. "
+            "The legacy API-Basketball CLI path is retired from active operations; set "
+            "ENABLE_RETIRED_PROVIDER_RESOLVER=1 only for an authorized historical run."
+        )
     validate_date_string(date_str)
     validate_positive_int(limit, "limit")
 
@@ -2842,6 +2864,13 @@ def run_daily_basketball(
 
 
 def run_grading_basketball():
+    if not _retired_provider_opt_in_enabled():
+        raise SystemExit(
+            "Basketball grading now runs on ESPN NBA results through the autonomous "
+            "lifecycle. The legacy API-Basketball grading path is retired from active "
+            "operations; set ENABLE_RETIRED_PROVIDER_RESOLVER=1 only for an authorized "
+            "historical run."
+        )
     storage.init_basketball_db()
 
     pending = (

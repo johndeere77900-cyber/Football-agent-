@@ -82,6 +82,14 @@ so a retired provider cannot be reached from active operation. Running discovery
 or prediction with the flag unset yields an explicit
 `failure_stage="provider_retired"` instead of an API-Football call.
 
+The two legacy basketball CLI entry points (`main.run_daily_basketball`,
+`main.run_grading_basketball`) still contain their original API-Basketball calls
+for historical compatibility and are now guarded by the same opt-in
+(`main._retired_provider_opt_in_enabled()`). Without it they exit with an explicit
+message naming ESPN NBA as the active channel, instead of reaching the retired
+API. `_insufficient_prediction()` no longer labels an unknown provider as
+`api_football`.
+
 ## 3. Historical-only integrations (preserved)
 
 | Integration | Role |
@@ -156,3 +164,124 @@ the table stays `DISCOVERED` by design (identity never fabricates a canonical id
   an explicit `team_identity.register_canonical_team_identity()` call).
 * Provider coverage is limited to the twelve configured football competitions and
   the NBA. Nothing else is claimed.
+
+## 8. Per-sport listing routing (fixed 2026-12-01)
+
+The operation router only recognised the literal words `fixtures`, `schedule`,
+`upcoming matches` and `upcoming games`. A per-sport request phrased as
+`basketball games today` therefore matched no fixture keyword and no prediction
+verb, fell through to the greeting branch and answered a fixture question with
+the help text. `telegram_bot.requests_fixture_list()` now treats a listing noun
+(`fixture(s)`, `game(s)`, `match(es)`, `schedule`) plus a date/horizon word (or a
+named sport) as a listing, and any prediction verb (`predict`, `prediction`,
+`forecast`, `pick`, `tips`, `analyze`, `research`, `betting`) keeps the message on
+the prediction path. Football and basketball now reach `handle_fixtures_op`
+through the same router rule and the same date boundary code.
+
+## 9. Production verification (2026-12-01)
+
+Everything in this section was executed against the production Neon database and
+the real providers; it is not a test-suite result.
+
+### Controlled discovery run (authorized, non-destructive)
+
+* `live_lifecycle.discover(horizon_days=14)`, 688 s.
+* Competitions queried: 12 football (`39, 140, 135, 78, 61, 2, 3, 5, 1, 4, 88, 94`)
+  and NBA (`12`).
+* `discovered=256`, `tracked=214`, `unresolved=33`, `identity_failures=0`,
+  `provider_conflicts=0`, `stage_failures=[]`.
+* Providers: `espn_soccer` and `espn_nba` returned data for all 14 days
+  (`provider_counts` 14 / 14). `fotmob` was **skipped as isolated**
+  (`http_401`, see §10).
+* Outbound HTTP audit of the run (urllib + requests intercepted): 26 requests to
+  `site.api.espn.com` (all `200`) and 1 to `www.fotmob.com` (`401`).
+  **Zero** requests to any retired provider host.
+
+### Pre-match stage
+
+`live_lifecycle.prematch()`: `considered=214`, `eligible=214`, `processed=214`,
+`snapshots_saved=214`, `error_classes={}`, `stage_failures=[]`,
+`unresolved_skipped=33`, `expired=44`.
+
+### Persisted production state after the run
+
+| Table / measure | Value |
+| --- | --- |
+| `prediction_snapshots` football `PRE_MATCH` | 148 |
+| `prediction_snapshots` basketball `PRE_MATCH` | 75 |
+| snapshots with a duplicate `(sport, fixture_id)` | 0 |
+| snapshots with no matching lifecycle row | 0 |
+| `PRE_MATCH` snapshots with `data_cutoff_timestamp >= kickoff_at` | 0 |
+| `PRE_MATCH` snapshots carrying live-context markers | 0 |
+| `live_match_observations` | 0 |
+| `live_match_lifecycle` rows on a retired provider | 0 |
+| `lifecycle_events` `prediction_generated` / `snapshot_persisted` | 223 / 223 |
+
+Lifecycle provider usage: `espn_soccer` 214, `espn_nba` 83, `fotmob` 3 (legacy
+rows from the previously verified FotMob feed).
+
+Basketball snapshots store their immutable model inputs in `model_inputs_json`
+(per-team scoring averages with `provider_provenance: espn_nba`,
+`games_used` 19–22, retrieval timestamps); football snapshots use
+`features_json` (attack/defence/league average/H2H coverage). Neither contains a
+value that was not acquired from the named provider.
+
+### Telegram, production data, handler level
+
+`handle_fixtures_op` was driven against the production database through
+`resolve_operation` (read-only session). Africa/Lagos local date `2026-12-01`:
+
+| Request | Resolved | Result |
+| --- | --- | --- |
+| football fixtures today | `2026-12-01`, `[2026-11-30T23:00Z, 2026-12-01T23:00Z)` | 1 fixture, `21:00 WAT` |
+| basketball games today | same window | 0 games + diagnostics (`33` persisted, `0` on the date) |
+| football fixtures tomorrow | `2026-12-02`, `[2026-12-01T23:00Z, 2026-12-02T23:00Z)` | 9 fixtures, `19:00–21:30 WAT` |
+| basketball games tomorrow | same window | 8 games, `01:00–05:00 WAT` |
+| football, whole week | 7-day forward horizon | 10 fixtures, all inside the horizon |
+| basketball, whole week | 7-day forward horizon | 10 games, all inside the horizon |
+| both sports today / week | both | football and basketball sections in one reply |
+
+The basketball games stored with UTC kickoffs `2026-12-01T23:00Z..2026-12-02T04:00Z`
+are listed under **2026-12-02** and displayed `01:00–05:00 WAT`, which is the
+defect the date correction fixes: they are `2026-12-01` in UTC but belong to the
+Lagos day `2026-12-02`.
+
+### Boundary verification (isolated SQLite lifecycle DB, real handler path)
+
+Seeded kickoffs, driven through `telegram_bot.process_telegram_update()`:
+
+* UTC `2026-11-30T23:30Z` → Lagos `2026-12-01 00:30` — listed today, not tomorrow.
+* UTC `2026-12-01T23:30Z` → Lagos `2026-12-02 00:30` — listed tomorrow, not today.
+* UTC `2026-12-01T22:45Z` → Lagos `2026-12-01 23:45` — near-midnight fixture stays today.
+* Football and basketball used the identical interval (`23:00Z` boundary) and the
+  identical formatter.
+* A fixture nine days out never appeared in a today or tomorrow listing.
+
+### Autonomous workflow readiness
+
+`.github/workflows/autonomous.yml` checks out the repository default branch,
+targets `secrets.NEON_DATABASE_URL` with `REQUIRE_NEON=true` in every stage,
+invokes `main.py --autonomous {discover,prematch,live,verify-results,learn}`,
+never sets `ENABLE_RETIRED_PROVIDER_RESOLVER`, never references a retired
+credential, and gates every schedule on `vars.AUTONOMOUS_SCHEDULES_ENABLED`.
+Discovery failures are reported through `stage_failures` and fail the job;
+per-fixture ineligibility is reported through `error_classes` only.
+
+**Caveat:** the scheduled workflows run `main`. Until this branch is merged they
+keep executing the pre-fix code.
+
+## 10. Known limitation: FotMob now requires authentication
+
+On 2026-12-01 `https://www.fotmob.com/api/data/matches?date=YYYYMMDD` began
+returning `HTTP 401` (previously `200`; the last successful FotMob observation was
+`2026-12-01T00:08:34Z`). All variants tried — no headers, a browser User-Agent,
+and an `x-mas` placeholder — return `401`, so this is a server-side access change,
+not a parsing bug. No header, token or signing scheme is fabricated to work
+around it.
+
+`provider_health` records the failure (`authentication_failure`, `http_401`) and
+`live_lifecycle` isolates the provider for the cycle, so football discovery and
+pre-match continue on `espn_soccer` alone. Practical impact: the FotMob second
+opinion, xG and possession fields are unavailable while the block lasts; the
+fixture list, kickoff times, results and pre-match predictions are unaffected
+because ESPN supplies them.

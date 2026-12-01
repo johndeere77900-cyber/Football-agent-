@@ -76,6 +76,31 @@ DEFAULT_HORIZON_DAYS = 14
 _WEEK_PATTERN = re.compile(r"\b(?:whole|this|next|the|coming|full)\s+week\b|\bweekly\b")
 _UPCOMING_MARKERS = ("next", "upcoming", "up coming", "coming up", "ahead of us")
 
+# A listing does not have to say "fixtures": "basketball games today" and "what
+# matches are on tomorrow" ask exactly the same question. Only a prediction verb
+# turns those same nouns into a prediction request, so a per-sport listing is
+# recognised by its noun plus a date/horizon (or a named sport) instead.
+_LISTING_NOUNS = {
+    "fixture",
+    "fixtures",
+    "game",
+    "games",
+    "match",
+    "matches",
+    "schedule",
+    "schedules",
+}
+_PREDICTION_VERBS = (
+    "predict",
+    "prediction",
+    "forecast",
+    "pick",
+    "tips",
+    "analyze",
+    "research",
+    "betting",
+)
+
 WEEKDAYS = [
     "monday",
     "tuesday",
@@ -451,6 +476,34 @@ def sports_named_in(text):
 def week_requested_in(text):
     """True when the message asks for a whole week rather than one day."""
     return bool(_WEEK_PATTERN.search(normalize_text(text)))
+
+
+def requests_fixture_list(text):
+    """True when the message asks which games/matches are on, not for a forecast.
+
+    "basketball games today" previously matched no fixture keyword and no
+    prediction verb, so it fell through to the greeting: a per-sport fixture
+    request was answered with the help text instead of that day's games.
+    """
+    normalized = normalize_text(text)
+    tokens = set(re.findall(r"[a-z0-9]+", normalized))
+    if not tokens & _LISTING_NOUNS:
+        return False
+    if any(verb in normalized for verb in _PREDICTION_VERBS):
+        return False
+    horizon_tokens = {
+        "today",
+        "tonight",
+        "tomorrow",
+        "week",
+        "weekend",
+        "next",
+        "upcoming",
+        "coming",
+    } | set(WEEKDAYS)
+    return bool(tokens & horizon_tokens) or bool(
+        tokens & {"football", "soccer", "basketball", "nba"}
+    )
 
 
 def parse_season(text):
@@ -1324,7 +1377,7 @@ def resolve_operation(text):
         if not any(k in normalized for k in ("predict", "backtest", "forecast", "pick")):
             return "details", parse_operation_parameters("details", raw_text)
 
-    if any(k in normalized for k in ("fixtures", "schedule", "upcoming matches", "upcoming games")):
+    if any(k in normalized for k in ("fixtures", "schedule", "upcoming matches", "upcoming games")) or requests_fixture_list(normalized):
         return "fixtures", parse_operation_parameters("fixtures", raw_text)
 
     if "basketball" in normalized or "nba" in normalized:
