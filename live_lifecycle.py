@@ -197,10 +197,12 @@ def _fail(
         if exhausted
         else (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=min(60, 2 ** min(retry, 5)))).isoformat()
     )
+    import secret_redaction
+
     updated = lstore.update_lifecycle(
         row["lifecycle_id"],
         retry_count=retry,
-        error_state=str(error)[:500],
+        error_state=secret_redaction.redact_secrets(error, limit=500),
         error_class=(f"{error_class}_exhausted" if exhausted else error_class),
         next_retry_at=next_retry,
     )
@@ -2226,7 +2228,7 @@ def _grade_row(
 # Result pipeline: verify -> grade -> persist -> historical update
 # ---------------------------------------------------------------------------
 
-def grade(limit: Optional[int] = None) -> Dict[str, Any]:
+def grade(limit: Optional[int] = None, sport: Optional[str] = None) -> Dict[str, Any]:
     """Grade rows whose final result is already verified and durable.
 
     ``verify_results()`` verifies and grades in one pass. This is the
@@ -2238,7 +2240,9 @@ def grade(limit: Optional[int] = None) -> Dict[str, Any]:
     Grading is idempotent through the ledger key, and neither the original
     prediction snapshots nor existing ledger rows are ever modified.
     """
-    rows = lstore.list_lifecycles(stages=["FINAL_RESULT_VERIFIED"], limit=limit or 500)
+    rows = lstore.list_lifecycles(
+        stages=["FINAL_RESULT_VERIFIED"], limit=limit or 500, sport=sport
+    )
     graded_rows = 0
     missing_evidence = 0
     stage_failures: List[Dict[str, Any]] = []
@@ -2293,7 +2297,7 @@ def grade(limit: Optional[int] = None) -> Dict[str, Any]:
     }
 
 
-def verify_results(limit: Optional[int] = None) -> Dict[str, Any]:
+def verify_results(limit: Optional[int] = None, sport: Optional[str] = None) -> Dict[str, Any]:
     import storage
 
     # In-play rows are verified too: a fixture can finish before the monitor's
@@ -2310,6 +2314,7 @@ def verify_results(limit: Optional[int] = None) -> Dict[str, Any]:
             "PREDICTION_GRADED",
         ],
         limit=limit or 500,
+        sport=sport,
     )
     verified = graded_rows = persisted = retrying = deferred_in_play = 0
 

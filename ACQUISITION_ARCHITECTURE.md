@@ -53,7 +53,7 @@ the caller; no retired provider is queried.
 * **football-data.org API** (`FOOTBALL_DATA_API_KEY`)
 * **API-Basketball** (`api-sports.io`, `API_BASKETBALL_KEY`)
 
-Removed from: `provider_registry.PROVIDERS`, `fixture_merger` field preferences,
+Removed from every operational entry point: `provider_registry.PROVIDERS`, `fixture_merger` field preferences,
 `fixture_merger.default_adapters`, `live_lifecycle` live index/result adapters,
 `main.predict_fixture`'s active branch, `basketball_model`'s statistics fallback,
 Telegram provider telemetry and health text, the `autonomous.yml` and
@@ -64,31 +64,39 @@ competition name is resolved.
 ### The explicit legacy boundary
 
 `data_resolver.DataResolver` (the old two-route API-Football → football-data.org
-resolver) still exists because historical acquisition, backtesting fixtures and
-manual CLI diagnostics are preserved contracts, and rewriting them is out of
-scope. It is **fail-closed by default**:
+resolver) still exists so historical provenance and an explicitly authorized
+legacy run can be reproduced. Constructing it is **keyless**, because
+`get_league_fixtures_page()` acquires historical football fixtures only from the
+approved keyless providers and must keep working with no opt-in. Each retired
+route fails closed instead:
 
 ```python
-DataResolver()  # RuntimeError: retired provider; set ENABLE_RETIRED_PROVIDER_RESOLVER=1
+resolver = DataResolver()                 # allowed: keyless historical path
+resolver.get_fixtures_for_date(...)       # RuntimeError: retired provider
+resolver.get_standings(...)               # RuntimeError: retired provider
+# ... every method that would contact API-Football / football-data.org
 ```
 
-The only callers that set `ENABLE_RETIRED_PROVIDER_RESOLVER=1` are:
-
-* `.github/workflows/daily.yml` (legacy manual football pipeline)
-* `.github/workflows/historical.yml` (historical acquisition)
-
-The autonomous lifecycle, the Telegram worker and `live_lifecycle` never set it,
-so a retired provider cannot be reached from active operation. Running discovery
-or prediction with the flag unset yields an explicit
+The only switch that restores a retired route is
+`ENABLE_RETIRED_PROVIDER_RESOLVER=1`. **No workflow sets it** (`daily.yml`,
+`historical.yml` and `backtest.yml` were cleaned in this change), so no manual,
+scheduled, historical or autonomous run can reach a retired provider by default.
+Running prediction with the flag unset yields an explicit
 `failure_stage="provider_retired"` instead of an API-Football call.
 
-The two legacy basketball CLI entry points (`main.run_daily_basketball`,
-`main.run_grading_basketball`) still contain their original API-Basketball calls
-for historical compatibility and are now guarded by the same opt-in
-(`main._retired_provider_opt_in_enabled()`). Without it they exit with an explicit
-message naming ESPN NBA as the active channel, instead of reaching the retired
-API. `_insufficient_prediction()` no longer labels an unknown provider as
-`api_football`.
+There are no legacy basketball CLI acquisition paths left. `main.run_daily_basketball`
+and `main.run_grading_basketball` drive `live_lifecycle.discover`/`prematch` and
+`verify_results`/`grade` on ESPN NBA. `--find-league`, `--check-coverage` and
+`--raw-debug` are retired diagnostics that exit with a message pointing at
+`--provider-health`, and historical `--with-enrichment` no longer calls
+API-Football (the keyless `football_csv_enrichment.py` job replaces it). The
+historical basketball API-Basketball pagination block remains in
+`historical_sync.py` only behind the opt-in, and reports
+`api_basketball_retired_provider` when the opt-in is absent.
+`_insufficient_prediction()` no longer labels an unknown provider as
+`api_football`, and every call inside `predict_fixture` propagates the real
+`provider_meta`, so a skipped prediction cannot report `unknown` provenance for a
+known provider.
 
 ## 3. Historical-only integrations (preserved)
 
@@ -278,6 +286,101 @@ returning `HTTP 401` (previously `200`; the last successful FotMob observation w
 and an `x-mas` placeholder — return `401`, so this is a server-side access change,
 not a parsing bug. No header, token or signing scheme is fabricated to work
 around it.
+
+### Re-diagnosis (2026-12-01, this change)
+
+Reproduced with the real adapter (`live_providers._get_json`, the exact URL and
+`User-Agent: FootballAgent/phase2-live-lifecycle`) and with plain requests:
+
+| Variant | Result |
+| --- | --- |
+| adapter URL/headers (`/api/data/matches?date=20261201`) | `401`, empty body, no `Retry-After` |
+| browser User-Agent + `Accept` + `Referer: https://www.fotmob.com/` | `401`, empty body |
+| same endpoint + `&timezone=Europe%2FLondon` | `401`, empty body |
+| `/api/matches?date=20261201` (older path) | `404`, `Server: CloudFront` |
+| `https://www.fotmob.com/` (site root) | `200`, HTML |
+
+Conclusions: the site is reachable (root `200`, so this is not a network or
+deployment restriction), the endpoint path is still valid (`/api/matches` is the
+one that moved, `404`), and the response carries no rate-limit signal
+(`Retry-After` absent, not `429`). The current endpoint is gated by an
+access-control rule that returns `401` before any body, i.e. endpoint access
+restriction — not a response-format change and not something a permitted client
+header fixes. No signing scheme, token or forged header is invented.
+
+FotMob is therefore reported as unavailable with that reason, ESPN Soccer remains
+the verified football source, and no xG/possession value is synthesised:
+`fotmob_enrichment.stat_value()` returns `None` for an absent statistic, the
+writer merges additively and never coerces a missing cell to zero, and the live
+providers only merge fields FotMob actually returns.
+
+## 11. Provider retirement completed (2026-12-01)
+
+API-Football, football-data.org API and API-Basketball are no longer operational
+acquisition providers at **any** entry point. Historical rows, provenance labels
+and the adapter modules are preserved; only reachability changed.
+
+### Entry points retired or rewired
+
+| Surface | Before | After |
+| --- | --- | --- |
+| `main.py --limit` (football predictions) | `DataResolver` → API-Football → football-data.org | keyless `live_lifecycle.discover` + `prematch` (ESPN Soccer/FotMob) |
+| `main.py --grade` | `DataResolver.get_enriched_fixtures` batch fetch | keyless `live_lifecycle.verify_results` + `grade` (ESPN) |
+| `main.py --sport basketball --limit` | `basketball_api.get_games_by_date` | keyless `discover` + `prematch` (ESPN NBA) |
+| `main.py --sport basketball --grade` | `basketball_api.get_game_result` | keyless `verify_results` + `grade` (ESPN NBA) |
+| `--find-league`, `--check-coverage`, `--raw-debug` | API-Football diagnostics | retired; exit with a message pointing at `--provider-health` |
+| Historical football `--with-enrichment` | `DataResolver.get_enriched_fixtures` (API-Football) | never attempted; reports the keyless `football_csv_enrichment.py` job |
+| Historical basketball fallback | API-Basketball pagination | never attempted unless `ENABLE_RETIRED_PROVIDER_RESOLVER=1`; reports `api_basketball_retired_provider` |
+| `DataResolver` construction | raised unless opted in (broke keyless historical sync) | keyless; each retired *route* fails closed with `RuntimeError` |
+
+Immutable snapshots and grading are untouched: `predictions` rows, 
+`prediction_snapshots`, `prediction_grading_ledger` and historical fixtures are
+never deleted or rewritten by this change.
+
+### Workflow credential hygiene
+
+`.github/workflows/{daily,historical,backtest}.yml` no longer reference
+`API_FOOTBALL_KEY`, `API_BASKETBALL_KEY`, `FOOTBALL_DATA_API_KEY` or
+`ENABLE_RETIRED_PROVIDER_RESOLVER`; the retired diagnostic modes
+(`check-coverage`, `find-league`, `raw-debug`) are removed from `backtest.yml`.
+`test_workflows_require_no_retired_provider_credentials` enforces this.
+
+### Credential redaction
+
+A production connection string must never reach output. `secret_redaction.py`
+redacts URL userinfo (`scheme://user:***@host`), `password`/`passwd`/`pwd`/
+`secret`/`token`/`key`/`auth`/`api_key` pairs and `Bearer` values, before any
+truncation. It is applied by `storage._connect` (a failed connect raises a
+redacted `RuntimeError` with the original exception suppressed, so no chained
+traceback can print the DSN), `provider_health.redact`, `live_lifecycle._fail`
+(stored `error_state`), `historical_sync` report `error`/`error_detail`, and
+`telegram_bot._redact`. `run_safe_preflight` prints only whether the URL is
+configured, never the value.
+
+### Read-only production re-verification (post-fix, read-only session)
+
+No discovery or prediction cycle was run for this check; the session opened with
+`default_transaction_read_only=on`.
+
+| Measure | Value |
+| --- | --- |
+| target database | `neondb`, PostgreSQL 18.7 |
+| `prediction_snapshots` | 223 (football `PRE_MATCH` 148, basketball `PRE_MATCH` 75) |
+| duplicate `idempotency_key` / `(sport,fixture,context,kickoff)` | 0 / 0 |
+| snapshots without a matching lifecycle row | 0 |
+| `PRE_MATCH` cutoffs `>= kickoff` | 0 |
+| `PRE_MATCH` snapshots with live markers | 0 |
+| snapshots with `model_inputs_json` | 223 |
+| lifecycle rows by provider | `espn_soccer` 214, `espn_nba` 83, `fotmob` 3 |
+| lifecycle rows on a retired provider | 0 |
+| retired-provider `lifecycle_events` after the fix | 0 (6 historical events remain) |
+| legacy `predictions` rows (preserved, ungraded) | 15, all `PRE_MATCH` |
+
+**Rotation status:** the credential exposed in an earlier diagnostic has **not**
+been confirmed rotated. This verification therefore read the still-current
+production credential read-only; it must be repeated after the user rotates the
+password and deploys the new secret. Until then no credential is treated as
+safe, and nothing in the repository prints it.
 
 `provider_health` records the failure (`authentication_failure`, `http_401`) and
 `live_lifecycle` isolates the provider for the cycle, so football discovery and

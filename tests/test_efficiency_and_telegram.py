@@ -393,8 +393,13 @@ def test_telegram_control_center_extended_operations():
     assert "ZERO real API calls made" in res_test
 
 
-def test_prediction_provenance_attachment():
-    """Prove predict_fixture attaches explicit DataResolver provenance metadata."""
+def test_prediction_provenance_attachment(monkeypatch):
+    """Prove predict_fixture attaches explicit resolver provenance metadata.
+
+    The resolver route is retired, so this model-path test runs it behind the
+    documented legacy opt-in instead of treating it as an operational channel.
+    """
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
     fixture = {
         "fixture": {"id": 8801, "date": "2026-04-01T15:00:00+00:00", "status": {"short": "NS"}},
         "teams": {"home": {"id": 10, "name": "Arsenal"}, "away": {"id": 20, "name": "Chelsea"}},

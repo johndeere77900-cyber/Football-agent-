@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 
 import config
 import elo
+import secret_redaction
 
 try:
     import psycopg
@@ -68,7 +69,15 @@ def _connect():
         if psycopg is None:
             raise RuntimeError("psycopg library is required for Neon PostgreSQL storage.")
         url = getattr(config, "NEON_DATABASE_URL", None) or os.environ.get("NEON_DATABASE_URL")
-        conn = psycopg.connect(url)
+        try:
+            conn = psycopg.connect(url)
+        except Exception as exc:
+            # A connection failure message must never echo the DSN. The original
+            # exception is suppressed so no chained traceback can print it.
+            raise RuntimeError(
+                "PostgreSQL connection failed: "
+                f"{secret_redaction.redact_secrets(exc, limit=500)}"
+            ) from None
         return conn, "postgres"
     else:
         conn = sqlite3.connect(config.DB_PATH)

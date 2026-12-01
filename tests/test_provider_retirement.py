@@ -70,16 +70,33 @@ def test_default_provider_never_falls_back_to_a_retired_provider():
     assert live_lifecycle.DEFAULT_PROVIDER == {"football": "espn_soccer", "basketball": "espn_nba"}
 
 
-def test_legacy_resolver_fails_closed_without_an_explicit_opt_in(monkeypatch):
+def test_legacy_resolver_routes_fail_closed_without_an_explicit_opt_in(monkeypatch):
     import data_resolver
 
     monkeypatch.delenv(data_resolver.DataResolver.LEGACY_OPT_IN_ENV, raising=False)
-    with pytest.raises(RuntimeError) as excinfo:
-        data_resolver.DataResolver()
-    assert "retired" in str(excinfo.value)
+    # Constructing the resolver is keyless: historical football acquisition uses
+    # only approved keyless providers through get_league_fixtures_page().
+    resolver = data_resolver.DataResolver()
+    assert resolver is not None
+
+    retired_routes = (
+        lambda: resolver.get_fixtures_for_date("2026-12-01"),
+        lambda: resolver.get_standings(39, 2026),
+        lambda: resolver.get_team_statistics("1", 39, 2026),
+        lambda: resolver.get_team_recent_matches("1"),
+        lambda: resolver.get_head_to_head("1", "2"),
+        lambda: resolver.get_enriched_fixtures([1]),
+        lambda: resolver.search_leagues("premier"),
+        lambda: resolver.get_league_coverage(39),
+        lambda: resolver.raw_debug_call("fixtures", {}),
+    )
+    for route in retired_routes:
+        with pytest.raises(RuntimeError) as excinfo:
+            route()
+        assert "retired" in str(excinfo.value)
 
     monkeypatch.setenv(data_resolver.DataResolver.LEGACY_OPT_IN_ENV, "1")
-    assert data_resolver.DataResolver() is not None
+    assert data_resolver.DataResolver()._retired_route_opt_in_enabled() is True
 
 
 # ------------------------------------------------------------- date behaviour
@@ -171,17 +188,101 @@ def test_empty_listing_does_not_ask_for_a_retired_credential(monkeypatch):
     assert "API_FOOTBALL_KEY" not in message
 
 
-def test_legacy_basketball_cli_paths_fail_closed_without_opt_in(monkeypatch):
-    # API-Basketball is retired from active operations. The legacy CLI entry
-    # points must refuse to run rather than quietly reaching the retired API.
+def test_manual_acquisition_commands_run_on_the_keyless_lifecycle(monkeypatch):
+    # Manual prediction and grading must work with no retired credential and
+    # must never call API-Basketball. They drive the keyless lifecycle instead.
     monkeypatch.delenv("ENABLE_RETIRED_PROVIDER_RESOLVER", raising=False)
+    import basketball_api
+    import live_lifecycle
     import main
 
-    assert main._retired_provider_opt_in_enabled() is False
-    with pytest.raises(SystemExit):
-        main.run_daily_basketball("2026-12-01", 1)
-    with pytest.raises(SystemExit):
-        main.run_grading_basketball()
+    calls = []
+
+    monkeypatch.setattr(
+        live_lifecycle,
+        "discover",
+        lambda **kwargs: calls.append(("discover", kwargs))
+        or {"discovered": 0, "provider_counts": {}},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "prematch",
+        lambda **kwargs: calls.append(("prematch", kwargs))
+        or {"snapshots_saved": 0, "processed": 0},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "verify_results",
+        lambda **kwargs: calls.append(("verify_results", kwargs))
+        or {"verified": 0, "stage_failures": []},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "grade",
+        lambda **kwargs: calls.append(("grade", kwargs))
+        or {"graded": 0, "stage_failures": []},
+    )
+
+    def _retired_call(*_args, **_kwargs):
+        raise AssertionError("API-Basketball is retired and must never be called")
+
+    monkeypatch.setattr(basketball_api, "get_games_by_date", _retired_call)
+    monkeypatch.setattr(basketball_api, "get_game_result", _retired_call)
+    monkeypatch.setattr(main.storage, "init_db", lambda: None)
+    monkeypatch.setattr(main.storage, "init_basketball_db", lambda: None)
+
+    main.run_daily_basketball("2026-12-01", 1)
+    main.run_grading_basketball()
+
+    assert (
+        "discover",
+        {"sport": "basketball", "horizon_days": 0, "start_date": "2026-12-01"},
+    ) in calls
+    assert (
+        "prematch",
+        {"limit": 1, "sport": "basketball", "date_str": "2026-12-01"},
+    ) in calls
+    assert ("verify_results", {"sport": "basketball"}) in calls
+    assert ("grade", {"sport": "basketball"}) in calls
+
+
+def test_retired_provider_diagnostics_refuse_to_run():
+    import main
+
+    for command in (
+        lambda: main.run_find_league("Premier League"),
+        lambda: main.run_check_coverage(39),
+        lambda: main.run_raw_debug(39, 2026),
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            command()
+        assert "retired" in str(excinfo.value)
+
+
+def test_historical_basketball_fallback_is_retired_without_an_opt_in(monkeypatch):
+    import historical_sync
+
+    monkeypatch.delenv("ENABLE_RETIRED_PROVIDER_RESOLVER", raising=False)
+    assert historical_sync._retired_provider_opt_in() is False
+
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    assert historical_sync._retired_provider_opt_in() is True
+
+
+def test_workflows_require_no_retired_provider_credentials():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+    tokens = (
+        "API_FOOTBALL_KEY",
+        "API_BASKETBALL_KEY",
+        "FOOTBALL_DATA_API_KEY",
+        "ENABLE_RETIRED_PROVIDER_RESOLVER",
+    )
+    for path in sorted(root.glob("*.yml")):
+        text = path.read_text(encoding="utf-8")
+        for token in tokens:
+            assert token not in text, f"{path.name} still requires {token}"
 
 
 def test_insufficient_prediction_does_not_label_unknown_provenance_as_retired():

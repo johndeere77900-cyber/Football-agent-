@@ -25,7 +25,6 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 import backtest
-import basketball_api
 import basketball_model
 import config
 import main as agent
@@ -823,9 +822,9 @@ def get_upcoming_basketball_games(league_id=None, quantity=10, max_days_ahead=14
 
 
 def _redact(text):
-    return re.sub(
-        r"(key|token|secret|auth|password)=[\w-]+", r"\1=REDACTED", str(text), flags=re.IGNORECASE
-    )
+    import secret_redaction
+
+    return secret_redaction.redact_secrets(text)
 
 
 def _fixture_diagnostics_text(sport, date_str, league_id=None, horizon_days=None):

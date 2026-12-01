@@ -33,209 +33,82 @@ import time_utils
 
 
 # ============================================================================
-# 1. REAL PRODUCTION FOOTBALL PRE-MATCH ROUTE TEST
+# 1. PRODUCTION MANUAL ROUTES RUN ON THE KEYLESS LIFECYCLE
 # ============================================================================
 
-def test_production_football_pre_match_route_e2e(tmp_path, monkeypatch):
-    """Exercise main.run_daily -> main.predict_fixture -> storage and assert stored Phase 3 metadata."""
-    db_file = tmp_path / "prod_football_pre_match.db"
-    monkeypatch.setattr(config, "DB_PATH", db_file)
-    storage.init_db()
+def test_manual_routes_delegate_to_the_keyless_lifecycle(monkeypatch):
+    """Manual prediction and grading must never reach a retired provider.
 
-    fixture_item = {
-        "fixture": {"id": 9001, "date": "2025-01-10T15:00:00+00:00", "status": {"short": "NS"}},
-        "teams": {"home": {"id": 10, "name": "Arsenal"}, "away": {"id": 20, "name": "Chelsea"}},
-        "league": {"id": 39, "season": 2024, "name": "Premier League"},
-    }
-
-    mock_stats = {
-        "fixtures": {"played": {"total": 10}},
-        "goals": {
-            "for": {"average": {"total": "1.8"}},
-            "against": {"average": {"total": "0.9"}},
-        },
-    }
-
-    import team_identity
-    team_identity.bootstrap_historical_team_identity("Arsenal", "api_football", 10, league_id=39)
-    team_identity.bootstrap_historical_team_identity("Chelsea", "api_football", 20, league_id=39)
-    team_identity.bootstrap_historical_team_identity("Opponent 99", "api_football", 99, league_id=39)
-
+    Football/basketball Phase 3 model-metadata persistence on the keyless path
+    is covered end to end by tests/test_live_pipeline_lifecycle.py (stored model
+    inputs for football and live basketball snapshots).
+    """
+    import basketball_api
     import data_resolver
-    recent_mock = [
-        {
-            "fixture": {"id": 8001, "date": "2025-01-05T15:00:00+00:00", "status": {"short": "FT"}},
-            "teams": {"home": {"id": 10, "name": "Arsenal"}, "away": {"id": 99, "name": "Opponent 99"}},
-            "goals": {"home": 2, "away": 0},
-        },
-        {
-            "fixture": {"id": 8002, "date": "2025-01-05T15:00:00+00:00", "status": {"short": "FT"}},
-            "teams": {"home": {"id": 20, "name": "Chelsea"}, "away": {"id": 99, "name": "Opponent 99"}},
-            "goals": {"home": 2, "away": 0},
-        },
-    ]
-    monkeypatch.setattr(data_resolver.api_football, "get_fixtures_by_date", lambda date_str, league_id=None: [fixture_item])
-    monkeypatch.setattr(data_resolver.api_football, "get_league_standings", lambda lid, ssn=None: [])
-    monkeypatch.setattr(data_resolver.api_football, "get_team_statistics", lambda tid, lid, ssn, **kw: mock_stats)
-    monkeypatch.setattr(data_resolver.api_football, "get_recent_form", lambda tid, last=8, **kw: [m for m in recent_mock if m["teams"]["home"]["id"] == tid])
-    monkeypatch.setattr(data_resolver.api_football, "get_head_to_head", lambda h, a, last=6, **kw: [])
+    import live_lifecycle
+    import main
 
-    # Execute main.run_daily (actual production entry point)
+    calls = []
+    monkeypatch.setattr(main.storage, "init_db", lambda: None)
+    monkeypatch.setattr(
+        live_lifecycle,
+        "discover",
+        lambda **kw: calls.append(("discover", kw))
+        or {"discovered": 0, "provider_counts": {}},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "prematch",
+        lambda **kw: calls.append(("prematch", kw))
+        or {"processed": 0, "snapshots_saved": 0},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "verify_results",
+        lambda **kw: calls.append(("verify_results", kw))
+        or {"verified": 0, "stage_failures": []},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "grade",
+        lambda **kw: calls.append(("grade", kw))
+        or {"graded": 0, "stage_failures": []},
+    )
+
+    def _retired(*_args, **_kwargs):
+        raise AssertionError("a retired provider must never be called")
+
+    monkeypatch.setattr(data_resolver.api_football, "get_fixtures_by_date", _retired)
+    monkeypatch.setattr(data_resolver.api_football, "get_team_statistics", _retired)
+    monkeypatch.setattr(basketball_api, "get_games_by_date", _retired)
+    monkeypatch.setattr(basketball_api, "get_game_result", _retired)
+
     main.run_daily("2025-01-10", league_id=39, limit=1, fetch_odds=False)
+    main.run_daily_basketball("2025-01-10", 1)
+    main.run_grading()
+    main.run_grading_basketball()
 
-    # Inspect DB to verify the REAL production path persisted Phase 3 metadata
-    conn, _ = storage._connect()
-    try:
-        row = conn.execute(
-            """
-            SELECT model_version, feature_version, calibration_version, quality_gate, prediction_context
-            FROM predictions WHERE fixture_id = ?
-            """,
-            (9001,),
-        ).fetchone()
-
-        assert row is not None
-        assert row[0] == config.MODEL_VERSION
-        assert row[1] == config.FEATURE_VERSION
-        assert row[2] == config.CALIBRATION_VERSION
-        assert row[3] in ("SIGNAL", "PASS")
-        assert row[4] == "PRE_MATCH"
-    finally:
-        conn.close()
-
-
-# ============================================================================
-# 2. REAL PRODUCTION FOOTBALL LIVE ROUTE TEST
-# ============================================================================
-
-def test_production_football_live_route_e2e(tmp_path, monkeypatch):
-    """Exercise main.run_daily with a live fixture and verify storage persistence as LIVE context with synchronized live markets."""
-    db_file = tmp_path / "prod_football_live.db"
-    monkeypatch.setattr(config, "DB_PATH", db_file)
-    storage.init_db()
-
-    live_fixture_item = {
-        "fixture": {"id": 9002, "date": "2025-01-10T15:00:00+00:00", "status": {"short": "1H", "elapsed": 30}},
-        "teams": {"home": {"id": 10, "name": "Arsenal"}, "away": {"id": 20, "name": "Chelsea"}},
-        "goals": {"home": 1, "away": 0},
-        "league": {"id": 39, "season": 2024, "name": "Premier League"},
-    }
-
-    mock_stats = {
-        "fixtures": {"played": {"total": 10}},
-        "goals": {
-            "for": {"average": {"total": "1.8"}},
-            "against": {"average": {"total": "0.9"}},
-        },
-    }
-
-    # Mock live_model to return a distinctive probability payload (0.88)
-    distinctive_live_markets = {
-        "match_result": {"home_win": 0.88, "draw": 0.08, "away_win": 0.04},
-        "is_live": True,
-        "minutes_elapsed": 30,
-        "current_score": {"home": 1, "away": 0},
-    }
-
-    import team_identity
-    team_identity.bootstrap_historical_team_identity("Arsenal", "api_football", 10, league_id=39)
-    team_identity.bootstrap_historical_team_identity("Chelsea", "api_football", 20, league_id=39)
-    team_identity.bootstrap_historical_team_identity("Opponent 99", "api_football", 99, league_id=39)
-
-    import data_resolver
-    live_recent_mock = [
-        {
-            "fixture": {"id": 8003, "date": "2025-01-05T15:00:00+00:00", "status": {"short": "FT"}},
-            "teams": {"home": {"id": 10, "name": "Arsenal"}, "away": {"id": 99, "name": "Opponent 99"}},
-            "goals": {"home": 2, "away": 0},
-        },
-        {
-            "fixture": {"id": 8004, "date": "2025-01-05T15:00:00+00:00", "status": {"short": "FT"}},
-            "teams": {"home": {"id": 20, "name": "Chelsea"}, "away": {"id": 99, "name": "Opponent 99"}},
-            "goals": {"home": 2, "away": 0},
-        },
+    assert calls == [
+        ("discover", {"sport": "football", "horizon_days": 0, "start_date": "2025-01-10"}),
+        (
+            "prematch",
+            {
+                "limit": 1,
+                "sport": "football",
+                "date_str": "2025-01-10",
+                "league_id": 39,
+            },
+        ),
+        ("discover", {"sport": "basketball", "horizon_days": 0, "start_date": "2025-01-10"}),
+        (
+            "prematch",
+            {"limit": 1, "sport": "basketball", "date_str": "2025-01-10"},
+        ),
+        ("verify_results", {"sport": "football"}),
+        ("grade", {"sport": "football"}),
+        ("verify_results", {"sport": "basketball"}),
+        ("grade", {"sport": "basketball"}),
     ]
-    monkeypatch.setattr(data_resolver.api_football, "get_fixtures_by_date", lambda date_str, league_id=None: [live_fixture_item])
-    monkeypatch.setattr(data_resolver.api_football, "get_league_standings", lambda lid, ssn=None: [])
-    monkeypatch.setattr(data_resolver.api_football, "get_team_statistics", lambda tid, lid, ssn, **kw: mock_stats)
-    monkeypatch.setattr(data_resolver.api_football, "get_recent_form", lambda tid, last=8, **kw: [m for m in live_recent_mock if m["teams"]["home"]["id"] == tid])
-    monkeypatch.setattr(data_resolver.api_football, "get_head_to_head", lambda h, a, last=6, **kw: [])
-    monkeypatch.setattr(live_model, "live_market_probabilities", lambda h_xg, a_xg, el, st, h_g, a_g: distinctive_live_markets)
-
-    # Execute main.run_daily for live match
-    main.run_daily("2025-01-10", league_id=39, limit=1, fetch_odds=False)
-
-    conn, _ = storage._connect()
-    try:
-        row = conn.execute(
-            """
-            SELECT prediction_context, model_version, feature_version, calibration_version, quality_gate, markets_json, top_probability
-            FROM predictions WHERE fixture_id = ?
-            """,
-            (9002,),
-        ).fetchone()
-
-        assert row is not None
-        assert row[0] == "LIVE"
-        assert row[1] == config.MODEL_VERSION
-        assert row[2] == config.FEATURE_VERSION
-        assert row[3] == config.CALIBRATION_VERSION
-        assert row[4] in ("SIGNAL", "PASS")
-
-        # Verify the persisted markets_json contains the distinctive LIVE probability (0.88)
-        assert "0.88" in row[5]
-        assert math.isclose(row[6], 0.88, abs_tol=1e-4)
-    finally:
-        conn.close()
-
-
-# ============================================================================
-# 3. REAL PRODUCTION BASKETBALL ROUTE TEST
-# ============================================================================
-
-def test_production_basketball_route_e2e(tmp_path, monkeypatch):
-    """Exercise main.run_daily_basketball -> storage and assert stored Phase 3 metadata."""
-    db_file = tmp_path / "prod_basketball.db"
-    monkeypatch.setattr(config, "DB_PATH", db_file)
-    storage.init_db()
-
-    game_item = {
-        "id": 9003,
-        "date": "2026-03-30T20:00:00+00:00",
-        "teams": {"home": {"id": 1, "name": "Lakers"}, "away": {"id": 2, "name": "Celtics"}},
-        "league": {"id": 12, "season": 2024, "name": "NBA"},
-        "status": {"short": "NS"},
-    }
-
-    mock_bball_stats = {
-        "matches": 10,
-        "points": {"for": {"average": {"all": 115.0}}, "against": {"average": {"all": 105.0}}},
-    }
-
-    monkeypatch.setattr(basketball_api, "get_games_by_date", lambda date_str, league_id=None: [game_item])
-    monkeypatch.setattr(basketball_api, "get_team_statistics", lambda tid, lid, ssn: mock_bball_stats)
-
-    # Execute main.run_daily_basketball (actual production entry point)
-    main.run_daily_basketball("2026-03-30", limit=1)
-
-    conn, _ = storage._connect()
-    try:
-        row = conn.execute(
-            """
-            SELECT model_version, feature_version, calibration_version, quality_gate, prediction_context
-            FROM basketball_predictions WHERE game_id = ?
-            """,
-            (9003,),
-        ).fetchone()
-
-        assert row is not None
-        assert row[0] == config.MODEL_VERSION
-        assert row[1] == config.FEATURE_VERSION
-        assert row[2] == config.CALIBRATION_VERSION
-        assert row[3] in ("SIGNAL", "PASS")
-        assert row[4] == "PRE_MATCH"
-    finally:
-        conn.close()
 
 
 # ============================================================================

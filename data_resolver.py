@@ -2518,16 +2518,34 @@ class DataResolver:
     LEGACY_OPT_IN_ENV = "ENABLE_RETIRED_PROVIDER_RESOLVER"
 
     def __init__(self, force_fallback=False):
+        # Constructing the resolver is keyless. ``get_league_fixtures_page``
+        # acquires historical football fixtures only from the approved keyless
+        # providers (OpenFootball, OpenLigaDB, Football-Data.co.uk CSV and
+        # SoccerData), so historical sync must work with no retired credential
+        # and no opt-in. Every route that would reach a retired provider is
+        # guarded per method below and fails closed by default.
+        self.force_fallback = force_fallback
+
+    def _retired_route_opt_in_enabled(self):
         import os
 
-        if os.environ.get(self.LEGACY_OPT_IN_ENV) not in ("1", "true", "TRUE", "yes"):
-            raise RuntimeError(
-                "DataResolver uses the retired API-Football and football-data.org providers. "
-                f"Active acquisition must use ESPN Soccer/FotMob and ESPN NBA. Set "
-                f"{self.LEGACY_OPT_IN_ENV}=1 only for an explicitly authorized legacy or "
-                "historical run."
-            )
-        self.force_fallback = force_fallback
+        return os.environ.get(self.LEGACY_OPT_IN_ENV, "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+    def _require_retired_route_opt_in(self, operation):
+        """Refuse a retired provider route unless a legacy run opted in."""
+        if self._retired_route_opt_in_enabled():
+            return
+        raise RuntimeError(
+            f"DataResolver.{operation} uses the retired API-Football and "
+            "football-data.org providers. Active acquisition runs on ESPN "
+            "Soccer/FotMob and ESPN NBA; set "
+            f"{self.LEGACY_OPT_IN_ENV}=1 only for an explicitly authorized "
+            "legacy run."
+        )
 
     def get_fixtures_for_date(self, date_str, league_id=None):
         """
@@ -2538,6 +2556,7 @@ class DataResolver:
         strictly for missing fields.
         Returns tuple: (reconciled_fixtures_list, metadata)
         """
+        self._require_retired_route_opt_in("get_fixtures_for_date")
         import storage
         import team_identity
 
@@ -2852,6 +2871,7 @@ class DataResolver:
         Strictly enforces provider-neutral canonical identity resolution for both teams and
         strict date cutoff (`match_date < cutoff_date`).
         """
+        self._require_retired_route_opt_in("get_team_recent_matches")
         import storage
         import team_identity
 
@@ -3503,14 +3523,17 @@ class DataResolver:
 
     def search_leagues(self, name, max_budget=None):
         """DataResolver owner for searching leagues by name."""
+        self._require_retired_route_opt_in("search_leagues")
         return api_football.search_leagues(name, max_budget=max_budget)
 
     def get_league_coverage(self, league_id, max_budget=None):
         """DataResolver owner for getting league coverage metadata."""
+        self._require_retired_route_opt_in("get_league_coverage")
         return api_football.get_league_coverage(league_id, max_budget=max_budget)
 
     def raw_debug_call(self, endpoint, params):
         """DataResolver owner for raw debug calls."""
+        self._require_retired_route_opt_in("raw_debug_call")
         return api_football.raw_debug_call(endpoint, params)
 
     def get_enriched_fixtures(self, fixture_ids, batch_size=20, max_budget=None, league_id=None, season=None):
@@ -3519,6 +3542,7 @@ class DataResolver:
         Checks missing statistical fields per fixture before calling external endpoints.
         Reconciles new fields while preserving existing values, recording provenance, and saving to Neon.
         """
+        self._require_retired_route_opt_in("get_enriched_fixtures")
         import storage
         existing = storage.get_historical_enrichment(fixture_ids) or {}
         missing_fids = [fid for fid in fixture_ids if len(get_missing_fixture_fields(existing.get(fid), require_stats=True)) > 0]
@@ -3638,6 +3662,7 @@ class DataResolver:
         6. Return best validated result.
         7. Never crash because one provider failed.
         """
+        self._require_retired_route_opt_in("get_team_statistics")
         import storage
         import team_identity
 
@@ -3733,6 +3758,7 @@ class DataResolver:
         Requires BOTH home and away canonical identities to match expected identities.
         Does NOT rely on fuzzy/substring/home-only/away-only matching.
         """
+        self._require_retired_route_opt_in("get_head_to_head")
         import storage
         import team_identity
 
@@ -3913,6 +3939,7 @@ class DataResolver:
         Retrieves league standings.
         Returns tuple: (standings_list, metadata)
         """
+        self._require_retired_route_opt_in("get_standings")
         primary_attempted = False
         fallback_reason = None
 

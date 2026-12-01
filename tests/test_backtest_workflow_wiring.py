@@ -80,6 +80,8 @@ def test_workflow_yaml_structure_and_neon_wiring():
 
     expected_db_modes = {
         "Run backtest",
+    }
+    retired_modes = {
         "Check coverage",
         "Find league",
         "Raw debug",
@@ -107,6 +109,17 @@ def test_workflow_yaml_structure_and_neon_wiring():
             assert "echo" not in run_cmd.lower() or "secret" not in run_cmd.lower(), f"Step '{name}' echoes sensitive info"
 
     assert found_modes == expected_db_modes, f"Missing database workflow mode steps: {expected_db_modes - found_modes}"
+
+    # The retired-provider diagnostics are gone from the workflow entirely.
+    step_names = {step.get("name") for step in steps}
+    assert not (step_names & retired_modes), f"Retired diagnostics remain: {step_names & retired_modes}"
+    for token in (
+        "API_FOOTBALL_KEY",
+        "API_BASKETBALL_KEY",
+        "FOOTBALL_DATA_API_KEY",
+        "ENABLE_RETIRED_PROVIDER_RESOLVER",
+    ):
+        assert token not in content, f"Workflow still references {token}"
 
 
 def test_require_neon_blocks_sqlite_fallback(tmp_path, monkeypatch):

@@ -195,28 +195,19 @@ def test_persistent_database_cache_hit_prevents_network_call_without_local_disk_
 # ============================================================================
 
 
-def test_batch_football_result_grading_20_fixtures_use_1_request(tmp_path, monkeypatch):
+def test_retained_batch_adapter_uses_1_request_for_20_fixtures(tmp_path, monkeypatch):
+    """The preserved API-Football adapter keeps its batch-size contract.
+
+    It is no longer operational: the CLI grading path runs on the keyless
+    lifecycle (see tests/test_provider_retirement.py). This test only protects
+    the retained adapter from accidental unbounded batching.
+    """
     db_file = tmp_path / "test.db"
     monkeypatch.setattr(config, "DB_PATH", str(db_file))
     monkeypatch.setattr(config, "CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(config, "API_FOOTBALL_KEY", "test-key")
     monkeypatch.setattr(config, "ENVIRONMENT", "development")
     storage.init_db()
-
-    markets = {"match_result": {"home_win": 0.50, "draw": 0.30, "away_win": 0.20}}
-    conf = {"label": "High", "top_pick": "Home Win", "top_probability": 0.50}
-
-    # Save 20 pending predictions
-    for fid in range(1001, 1021):
-        storage.save_prediction(
-            fixture_id=fid,
-            match_date="2026-09-30",
-            home_team=f"Home {fid}",
-            away_team=f"Away {fid}",
-            league="Premier League",
-            markets=markets,
-            confidence=conf,
-        )
 
     network_calls = []
 
@@ -237,38 +228,20 @@ def test_batch_football_result_grading_20_fixtures_use_1_request(tmp_path, monke
 
     monkeypatch.setattr(api_football.requests, "get", fake_get)
 
-    main.run_grading()
+    result = api_football.get_enriched_fixtures(list(range(1001, 1021)), batch_size=20)
 
-    # 20 fixtures in batch size 20 should make exactly 1 network call
     assert len(network_calls) == 1
     assert len(network_calls[0]["ids"].split("-")) == 20
-
-    pending_remaining = storage.get_pending_fixtures()
-    assert len(pending_remaining) == 0
+    assert len(result) == 20
 
 
-def test_batch_football_result_grading_21_fixtures_use_2_requests(tmp_path, monkeypatch):
+def test_retained_batch_adapter_uses_2_requests_for_21_fixtures(tmp_path, monkeypatch):
     db_file = tmp_path / "test.db"
     monkeypatch.setattr(config, "DB_PATH", str(db_file))
     monkeypatch.setattr(config, "CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(config, "API_FOOTBALL_KEY", "test-key")
     monkeypatch.setattr(config, "ENVIRONMENT", "development")
     storage.init_db()
-
-    markets = {"match_result": {"home_win": 0.50, "draw": 0.30, "away_win": 0.20}}
-    conf = {"label": "High", "top_pick": "Home Win", "top_probability": 0.50}
-
-    # Save 21 pending predictions
-    for fid in range(2001, 2022):
-        storage.save_prediction(
-            fixture_id=fid,
-            match_date="2026-09-30",
-            home_team=f"Home {fid}",
-            away_team=f"Away {fid}",
-            league="Premier League",
-            markets=markets,
-            confidence=conf,
-        )
 
     network_calls = []
 
@@ -289,12 +262,12 @@ def test_batch_football_result_grading_21_fixtures_use_2_requests(tmp_path, monk
 
     monkeypatch.setattr(api_football.requests, "get", fake_get)
 
-    main.run_grading()
+    result = api_football.get_enriched_fixtures(list(range(2001, 2022)), batch_size=20)
 
-    # 21 fixtures should make 2 network calls (20 + 1)
     assert len(network_calls) == 2
     assert len(network_calls[0]["ids"].split("-")) == 20
     assert len(network_calls[1]["ids"].split("-")) == 1
+    assert len(result) == 21
 
 
 # ============================================================================

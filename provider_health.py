@@ -155,11 +155,9 @@ _SECRET_PATTERNS = (
 
 def redact(text: Any, limit: int = 400) -> str:
     """Remove credential-looking fragments before persisting an error."""
-    value = str(text or "")
-    for pattern in _SECRET_PATTERNS:
-        value = pattern.sub(lambda m: (m.group(1) + "=REDACTED") if m.lastindex else "REDACTED", value)
-    value = value.replace("\n", " ").strip()
-    return value[:limit]
+    import secret_redaction
+
+    return secret_redaction.redact_secrets(text or "", limit=limit).replace("\n", " ").strip()
 
 
 # ---------------------------------------------------------------------------

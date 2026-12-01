@@ -9,7 +9,10 @@ Approved historical football acquisition route (no secondary API providers):
     -> SoccerData Sofascore
 
 Approved historical basketball acquisition route:
-    ESPN URL scoreboard (primary) -> API-Basketball (fallback)
+    ESPN NBA scoreboard (only active source). API-Basketball is retired from
+    active acquisition: the legacy pagination block is reachable only with an
+    explicit ENABLE_RETIRED_PROVIDER_RESOLVER opt-in and is never used by a
+    scheduled workflow.
 
 API-Football and football-data.org are NOT historical football fixture
 acquisition providers. Their clients and normalizers are retained because live
@@ -43,6 +46,7 @@ from datetime import datetime, timedelta, timezone
 import data_resolver
 from data_resolver import DataResolver
 import config
+import secret_redaction
 import storage
 from nba_revalidation_evidence import basketball_espn_month_evidence
 
@@ -987,54 +991,18 @@ def sync_historical_fixtures(
 
     enrichment_stored = 0
 
-    # Optional statistical enrichment acquisition. It has its own API-Football
-    # quota ceiling: when that ceiling is already reached, enrichment is skipped
-    # and the stop is reported truthfully, without invalidating fixtures that were
-    # acquired and validated without enrichment.
-    enrichment_requests_used = storage.get_api_request_count(
-        "api_football", datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    )
-    if (
-        with_enrichment
-        and not quota_budget_stopped
-        and not acquisition_failed
-        and enrichment_requests_used >= historical_budget
-    ):
-        quota_budget_stopped = True
-        last_error_reason = "quota_budget_exhausted_during_enrichment"
+    # API-Football statistical enrichment is retired from historical
+    # acquisition. It is never attempted, with or without an opt-in: the
+    # approved keyless enrichment job (``football_csv_enrichment.py``) re-reads
+    # the Football-Data.co.uk CSV statistics block and writes only the fields it
+    # actually publishes. Stored enrichment is left untouched.
+    if with_enrichment:
         print(
-            f"API-Football enrichment budget ceiling reached "
-            f"({enrichment_requests_used}/{historical_budget} requests used today). Skipping enrichment.",
+            "Statistical enrichment via the retired API-Football provider is "
+            "disabled. Run `python football_csv_enrichment.py --apply` for the "
+            "approved keyless enrichment source.",
             flush=True,
         )
-
-    if with_enrichment and not quota_budget_stopped and not acquisition_failed:
-        all_stored = storage.get_historical_fixtures(league_id, season, include_reconciliation_candidates=True)
-        finished_ids = [
-            item.get("fixture", {}).get("id")
-            for item in all_stored
-            if isinstance(item, dict)
-            and item.get("fixture", {}).get("status", {}).get("short") in ("FT", "AET", "PEN")
-            and item.get("fixture", {}).get("id") is not None
-        ]
-
-        stored_enrichment = storage.get_historical_enrichment(finished_ids) if finished_ids else {}
-        pre_coverage = _football_statistical_field_coverage(
-            all_stored, stored_enrichment, finished_ids
-        )
-        missing_enrichment_ids = list(pre_coverage["missing_by_fixture"])
-
-        if missing_enrichment_ids:
-            try:
-                enriched_batch = resolver.get_enriched_fixtures(
-                    missing_enrichment_ids, league_id=league_id, season=season, max_budget=historical_budget
-                )
-                if enriched_batch:
-                    enrichment_stored = len(enriched_batch)
-            except Exception as exc:
-                acquisition_failed = True
-                last_error_reason = "api_error_during_enrichment"
-                print(f"API acquisition error during enrichment fetch: {exc}", flush=True)
 
     total_consumed = 0
 
@@ -1335,6 +1303,19 @@ def sync_historical_fixtures(
 
     _print_sync_report(report)
     return report
+
+
+def _retired_provider_opt_in() -> bool:
+    """True only for an explicitly authorized legacy/historical run.
+
+    API-Football, football-data.org and API-Basketball are retired from active
+    acquisition, so historical sync must never reach them by default.
+    """
+    return os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def _print_sync_report(report: dict) -> None:
@@ -2261,10 +2242,26 @@ def sync_historical_basketball_games(
             flush=True,
         )
 
-    # 2. Fallback to API-Basketball when ESPN coverage is absent or unvalidated.
-    # Pagination coverage is tracked in API pages using the provider's own
-    # paging metadata; none of these counters describe ESPN months.
-    if not acquisition_complete and not quota_budget_stopped:
+    # 2. API-Basketball is retired from active acquisition and is never called
+    # by default. When ESPN coverage is absent or unvalidated the dataset is
+    # reported incomplete with a retirement reason instead of falling back to a
+    # retired provider. The legacy pagination block below stays reachable only
+    # for an explicitly authorized historical run.
+    retired_opt_in = _retired_provider_opt_in()
+    if not acquisition_complete and not quota_budget_stopped and not retired_opt_in:
+        api_attempted = False
+        last_error_reason = "api_basketball_retired_provider"
+        last_error_stage = "provider_retirement"
+        last_error_detail = (
+            "API-Basketball is retired; ESPN NBA scoreboards are the only "
+            "basketball acquisition source."
+        )
+        print(
+            "ESPN NBA coverage is incomplete and the API-Basketball fallback is "
+            "retired from active acquisition; no fallback call was made.",
+            flush=True,
+        )
+    elif not acquisition_complete and not quota_budget_stopped:
         api_attempted = True
         current_page = 1
         while True:
@@ -2465,7 +2462,7 @@ def sync_historical_basketball_games(
                 if (acquisition_complete and api_expected_pages > 0 and api_pages_completed >= api_expected_pages)
                 else (ACQUISITION_STATE_FAILED if acquisition_failed else ACQUISITION_STATE_INCOMPLETE)
             ),
-            "error": last_error_detail,
+            "error": secret_redaction.redact_secrets(last_error_detail, limit=300),
             "failure_stage": last_error_stage,
         }
 
@@ -2724,10 +2721,13 @@ def sync_historical_basketball_games(
         "lifecycle_reason": lifecycle_reason_b,
         "api_requests_consumed": total_consumed,
         "historical_budget": historical_budget,
-        "api_basketball_available": basketball_api.is_configured(),
+        "api_basketball_available": (
+            basketball_api.is_configured() if retired_opt_in else False
+        ),
+        "api_basketball_retired": not retired_opt_in,
         "quota_budget_stopped": quota_budget_stopped,
         "error_reason": last_error_reason,
-        "error_detail": last_error_detail,
+        "error_detail": secret_redaction.redact_secrets(last_error_detail, limit=300),
         "failure_stage": last_error_stage,
         "final_stored_count": final_stored_count,
         "db_write_duration": round(total_db_write_duration_b, 3),

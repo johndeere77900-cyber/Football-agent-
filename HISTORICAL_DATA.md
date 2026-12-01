@@ -27,7 +27,7 @@ The historical acquisition and backtesting pipeline is decoupled from live predi
     prediction / reconstruction / market evaluation & experiment persistence
 ```
 
-API-Football and football-data.org are **not** historical football fixture acquisition providers. Their clients and normalizers are retained because live prediction, live fixture retrieval, team form/statistics, standings recovery and grading still use them; those live call sites are intentionally unchanged. API-Football has no historical acquisition alias, fallback, credential requirement or record merge.
+API-Football and football-data.org are **not** historical football fixture acquisition providers, and neither is an active live-acquisition provider. Their clients and normalizers are retained only so historical provenance stays readable and an explicitly opted-in legacy run can still be reproduced; no operational entry point, scheduled workflow or Telegram operation reaches them. Historical statistical enrichment through API-Football is retired: use the keyless `football_csv_enrichment.py --apply` job. Basketball historical acquisition uses ESPN NBA scoreboards only; the API-Basketball fallback requires an explicit `ENABLE_RETIRED_PROVIDER_RESOLVER` opt-in and is never used by a workflow.
 
 ### Approved football historical sources
 

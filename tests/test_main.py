@@ -528,27 +528,34 @@ def test_main_imports_successfully():
     assert hasattr(test_import, "run_grading_basketball")
 
 
-def test_run_grading_basketball_loop_executes(monkeypatch):
+def test_run_grading_basketball_delegates_to_the_keyless_lifecycle(monkeypatch):
+    import live_lifecycle
+
     monkeypatch.setattr(
         main.storage,
-        "init_basketball_db",
+        "init_db",
         lambda: None,
-    )
-    monkeypatch.setattr(
-        main.storage,
-        "get_pending_basketball_games",
-        lambda: [(101, "2026-09-28", "Home", "Away")],
     )
 
     calls = []
     monkeypatch.setattr(
-        main.basketball_api,
-        "get_game_result",
-        lambda game_id: calls.append(game_id) or None,
+        live_lifecycle,
+        "verify_results",
+        lambda **kwargs: calls.append(("verify_results", kwargs))
+        or {"verified": 0, "stage_failures": []},
+    )
+    monkeypatch.setattr(
+        live_lifecycle,
+        "grade",
+        lambda **kwargs: calls.append(("grade", kwargs))
+        or {"graded": 0, "stage_failures": []},
     )
 
     main.run_grading_basketball()
-    assert calls == [101]
+    assert calls == [
+        ("verify_results", {"sport": "basketball"}),
+        ("grade", {"sport": "basketball"}),
+    ]
 
 
 def test_predict_fixture_live_with_valid_scores(monkeypatch, football_fixture):
@@ -955,45 +962,17 @@ def test_run_daily_rejects_non_positive_limit(
 def test_run_daily_does_not_hide_programming_errors(
     monkeypatch,
 ):
+    import live_lifecycle
+
     monkeypatch.setattr(
         main.storage,
         "init_db",
         lambda: None,
     )
-
     monkeypatch.setattr(
-        data_resolver.api_football,
-        "get_fixtures_by_date",
-        lambda *args: [
-            {
-                "fixture": {
-                    "id": 123,
-                    "status": {
-                        "short": "NS",
-                    },
-                },
-                "league": {
-                    "id": config.ALLOWED_LEAGUE_IDS[0],
-                    "season": 2026,
-                },
-                "teams": {
-                    "home": {
-                        "id": 1,
-                        "name": "Home",
-                    },
-                    "away": {
-                        "id": 2,
-                        "name": "Away",
-                    },
-                },
-            }
-        ],
-    )
-
-    monkeypatch.setattr(
-        main,
-        "get_league_avg_goals",
-        lambda *args: 1.35,
+        live_lifecycle,
+        "discover",
+        lambda **kwargs: {"discovered": 0, "provider_counts": {}},
     )
 
     def programming_error(*args, **kwargs):
@@ -1001,9 +980,11 @@ def test_run_daily_does_not_hide_programming_errors(
             "unexpected programming failure"
         )
 
+    # An unexpected failure inside the lifecycle is a programming error and must
+    # surface instead of being reported as an ordinary skipped fixture.
     monkeypatch.setattr(
-        main,
-        "predict_fixture",
+        live_lifecycle,
+        "prematch",
         programming_error,
     )
 

@@ -26,9 +26,8 @@ from datetime import datetime, timezone
 
 import requests
 
-from data_resolver import DataResolver, APIFootballError, APIFootballQuotaExhaustedError
+from data_resolver import DataResolver
 import backtest
-import basketball_api
 import basketball_model
 import confidence
 import config
@@ -1383,6 +1382,7 @@ def predict_fixture(
             is_live,
             "Secondary provider fixture requires compatible team statistics features.",
             failure_stage="season_team_stats",
+            provider_meta=provider_meta,
         )
 
     import historical_features
@@ -1549,6 +1549,7 @@ def predict_fixture(
                     is_live,
                     "Season team statistics are incomplete.",
                     failure_stage="season_team_stats",
+                    provider_meta=provider_meta,
                 )
 
             recent_home = _recent_feature(
@@ -1578,6 +1579,7 @@ def predict_fixture(
                     is_live,
                     "Recent team form data is incomplete.",
                     failure_stage="recent_form",
+                    provider_meta=provider_meta,
                 )
 
             h2h = _h2h_feature(
@@ -2092,11 +2094,12 @@ def run_daily(
     limit=None,
     fetch_odds=False,
 ):
-    """
-    Generate and persist football predictions for a date.
+    """Generate and persist football pre-match predictions for a local date.
 
-    Only configured leagues are allowed. Finished fixtures are excluded.
-    Predictions with insufficient validated data are not persisted.
+    Acquisition runs exclusively on the keyless lifecycle providers (ESPN
+    Soccer and, when verified, FotMob). API-Football and football-data.org are
+    retired, so this entry point never reaches a retired resolver route and
+    never needs a retired credential.
     """
     validate_date_string(date_str)
     validate_positive_int(limit, "limit")
@@ -2104,296 +2107,69 @@ def run_daily(
 
     storage.init_db()
 
-    from data_resolver import DataResolver
-    resolver = DataResolver()
-    fixtures, resolver_meta = resolver.get_fixtures_for_date(
-        date_str,
+    import live_lifecycle
+
+    discovery = live_lifecycle.discover(
+        sport="football",
+        horizon_days=0,
+        start_date=date_str,
+    )
+    providers = ", ".join(sorted(discovery.get("provider_counts") or {})) or "none"
+    print(
+        f"Discovered {discovery.get('discovered', 0)} football fixture(s) "
+        f"for {date_str} from {providers}."
+    )
+
+    if fetch_odds:
+        print(
+            "Odds comparison is not part of the keyless lifecycle; "
+            "no odds were fetched."
+        )
+
+    result = live_lifecycle.prematch(
+        limit=limit,
+        sport="football",
+        date_str=date_str,
         league_id=league_id,
     )
 
-    # Enforce the configured league allow-list even when the API
-    # returns more leagues than requested.
-    fixtures = [
-        fixture
-        for fixture in fixtures or []
-        if fixture.get("league", {}).get("id")
-        in config.ALLOWED_LEAGUE_IDS
-    ]
-
-    # Do not create a new prediction for an already-finished fixture.
-    fixtures = [
-        fixture
-        for fixture in fixtures
-        if fixture.get("fixture", {})
-        .get("status", {})
-        .get("short")
-        not in FOOTBALL_FINISHED_STATUSES
-    ]
-
-    if limit is not None:
-        fixtures = fixtures[:limit]
-
-    if not fixtures:
-        print(
-            f"No eligible football fixtures "
-            f"found for {date_str}."
-        )
-        return
-
     print(
-        f"Found {len(fixtures)} "
-        f"eligible football fixture(s) "
-        f"for {date_str}."
+        f"\nSuccessfully predicted {result.get('snapshots_saved', 0)} of "
+        f"{result.get('processed', 0)} processed fixture(s) for {date_str}."
     )
-
-    predicted_count = 0
-    skipped_no_data = 0
-    skipped_errors = 0
-    quota_hit = False
-
-    for fixture in fixtures:
-        if quota_hit:
-            print(
-                "  Skipping remaining fixtures - "
-                "daily API quota appears exhausted."
-            )
-            break
-
-        try:
-            league = fixture.get(
-                "league",
-                {},
-            )
-
-            league_id_value = league.get("id")
-            season = league.get("season")
-
-            if (
-                league_id_value
-                not in config.ALLOWED_LEAGUE_IDS
-            ):
-                continue
-
-            if (
-                isinstance(season, bool)
-                or not isinstance(season, int)
-                or season < 1900
-            ):
-                print(
-                    "  Skipped a fixture: "
-                    "invalid league season."
-                )
-                skipped_errors += 1
-                continue
-
-            league_avg = get_league_avg_goals(
-                league_id_value,
-                season,
-            )
-
-            prediction = predict_fixture(
-                fixture,
-                league_avg,
-                fetch_odds=fetch_odds,
-                provider_meta=resolver_meta,
-            )
-
-            if prediction["insufficient_data"]:
-                print(
-                    f"\n{prediction['home_team']} "
-                    f"vs "
-                    f"{prediction['away_team']} "
-                    f"({prediction['league']})"
-                )
-
-                print(
-                    "  Skipped: insufficient "
-                    "validated team data."
-                )
-
-                skipped_no_data += 1
-                continue
-
-            print_prediction(prediction)
-
-            prediction_context = "LIVE" if prediction.get("is_live") else "PRE_MATCH"
-            rec = prediction.get("prediction_record") or prediction
-            storage.save_prediction(
-                fixture_id=prediction["fixture_id"],
-                match_date=prediction["date"],
-                home_team=prediction["home_team"],
-                away_team=prediction["away_team"],
-                league=prediction["league"],
-                markets=prediction["markets"],
-                confidence=prediction["confidence"],
-                home_team_id=prediction["home_team_id"],
-                away_team_id=prediction["away_team_id"],
-                odds_comparison=prediction.get(
-                    "odds_comparison"
-                ),
-                prediction_context=prediction_context,
-                prediction_record=rec,
-                features=(
-                    rec.get("model_inputs", {}).get("features")
-                    if isinstance(rec.get("model_inputs"), dict)
-                    else rec.get("features")
-                ),
-                model_inputs=rec.get("model_inputs"),
-                idempotency_key=(
-                    f"football:{prediction['fixture_id']}:{prediction_context}:"
-                    f"{prediction['date']}:{time_utils.format_utc_iso(datetime.now(timezone.utc))[:16]}"
-                ),
-            )
-
-            storage.save_prediction_snapshot(
-                fixture_id=prediction["fixture_id"],
-                prediction_timestamp=time_utils.format_utc_iso(datetime.now(timezone.utc)),
-                kickoff_at=prediction["date"],
-                sport="football",
-                league_id=league_id_value,
-                season=season,
-                home_team=prediction["home_team"],
-                away_team=prediction["away_team"],
-                prediction_context=prediction_context,
-                prediction_record=rec,
-            )
-
-            predicted_count += 1
-
-        except requests.exceptions.HTTPError as exc:
-            if (
-                exc.response is not None
-                and exc.response.status_code == 429
-            ):
-                print(
-                    "  Skipped a fixture: "
-                    "daily API quota exhausted (429)."
-                )
-                quota_hit = True
-            else:
-                print(
-                    f"  Skipped a fixture due "
-                    f"to an HTTP API error: {exc}"
-                )
-                skipped_errors += 1
-
-        except requests.exceptions.RequestException as exc:
-            print(
-                f"  Skipped a fixture due "
-                f"to a request error: {exc}"
-            )
-            skipped_errors += 1
-
-        except APIFootballError as exc:
-            message = str(exc)
-
-            if (
-                "429" in message
-                or "rate limit" in message.lower()
-                or "quota" in message.lower()
-            ):
-                print(
-                    "  Daily API quota appears exhausted."
-                )
-                quota_hit = True
-            else:
-                print(
-                    f"  Skipped a fixture due "
-                    f"to an API/data error: {exc}"
-                )
-
-            skipped_errors += 1
-
-    print(
-        f"\nSuccessfully predicted "
-        f"{predicted_count} of "
-        f"{len(fixtures)} fixture(s)."
-    )
-
-    if skipped_no_data:
+    if result.get("error_classes"):
+        print(f"Skipped fixture reasons: {result['error_classes']}")
+    if result.get("unresolved_skipped"):
         print(
-            f"Skipped {skipped_no_data} "
-            f"fixture(s) due to insufficient data."
+            f"{result['unresolved_skipped']} fixture(s) remain unresolved "
+            "and were skipped."
         )
-
-    if skipped_errors:
-        print(
-            f"Skipped {skipped_errors} "
-            f"fixture(s) due to errors."
-        )
+    if result.get("stage_failures"):
+        print(f"Stage failures: {result['stage_failures']}")
 
 
 def run_grading():
-    """
-    Grade all pending football predictions whose fixtures have finished.
+    """Verify final results and grade stored football predictions.
 
-    Uses batched API requests (batch_size=20) via DataResolver.get_enriched_fixtures
-    to minimize API credit consumption.
+    Both steps are keyless: final results come from ESPN Soccer (and FotMob
+    when verified) through the lifecycle, and grading settles snapshots that
+    are already persisted. No retired provider is contacted, and no snapshot
+    or ledger row is modified.
     """
     storage.init_db()
 
-    pending = storage.get_pending_fixtures()
+    import live_lifecycle
 
-    if not pending:
-        print("No pending predictions to grade.")
-        return
+    verification = live_lifecycle.verify_results(sport="football")
+    grading = live_lifecycle.grade(sport="football")
 
-    # Deduplicate pending fixture IDs while preserving fixture info
-    seen = set()
-    unique_pending = []
-    for item in pending:
-        fid = item[0]
-        if fid not in seen:
-            seen.add(fid)
-            unique_pending.append(item)
-
-    pending_ids = [item[0] for item in unique_pending]
-
-    graded_count = 0
-    skipped_count = 0
-
-    from data_resolver import DataResolver
-    resolver = DataResolver()
-
-    try:
-        enriched_results = resolver.get_enriched_fixtures(pending_ids, batch_size=20)
-    except APIFootballQuotaExhaustedError:
-        print("Daily API quota exhausted during grading batch fetch.")
-        enriched_results = {}
-    except Exception as exc:
-        print(f"Error fetching batch fixture results for grading: {exc}")
-        enriched_results = {}
-
-    for fixture_id, match_date, home_team, away_team in unique_pending:
-        result = enriched_results.get(fixture_id)
-
-        if not result or not isinstance(result, dict):
-            skipped_count += 1
-            continue
-
-        status_short = result.get("fixture", {}).get("status", {}).get("short")
-        if status_short not in {"FT", "AET", "PEN"}:
-            skipped_count += 1
-            continue
-
-        home_goals = result.get("goals", {}).get("home")
-        away_goals = result.get("goals", {}).get("away")
-
-        if not _valid_goal(home_goals) or not _valid_goal(away_goals):
-            skipped_count += 1
-            continue
-
-        try:
-            storage.record_result(fixture_id, int(home_goals), int(away_goals))
-            print(f"Graded: {home_team} {int(home_goals)}-{int(away_goals)} {away_team}")
-            graded_count += 1
-        except Exception as exc:
-            print(f"Could not grade {home_team} vs {away_team}: {exc}")
-            skipped_count += 1
-
-    print(f"\nGraded {graded_count} of {len(unique_pending)} pending fixture(s).")
-    if skipped_count:
-        print(f"Skipped {skipped_count} fixture(s) that were not ready or valid.")
+    print(
+        f"Verified {verification.get('verified', 0)} football final result(s) "
+        f"and graded {grading.get('graded', 0)} prediction(s)."
+    )
+    for report in (verification, grading):
+        if report.get("stage_failures"):
+            print(f"{report.get('stage')} stage failures: {report['stage_failures']}")
 
 
 # ----------------------------------------------------------------------
@@ -2570,134 +2346,30 @@ def run_backtest_command(
     return 0
 
 
+_RETIRED_DIAGNOSTIC_MESSAGE = (
+    "This command inspects capabilities of the retired providers "
+    "(API-Football, football-data.org API, API-Basketball). Active acquisition "
+    "runs on ESPN Soccer/FotMob and ESPN NBA; use `--provider-health` to "
+    "inspect the current provider registry."
+)
+
+
 def run_find_league(name):
-    resolver = DataResolver()
-    results = resolver.search_leagues(name)
-
-    if not results:
-        print(
-            f"No leagues found matching "
-            f"'{name}'."
-        )
-        return
-
-    print(
-        f"Matches for '{name}':"
-    )
-
-    for result in results:
-        league = result.get("league", {})
-        country = result.get(
-            "country",
-            {},
-        ).get(
-            "name",
-            "",
-        )
-
-        if not league:
-            continue
-
-        print(
-            f"  ID {league.get('id')}: "
-            f"{league.get('name')} "
-            f"({country})"
-        )
+    """Retired provider diagnostic; see _RETIRED_DIAGNOSTIC_MESSAGE."""
+    raise SystemExit(_RETIRED_DIAGNOSTIC_MESSAGE)
 
 
 def run_check_coverage(league_id):
-    validate_allowed_league(league_id)
-
-    resolver = DataResolver()
-    seasons = resolver.get_league_coverage(
-        league_id
-    )
-
-    if not seasons:
-        print(
-            f"No season data found "
-            f"for league {league_id}."
-        )
-        return
-
-    print(
-        f"Seasons available for "
-        f"league {league_id}:"
-    )
-
-    for season in seasons:
-        year = season.get("year")
-        current = season.get("current")
-        coverage = season.get(
-            "coverage",
-            {},
-        )
-
-        fixtures = coverage.get(
-            "fixtures",
-            {},
-        )
-
-        print(
-            f"  Year {year} "
-            f"{'(current)' if current else ''}: "
-            f"fixtures events="
-            f"{fixtures.get('events')}, "
-            f"stats="
-            f"{fixtures.get('statistics_fixtures')}, "
-            f"standings="
-            f"{coverage.get('standings')}"
-        )
+    """Retired provider diagnostic; see _RETIRED_DIAGNOSTIC_MESSAGE."""
+    raise SystemExit(_RETIRED_DIAGNOSTIC_MESSAGE)
 
 
 def run_raw_debug(
     league_id,
     season,
 ):
-    if (
-        isinstance(season, bool)
-        or not isinstance(season, int)
-        or season < 1900
-    ):
-        raise ValueError(
-            "season must be a valid integer year."
-        )
-
-    resolver = DataResolver()
-    data = resolver.raw_debug_call(
-        "fixtures",
-        {
-            "league": league_id,
-            "season": season,
-        },
-    )
-
-    print("Full raw response:")
-
-    print(
-        f"  results: "
-        f"{data.get('results')}"
-    )
-
-    print(
-        f"  errors: "
-        f"{data.get('errors')}"
-    )
-
-    print(
-        f"  paging: "
-        f"{data.get('paging')}"
-    )
-
-    print(
-        f"  parameters: "
-        f"{data.get('parameters')}"
-    )
-
-    print(
-        f"  response length: "
-        f"{len(data.get('response', []))}"
-    )
+    """Retired provider diagnostic; see _RETIRED_DIAGNOSTIC_MESSAGE."""
+    raise SystemExit(_RETIRED_DIAGNOSTIC_MESSAGE)
 
 
 # ----------------------------------------------------------------------
@@ -2708,301 +2380,65 @@ def run_daily_basketball(
     date_str,
     limit=None,
 ):
-    if not _retired_provider_opt_in_enabled():
-        raise SystemExit(
-            "Basketball acquisition now runs on ESPN NBA through the autonomous lifecycle. "
-            "The legacy API-Basketball CLI path is retired from active operations; set "
-            "ENABLE_RETIRED_PROVIDER_RESOLVER=1 only for an authorized historical run."
-        )
+    """Generate and persist basketball pre-match predictions on ESPN NBA.
+
+    API-Basketball is retired from active acquisition, so this entry point
+    never calls it and works with no retired credential.
+    """
     validate_date_string(date_str)
     validate_positive_int(limit, "limit")
 
-    storage.init_basketball_db()
+    storage.init_db()
 
-    league_id = (
-        config.ALLOWED_BASKETBALL_LEAGUE_IDS[0]
+    import live_lifecycle
+
+    discovery = live_lifecycle.discover(
+        sport="basketball",
+        horizon_days=0,
+        start_date=date_str,
+    )
+    print(
+        f"Discovered {discovery.get('discovered', 0)} basketball game(s) "
+        f"for {date_str} from ESPN NBA."
     )
 
-    games = basketball_api.get_games_by_date(
-        date_str,
-        league_id,
+    result = live_lifecycle.prematch(
+        limit=limit,
+        sport="basketball",
+        date_str=date_str,
     )
-
-    games = [
-        game
-        for game in games or []
-        if game.get("status", {}).get("short")
-        not in BASKETBALL_FINISHED_STATUSES
-    ]
-
-    if limit is not None:
-        games = games[:limit]
-
-    if not games:
-        print(
-            f"No basketball games found "
-            f"for {date_str}."
-        )
-        return
 
     print(
-        f"Found {len(games)} "
-        f"basketball game(s) for "
-        f"{date_str}."
+        f"\nSuccessfully predicted {result.get('snapshots_saved', 0)} of "
+        f"{result.get('processed', 0)} processed game(s) for {date_str}."
     )
-
-    quota_hit = False
-    predicted_count = 0
-    skipped_count = 0
-
-    now_utc = time_utils.format_utc_iso(datetime.now(timezone.utc))
-    for game in games:
-        if quota_hit:
-            break
-
-        try:
-            prediction = (
-                basketball_model.predict_game(
-                    game,
-                    prediction_timestamp=now_utc,
-                    data_cutoff_timestamp=now_utc,
-                    calibrator=_load_active_calibrator(
-                        "basketball",
-                        league_id,
-                        game.get("league", {}).get("season") if isinstance(game.get("league"), dict) else None,
-                        now_utc,
-                    ),
-                )
-            )
-
-            if not isinstance(prediction, dict):
-                raise RuntimeError(
-                    "Basketball model returned "
-                    "an invalid prediction object."
-                )
-
-            basketball_model.print_prediction(
-                prediction
-            )
-
-            prediction_context = "LIVE" if prediction.get("is_live") else "PRE_MATCH"
-            storage.save_basketball_prediction(
-                game_id=prediction["game_id"],
-                game_date=prediction.get("date") or prediction.get("data_cutoff_timestamp") or game.get("date"),
-                home_team=prediction["home_team"],
-                away_team=prediction["away_team"],
-                league=prediction["league"],
-                markets=prediction["markets"],
-                confidence=prediction["confidence"],
-                prediction_context=prediction_context,
-                prediction_record=prediction,
-                features=prediction.get("model_inputs"),
-                model_inputs=prediction.get("model_inputs"),
-                idempotency_key=(
-                    f"basketball:{prediction['game_id']}:{prediction_context}:"
-                    f"{prediction.get('date') or now_utc[:10]}"
-                ),
-            )
-
-            storage.save_prediction_snapshot(
-                fixture_id=prediction["game_id"],
-                prediction_timestamp=now_utc,
-                kickoff_at=prediction.get("date") or prediction.get("data_cutoff_timestamp") or game.get("date"),
-                sport="basketball",
-                league_id=league_id,
-                season=game.get("league", {}).get("season") if isinstance(game.get("league"), dict) else None,
-                home_team=prediction["home_team"],
-                away_team=prediction["away_team"],
-                prediction_context=prediction_context,
-                prediction_record=prediction,
-            )
-
-            predicted_count += 1
-
-        except requests.exceptions.HTTPError as exc:
-            if (
-                exc.response is not None
-                and exc.response.status_code == 429
-            ):
-                print(
-                    "  Skipped a game: "
-                    "daily API quota exhausted (429)."
-                )
-                quota_hit = True
-            else:
-                print(
-                    f"  Skipped a game due "
-                    f"to an API error: {exc}"
-                )
-                skipped_count += 1
-
-        except requests.exceptions.RequestException as exc:
-            print(
-                f"  Skipped a game due "
-                f"to a request error: {exc}"
-            )
-            skipped_count += 1
-
-        except RuntimeError as exc:
-            print(
-                f"  Skipped a game due "
-                f"to a model/API error: {exc}"
-            )
-            skipped_count += 1
-
-    print(
-        f"\nSuccessfully predicted "
-        f"{predicted_count} of "
-        f"{len(games)} game(s)."
-    )
-
-    if skipped_count:
+    if result.get("error_classes"):
+        print(f"Skipped game reasons: {result['error_classes']}")
+    if result.get("unresolved_skipped"):
         print(
-            f"Skipped {skipped_count} "
-            f"game(s) due to errors."
+            f"{result['unresolved_skipped']} game(s) remain unresolved "
+            "and were skipped."
         )
+    if result.get("stage_failures"):
+        print(f"Stage failures: {result['stage_failures']}")
 
 
 def run_grading_basketball():
-    if not _retired_provider_opt_in_enabled():
-        raise SystemExit(
-            "Basketball grading now runs on ESPN NBA results through the autonomous "
-            "lifecycle. The legacy API-Basketball grading path is retired from active "
-            "operations; set ENABLE_RETIRED_PROVIDER_RESOLVER=1 only for an authorized "
-            "historical run."
-        )
-    storage.init_basketball_db()
+    """Verify final results and grade stored basketball predictions on ESPN NBA."""
+    storage.init_db()
 
-    pending = (
-        storage.get_pending_basketball_games()
-    )
+    import live_lifecycle
 
-    if not pending:
-        print(
-            "No pending basketball "
-            "predictions to grade."
-        )
-        return
-
-    graded_count = 0
-    skipped_count = 0
-    quota_hit = False
-
-    for (
-        game_id,
-        game_date,
-        home_team,
-        away_team,
-    ) in pending:
-
-        if quota_hit:
-            break
-
-        try:
-            result = (
-                basketball_api.get_game_result(
-                    game_id
-                )
-            )
-
-            if not result:
-                skipped_count += 1
-                continue
-        
-            status_short = (
-                result
-                .get("status", {})
-                .get("short")
-            ) 
-            
-            if status_short not in {
-                "FT",
-                "AOT",
-            }:
-                skipped_count += 1
-                continue
-
-            home_points = (
-                result
-                .get("scores", {})
-                .get("home", {})
-                .get("total")
-            )
-
-            away_points = (
-                result
-                .get("scores", {})
-                .get("away", {})
-                .get("total")
-            )
-
-            if (
-                not _valid_goal(home_points)
-                or not _valid_goal(away_points)
-            ):
-                skipped_count += 1
-                continue
-
-            storage.record_basketball_result(
-                game_id,
-                int(home_points),
-                int(away_points),
-            )
-
-            print(
-                f"Graded: "
-                f"{home_team} "
-                f"{int(home_points)}-"
-                f"{int(away_points)} "
-                f"{away_team}"
-            )
-
-            graded_count += 1
-
-        except requests.exceptions.HTTPError as exc:
-            if (
-                exc.response is not None
-                and exc.response.status_code == 429
-            ):
-                print(
-                    "Daily API quota exhausted "
-                    "(429)."
-                )
-                quota_hit = True
-            else:
-                print(
-                    f"Could not grade "
-                    f"{home_team} vs "
-                    f"{away_team}: {exc}"
-                )
-                skipped_count += 1
-
-        except requests.exceptions.RequestException as exc:
-            print(
-                f"Could not grade "
-                f"{home_team} vs "
-                f"{away_team}: {exc}"
-            )
-            skipped_count += 1
-
-        except RuntimeError as exc:
-            print(
-                f"Could not grade "
-                f"{home_team} vs "
-                f"{away_team}: {exc}"
-            )
-            skipped_count += 1
+    verification = live_lifecycle.verify_results(sport="basketball")
+    grading = live_lifecycle.grade(sport="basketball")
 
     print(
-        f"\nGraded {graded_count} of "
-        f"{len(pending)} pending game(s)."
+        f"Verified {verification.get('verified', 0)} basketball final result(s) "
+        f"and graded {grading.get('graded', 0)} prediction(s)."
     )
-
-    if skipped_count:
-        print(
-            f"Skipped {skipped_count} "
-            f"game(s) that were not ready or valid."
-        )
+    for report in (verification, grading):
+        if report.get("stage_failures"):
+            print(f"{report.get('stage')} stage failures: {report['stage_failures']}")
 
 
 def run_accuracy_report_basketball():

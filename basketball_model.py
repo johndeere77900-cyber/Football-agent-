@@ -12,7 +12,6 @@ import datetime as dt
 import math
 from typing import Any, Dict, Optional
 
-import basketball_api
 import calibration
 import config
 import confidence

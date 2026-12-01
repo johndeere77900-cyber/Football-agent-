@@ -57,13 +57,8 @@ jobs:
 
       - name: Grade yesterday's football predictions
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          FOOTBALL_DATA_API_KEY: ${{ secrets.FOOTBALL_DATA_API_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           ENVIRONMENT: production
         run: |
           set -euo pipefail
@@ -76,13 +71,8 @@ jobs:
       - name: Run football predictions
         if: github.event.inputs.football_games != ''
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          FOOTBALL_DATA_API_KEY: ${{ secrets.FOOTBALL_DATA_API_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           ENVIRONMENT: production
           FOOTBALL_GAMES_INPUT: ${{ inputs.football_games }}
         run: |
@@ -108,12 +98,8 @@ jobs:
       - name: Show football accuracy report
         if: always()
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           ENVIRONMENT: production
         run: |
           set -euo pipefail
@@ -126,11 +112,7 @@ jobs:
       - name: Grade yesterday's basketball predictions
         if: always()
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           ENVIRONMENT: production
         run: |
           set -euo pipefail
@@ -143,11 +125,7 @@ jobs:
       - name: Run basketball predictions
         if: github.event.inputs.basketball_games != ''
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           ENVIRONMENT: production
           BASKETBALL_GAMES_INPUT: ${{ inputs.basketball_games }}
         run: |
@@ -175,11 +153,7 @@ jobs:
       - name: Show basketball accuracy report
         if: always()
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           ENVIRONMENT: production
         run: |
           set -euo pipefail
@@ -193,9 +167,6 @@ jobs:
         if: always()
         env:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           ENVIRONMENT: production
         run: |
           set -euo pipefail

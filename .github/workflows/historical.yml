@@ -114,10 +114,6 @@ jobs:
       - name: Verify credentials
         env:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
         run: |
           set -euo pipefail
           if [ -z "$NEON_DATABASE_URL" ]; then
@@ -125,21 +121,13 @@ jobs:
             exit 1
           fi
           echo "Football historical acquisition uses the direct Football-Data.co.uk CSV and SoccerData providers; no football API key is required."
-          if [ -n "$API_BASKETBALL_KEY" ]; then
-            echo "API_BASKETBALL_KEY secret is present for the basketball API-Basketball fallback (ESPN scoreboards are used first and need no key)."
-          else
-            echo "NOTICE: API_BASKETBALL_KEY secret is missing. Basketball acquisition will rely on ESPN scoreboards only; the API-Basketball fallback will report UNAVAILABLE."
-          fi
+          echo "Basketball historical acquisition uses the ESPN NBA scoreboards only; API-Basketball is retired and no credential is required."
 
       - name: Historical Data Sync
         id: sync
         timeout-minutes: 300
         env:
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           REQUIRE_NEON: "true"
           ENVIRONMENT: "production"
           INPUT_RUN_QUEUE: ${{ inputs.run_queue }}
@@ -179,11 +167,7 @@ jobs:
         id: verify
         timeout-minutes: 60
         env:
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
-          # design and is never used by the autonomous lifecycle.
-          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           REQUIRE_NEON: "true"
           ENVIRONMENT: "production"
           INPUT_RUN_QUEUE: ${{ inputs.run_queue }}
