@@ -416,10 +416,14 @@ def test_model_status_dynamic_calibration_status(monkeypatch):
     assert "APPLIED" in res2
 
 
-def test_health_op_configured_data_api(monkeypatch):
-    monkeypatch.setenv("API_FOOTBALL_KEY", "test_key")
+def test_health_op_reports_keyless_active_channels(monkeypatch):
+    # The active football and basketball channels are keyless; health must not
+    # describe a retired provider credential as the operational data route.
+    monkeypatch.delenv("API_FOOTBALL_KEY", raising=False)
     res = telegram_bot.handle_health_op()
-    assert "• *Football Data API:* CONFIGURED" in res
+    assert "ESPN SOCCER + FOTMOB (KEYLESS)" in res
+    assert "ESPN NBA (KEYLESS)" in res
+    assert "Retired Providers" in res
 
 
 def test_parse_control_envelope():

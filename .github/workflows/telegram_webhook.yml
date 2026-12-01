@@ -82,7 +82,6 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
         run: |
           set -euo pipefail
@@ -97,10 +96,6 @@ jobs:
             missing="$missing TELEGRAM_CHAT_ID"
           fi
 
-          if [ -z "$API_FOOTBALL_KEY" ]; then
-            missing="$missing API_FOOTBALL_KEY"
-          fi
-
           if [ -z "$NEON_DATABASE_URL" ]; then
             missing="$missing NEON_DATABASE_URL"
           fi
@@ -110,6 +105,8 @@ jobs:
             exit 1
           fi
 
+          # Football and basketball acquisition is keyless (ESPN Soccer, FotMob,
+          # ESPN NBA), so no retired provider's API key is a worker requirement.
           echo "Required credentials are present."
 
           # ---------------------------------------------------------------
@@ -152,7 +149,6 @@ jobs:
           PARAMETERS: ${{ inputs.parameters }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           ENVIRONMENT: production

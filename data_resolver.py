@@ -2512,7 +2512,21 @@ class DataResolver:
     Judges data sufficiency at each route/tier and performs field-level data reconciliation.
     """
 
+    # API-Football and football-data.org are retired from the active bot. The
+    # resolver remains only for explicitly opted-in legacy/historical runs, so it
+    # can never become a hidden fallback for autonomous acquisition.
+    LEGACY_OPT_IN_ENV = "ENABLE_RETIRED_PROVIDER_RESOLVER"
+
     def __init__(self, force_fallback=False):
+        import os
+
+        if os.environ.get(self.LEGACY_OPT_IN_ENV) not in ("1", "true", "TRUE", "yes"):
+            raise RuntimeError(
+                "DataResolver uses the retired API-Football and football-data.org providers. "
+                f"Active acquisition must use ESPN Soccer/FotMob and ESPN NBA. Set "
+                f"{self.LEGACY_OPT_IN_ENV}=1 only for an explicitly authorized legacy or "
+                "historical run."
+            )
         self.force_fallback = force_fallback
 
     def get_fixtures_for_date(self, date_str, league_id=None):

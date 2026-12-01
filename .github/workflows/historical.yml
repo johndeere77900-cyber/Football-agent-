@@ -114,6 +114,9 @@ jobs:
       - name: Verify credentials
         env:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
+          # design and is never used by the autonomous lifecycle.
+          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
         run: |
           set -euo pipefail
@@ -134,6 +137,9 @@ jobs:
         env:
           API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
+          # design and is never used by the autonomous lifecycle.
+          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           REQUIRE_NEON: "true"
           ENVIRONMENT: "production"
           INPUT_RUN_QUEUE: ${{ inputs.run_queue }}
@@ -175,6 +181,9 @@ jobs:
         env:
           API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          # Legacy/manual pipeline: the retired two-route resolver is opt-in by
+          # design and is never used by the autonomous lifecycle.
+          ENABLE_RETIRED_PROVIDER_RESOLVER: "1"
           REQUIRE_NEON: "true"
           ENVIRONMENT: "production"
           INPUT_RUN_QUEUE: ${{ inputs.run_queue }}

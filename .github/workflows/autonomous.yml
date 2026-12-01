@@ -60,8 +60,6 @@ jobs:
           python3 -m pip install -r requirements.txt
       - name: Poll tracked live matches
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           REQUIRE_NEON: "true"
         run: |
@@ -90,8 +88,6 @@ jobs:
           python3 -m pip install -r requirements.txt
       - name: Discover fixtures (rolling 14-day horizon)
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           REQUIRE_NEON: "true"
         run: |
@@ -99,8 +95,6 @@ jobs:
           python3 main.py --autonomous discover --horizon-days "${{ inputs.horizon_days || '14' }}"
       - name: Generate pre-match predictions and snapshots
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           REQUIRE_NEON: "true"
@@ -130,8 +124,6 @@ jobs:
           python3 -m pip install -r requirements.txt
       - name: Verify final results, grade and update historical knowledge
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           REQUIRE_NEON: "true"
         run: |
@@ -160,8 +152,6 @@ jobs:
           python3 -m pip install -r requirements.txt
       - name: Evaluate and promote calibration candidates
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           REQUIRE_NEON: "true"
         run: |

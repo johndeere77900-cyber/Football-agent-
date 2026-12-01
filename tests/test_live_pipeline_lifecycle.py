@@ -93,15 +93,20 @@ def _canonical_resolver(monkeypatch):
 
 
 def test_finished_without_live_window_verifies_grades_persists_and_recovers(monkeypatch):
-    # A credentialed provider is only routable when its secret is present.
-    monkeypatch.setenv("API_FOOTBALL_KEY", "test-key")
-    row = _seed(stage="PREMATCH_SNAPSHOT_SAVED", kickoff_at=_iso(-4))
+    # Keyless ESPN is the only routable live provider after the retirement.
+    row = _seed(
+        lifecycle_id="football:espn_soccer:9001",
+        canonical_fixture_key="espn_soccer:9001",
+        provider="espn_soccer",
+        provider_fixture_id="9001",
+        stage="PREMATCH_SNAPSHOT_SAVED",
+        kickoff_at=_iso(-4),
+    )
     _save_snapshot(row)
     payload = _finished_payload()
     _canonical_resolver(monkeypatch)
     monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *args, **kwargs: payload)
     # No live payload ever arrives; the match is already past its 3h window.
-    monkeypatch.setattr(live_lifecycle, "_live_index", lambda sport, provider: {})
 
     live_lifecycle.monitor()
     row = lstore.get_lifecycle(row["lifecycle_id"])
@@ -137,7 +142,7 @@ def test_finished_without_live_window_verifies_grades_persists_and_recovers(monk
 
 
 def _grading_keys():
-    rows = lstore.list_gradings_for_lifecycle("football:api_football:9001") if hasattr(
+    rows = lstore.list_gradings_for_lifecycle(row["lifecycle_id"]) if hasattr(
         lstore, "list_gradings_for_lifecycle"
     ) else []
     if rows:
@@ -180,14 +185,18 @@ def test_telegram_fixture_listing_reads_persisted_lifecycle(monkeypatch):
     assert "Arsenal vs Chelsea" in message
 
 
-def test_empty_listing_explains_missing_provider_credential(monkeypatch):
+def test_empty_listing_reports_diagnostics_without_a_retired_credential(monkeypatch):
     monkeypatch.delenv("API_FOOTBALL_KEY", raising=False)
+    monkeypatch.delenv("API_BASKETBALL_KEY", raising=False)
     message = telegram_bot.handle_fixtures_op(
         {"sport": "football", "date": _iso(0)[:10], "date_label": "today", "quantity": 10}
     )
     assert "Lifecycle diagnostics" in message
     assert "Persisted football fixtures" in message
-    assert "API_FOOTBALL_KEY" in message
+    # The active channels are keyless, so a retired provider's secret must never
+    # be named as the reason a listing is empty.
+    assert "API_FOOTBALL_KEY" not in message
+    assert "API_BASKETBALL_KEY" not in message
 
 
 def test_telegram_prediction_uses_lifecycle_snapshot(monkeypatch):
@@ -883,7 +892,6 @@ def test_monitor_polls_espn_fixture_when_provider_has_no_bulk_live_endpoint(monk
     )
     _save_snapshot(row)
     live_payload = live_providers._espn_event_to_fixture(_espn_soccer_live_event(), 39)
-    monkeypatch.setattr(live_lifecycle, "_live_index", lambda sport, provider: {})
     monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *a, **k: dict(live_payload))
     inplay = []
     monkeypatch.setattr(
@@ -911,7 +919,6 @@ def test_monitor_does_not_record_finished_payload_as_live(monkeypatch):
         kickoff_at=_iso(-4),
     )
     _save_snapshot(row)
-    monkeypatch.setattr(live_lifecycle, "_live_index", lambda sport, provider: {})
     monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *a, **k: _finished_payload())
     monkeypatch.setattr(live_lifecycle, "_inplay_snapshot", lambda r, p: (_ for _ in ()).throw(AssertionError("no snapshot")))
 
@@ -1064,7 +1071,6 @@ def test_live_discovery_only_returns_configured_in_play_fixtures(monkeypatch):
             other_league,
         ],
     )
-    monkeypatch.setattr(live_lifecycle, "_live_index", lambda sport, provider: {})
 
     fixtures = live_lifecycle._live_fixtures("football")
 

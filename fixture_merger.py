@@ -40,21 +40,23 @@ KICKOFF_CONFLICT_MINUTES = 5
 
 # Field preference is per field, not per provider. A provider that wins
 # discovery does not automatically win every field.
+# Only verified keyless channels appear here. API-Football and API-Basketball
+# are retired from active acquisition, so no field can be routed to them.
 FOOTBALL_FIELD_PREFERENCE: Dict[str, List[str]] = {
-    "fixtures": ["api_football", "espn_soccer", "fotmob"],
-    "kickoff": ["api_football", "espn_soccer", "fotmob"],
-    "status": ["api_football", "espn_soccer", "fotmob"],
-    "score": ["api_football", "espn_soccer", "fotmob"],
-    "statistics": ["fotmob", "espn_soccer", "api_football"],
+    "fixtures": ["espn_soccer", "fotmob"],
+    "kickoff": ["espn_soccer", "fotmob"],
+    "status": ["espn_soccer", "fotmob"],
+    "score": ["espn_soccer", "fotmob"],
+    "statistics": ["fotmob", "espn_soccer"],
     "xg": ["fotmob"],
     "possession": ["fotmob", "espn_soccer"],
 }
 BASKETBALL_FIELD_PREFERENCE: Dict[str, List[str]] = {
-    "fixtures": ["api_basketball", "espn_nba"],
-    "kickoff": ["api_basketball", "espn_nba"],
-    "status": ["api_basketball", "espn_nba"],
-    "score": ["api_basketball", "espn_nba"],
-    "statistics": ["api_basketball", "espn_nba"],
+    "fixtures": ["espn_nba"],
+    "kickoff": ["espn_nba"],
+    "status": ["espn_nba"],
+    "score": ["espn_nba"],
+    "statistics": ["espn_nba"],
 }
 
 FINISHED_STATUSES = {"FT", "AET", "PEN", "AOT"}
@@ -414,44 +416,6 @@ def cluster_fixtures(
 # Provider discovery
 # ---------------------------------------------------------------------------
 
-def _api_football_loader(date_str: str, league_ids: Optional[Iterable[int]]):
-    import os
-
-    import config as _config
-
-    # DataResolver swallows the missing-credential error and returns an empty
-    # list. That would make discovery look like an honest "no fixtures" answer,
-    # so the adapter raises instead and the health ledger records the real
-    # CREDENTIAL/CONFIGURATION failure.
-    if not (os.environ.get("API_FOOTBALL_KEY") or getattr(_config, "API_FOOTBALL_KEY", None)):
-        raise RuntimeError("API_FOOTBALL_KEY is not configured (configuration_error)")
-
-    from data_resolver import DataResolver
-
-    payload = DataResolver().get_fixtures_for_date(date_str)
-    # The resolver returns either a fixture list or (fixtures, metadata).
-    if isinstance(payload, tuple):
-        payload = payload[0] if payload else []
-    if isinstance(payload, dict):
-        payload = payload.get("fixtures") or payload.get("data") or []
-    result = []
-    allowed = set(int(x) for x in (league_ids or FOOTBALL_COMPETITIONS))
-    for fixture in payload or []:
-        if isinstance(fixture, dict) and (fixture.get("league") or {}).get("id") in allowed:
-            result.append(fixture)
-    return result
-
-
-def _api_basketball_loader(date_str: str, league_ids: Optional[Iterable[int]]):
-    import basketball_api
-
-    try:
-        games = basketball_api.get_games_by_date(date_str, league_id=(list(league_ids or BASKETBALL_COMPETITIONS))[0])
-    except TypeError:
-        games = basketball_api.get_games_by_date(date_str)
-    return list(games or [])
-
-
 def _invoke_loader(
     loader: Callable[..., List[Dict[str, Any]]],
     date_str: str,
@@ -480,12 +444,10 @@ def default_adapters(sport: str) -> Dict[str, Callable[[str, Optional[Iterable[i
 
     if sport == "football":
         return {
-            "api_football": _api_football_loader,
             "espn_soccer": live_providers.espn_soccer_fixtures,
             "fotmob": live_providers.fotmob_fixtures,
         }
     return {
-        "api_basketball": _api_basketball_loader,
         "espn_nba": lambda date_str, league_ids=None: live_providers.espn_nba_games(date_str),
     }
 

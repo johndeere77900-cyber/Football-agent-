@@ -639,23 +639,25 @@ def predict_game(
         cutoff_date = data_cutoff_timestamp or game.get("date")
         db_games = storage.get_historical_basketball_games(league_id, season)
         min_matches = getattr(config, "MIN_HISTORICAL_SAMPLE", 5)
+        reconstructed = None
         if db_games and cutoff_date and historical_basketball_features.game_has_minimum_history(
             db_games, home_id, away_id, cutoff_date, minimum_matches=min_matches
         ):
             h_reconstructed = historical_basketball_features.reconstruct_basketball_team_stats(db_games, home_id, cutoff_date)
             a_reconstructed = historical_basketball_features.reconstruct_basketball_team_stats(db_games, away_id, cutoff_date)
             if h_reconstructed is not None and a_reconstructed is not None:
-                home_stats = h_reconstructed
-                away_stats = a_reconstructed
-                _home_source = _away_source = "historical_reconstruction"
-            else:
-                home_stats = basketball_api.get_team_statistics(home_id, league_id, season)
-                away_stats = basketball_api.get_team_statistics(away_id, league_id, season)
-                _home_source = _away_source = "provider"
-        else:
-            home_stats = basketball_api.get_team_statistics(home_id, league_id, season)
-            away_stats = basketball_api.get_team_statistics(away_id, league_id, season)
-            _home_source = _away_source = "provider"
+                reconstructed = (h_reconstructed, a_reconstructed)
+        if reconstructed is None:
+            # API-Basketball is retired from active acquisition, so stored history
+            # is the only source here. A caller with no override and no stored
+            # sample gets an explicit insufficiency, never a retired-provider call.
+            return _insufficient_prediction(
+                game,
+                "No stored basketball history for this game and no provider statistics were "
+                "supplied (API-Basketball is retired from active acquisition).",
+            )
+        home_stats, away_stats = reconstructed
+        _home_source = _away_source = "historical_reconstruction"
 
     home_for, home_against = _extract_scoring(home_stats)
 
@@ -936,11 +938,14 @@ def predict_game(
         import sports_knowledge
         import team_identity
 
+        # Resolve identity in the namespace of the provider that issued the game.
+        provenance = game.get("provider_provenance") or {}
+        game_provider = provenance.get("provider") or "espn_nba"
         home_canonical = team_identity.resolve_canonical_team_id(
-            home_team.get("name"), "api_basketball", home_id, league_id=league_id, sport="basketball"
+            home_team.get("name"), game_provider, home_id, league_id=league_id, sport="basketball"
         )
         away_canonical = team_identity.resolve_canonical_team_id(
-            away_team.get("name"), "api_basketball", away_id, league_id=league_id, sport="basketball"
+            away_team.get("name"), game_provider, away_id, league_id=league_id, sport="basketball"
         )
         contract["sports_knowledge_context"] = sports_knowledge.prediction_context(
             "basketball",

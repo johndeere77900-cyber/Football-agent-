@@ -237,36 +237,9 @@ def _advance(row: Dict[str, Any], to_stage: str, **fields) -> Dict[str, Any]:
 # Provider adapters (routing decisions come from provider_registry)
 # ---------------------------------------------------------------------------
 
-def _football_result(fixture_id: int) -> Optional[Dict[str, Any]]:
-    import api_football
-
-    try:
-        payload = api_football.get_fixture_result(fixture_id)
-        provider_registry.record_health("api_football", ok=bool(payload))
-        return payload if isinstance(payload, dict) else None
-    except Exception as exc:
-        provider_registry.record_health("api_football", ok=False, failure_category=type(exc).__name__)
-        return None
-
-
-def _basketball_result(game_id: int) -> Optional[Dict[str, Any]]:
-    import basketball_api
-
-    try:
-        payload = basketball_api.get_game_result(game_id)
-        provider_registry.record_health("api_basketball", ok=bool(payload))
-        return payload if isinstance(payload, dict) else None
-    except Exception as exc:
-        provider_registry.record_health("api_basketball", ok=False, failure_category=type(exc).__name__)
-        return None
-
-
-_ADAPTERS = {
-    ("football", "api_football"): _football_result,
-    ("basketball", "api_basketball"): _basketball_result,
-}
-
-
+# Every remaining adapter is keyless. API-Football and API-Basketball are
+# retired: no lifecycle row can be routed to either provider, and a legacy row
+# that still carries one fails ``_provider_eligible`` instead of being fetched.
 def _fetch_result(
     sport: str,
     provider: str,
@@ -275,9 +248,6 @@ def _fetch_result(
     kickoff: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Fetch one fixture using only the provider that issued its id."""
-    adapter = _ADAPTERS.get((sport, provider))
-    if adapter is not None:
-        return adapter(fixture_id)
     if sport == "football" and provider == "espn_soccer":
         try:
             payload = live_providers.espn_soccer_fixture(league_id, fixture_id, kickoff)
@@ -305,28 +275,6 @@ def _fetch_result(
     return None
 
 
-def _live_index(sport: str, provider: str) -> Dict[str, Dict[str, Any]]:
-    if sport == "football" and provider == "api_football":
-        import api_football
-
-        try:
-            items = _items(api_football.get_live_fixtures())
-        except Exception:
-            return {}
-        return {str((f.get("fixture") or {}).get("id")): f for f in items if (f.get("fixture") or {}).get("id") is not None}
-
-    if sport == "basketball" and provider == "api_basketball":
-        import basketball_api
-
-        try:
-            items = _items(basketball_api.get_live_games())
-        except Exception:
-            return {}
-        return {str(g.get("id")): g for g in items if g.get("id") is not None}
-
-    return {}
-
-
 def _is_stale(observed_at: Any, context: str, field: str) -> bool:
     """Reject an observation older than the configured freshness limit."""
     limit = provider_registry.freshness_limit_minutes(context, field)
@@ -344,7 +292,9 @@ def _providers(sport: str, context: str, field: str, league_id: Any) -> List[str
     return [entry["provider"] for entry in provider_registry.route_field(sport, field, context, league)]
 
 
-DEFAULT_PROVIDER = {"football": "api_football", "basketball": "api_basketball"}
+# Verified keyless channels are the only acquisition providers. A lifecycle row
+# without a recorded provider cannot be attributed to either retired provider.
+DEFAULT_PROVIDER = {"football": "espn_soccer", "basketball": "espn_nba"}
 
 # Stages at which a fixture is meaningfully tracked for listing purposes.
 ACTIVE_TRACKED_STAGES = [
@@ -486,7 +436,9 @@ def _accept_football(fixtures: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if league.get("id") not in FOOTBALL_COMPETITIONS:
             continue
         provenance = fixture.get("provider_provenance") or {}
-        provider = provenance.get("provider") or fixture.get("source") or "api_football"
+        # A fixture with no provider attribution has no verified source, so it is
+        # rejected rather than credited to a retired provider.
+        provider = provenance.get("provider") or fixture.get("source") or ""
         # Only providers verified for current discovery may enter the lifecycle.
         if not provider_registry.supports(provider, "discovery", "fixtures", league.get("id")):
             continue
@@ -596,9 +548,9 @@ def _football_fixtures_for_date(date_str: str) -> Dict[str, Any]:
 def _basketball_games_for_date(date_str: str) -> Dict[str, Any]:
     """Discover one day from every eligible basketball provider.
 
-    ESPN NBA is keyless and normally the primary source. API-Basketball is a
-    separate credentialed provider: its games are queried independently and
-    its ids are never translated into ESPN ids (or the reverse).
+    ESPN NBA is the active source: it is keyless and publishes the scoreboard,
+    per-game status and season scoring history the model needs. API-Basketball is
+    retired from active acquisition and is never queried here.
     """
     import fixture_merger
 
@@ -636,7 +588,7 @@ def _football_identity(fixture: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     provenance = fixture.get("provider_provenance") or {}
     return {
         "sport": "football",
-        "provider": provenance.get("provider") or fixture.get("source") or "api_football",
+        "provider": provenance.get("provider") or fixture.get("source") or DEFAULT_PROVIDER.get("football") or "",
         "provider_fixture_id": str(fixture_id),
         "league_id": league.get("id"),
         "season": league.get("season"),
@@ -660,7 +612,7 @@ def _basketball_identity(game: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     provenance = game.get("provider_provenance") or {}
     return {
         "sport": "basketball",
-        "provider": provenance.get("provider") or game.get("source") or "api_basketball",
+        "provider": provenance.get("provider") or game.get("source") or DEFAULT_PROVIDER.get("basketball") or "",
         "provider_fixture_id": str(game_id),
         "league_id": league.get("id"),
         "season": league.get("season"),
@@ -710,6 +662,8 @@ def _persist_identity(identity: Dict[str, Any]) -> Dict[str, Any]:
     # for the providers that created them.
     scoped_key = f"{identity['provider']}:{identity['provider_fixture_id']}"
     existing = lstore.get_lifecycle_by_fixture(identity["sport"], scoped_key)
+    # Legacy rows written before API-Football and API-Basketball were retired are
+    # keyed by the bare provider id; they stay addressable but are never re-created.
     if existing is None and identity["provider"] in ("api_football", "api_basketball"):
         existing = lstore.get_lifecycle_by_fixture(identity["sport"], str(identity["provider_fixture_id"]))
     if existing is not None:
@@ -942,9 +896,6 @@ def _live_fixtures(sport: str) -> List[Dict[str, Any]]:
                     provider_registry.record_health("espn_soccer", ok=True)
                     for fixture in fixtures:
                         add(fixture)
-        if provider_registry.supports("api_football", "live", "score"):
-            for payload in _live_index("football", "api_football").values():
-                add(payload, "api_football")
         return found
 
     if provider_registry.supports("espn_nba", "live", "score"):
@@ -959,9 +910,6 @@ def _live_fixtures(sport: str) -> List[Dict[str, Any]]:
             provider_registry.record_health("espn_nba", ok=True)
             for game in games:
                 add(game)
-    if provider_registry.supports("api_basketball", "live", "score"):
-        for payload in _live_index("basketball", "api_basketball").values():
-            add(payload, "api_basketball")
     return found
 
 
@@ -1736,7 +1684,7 @@ def _basketball_inplay_snapshot(
     if live_state is None:
         lstore.record_observation(
             lifecycle_id=row["lifecycle_id"],
-            provider=row.get("provider") or "api_basketball",
+            provider=row.get("provider") or DEFAULT_PROVIDER.get("basketball") or "",
             context="live",
             observation_timestamp=_now(),
             provider_status=get_status_short(payload, sport="basketball"),
@@ -1939,8 +1887,10 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
         # Live observations come from the provider that owns this fixture id;
         # ids are not portable between providers.
         live_provider, _reason = _provider_eligible(row, "live", "score")
-        payload = _live_index(sport, live_provider).get(str(row["provider_fixture_id"])) if live_provider else None
-        if payload is None and live_provider in ESPN_LIVE_PROVIDERS:
+        # The verified live providers publish in-play state per fixture; there is
+        # no bulk live index to consult first.
+        payload = None
+        if live_provider in ESPN_LIVE_PROVIDERS:
             # ESPN publishes in-play state on the same per-fixture scoreboard
             # that discovery and final results use; it has no bulk live
             # endpoint, so poll only the tracked fixture id.
@@ -2046,7 +1996,7 @@ def _verify_football(row: Dict[str, Any], payload: Dict[str, Any]) -> Tuple[bool
     teams = payload.get("teams") or {}
     league = payload.get("league") or {}
     evidence = {
-        "provider": row.get("provider") or "api_football",
+        "provider": row.get("provider") or DEFAULT_PROVIDER.get("football") or "",
         "sport": "football",
         "retrieved_at": _now(),
         "provider_fixture_id": str(fixture.get("id")),
@@ -2078,7 +2028,7 @@ def _verify_basketball(row: Dict[str, Any], payload: Dict[str, Any]) -> Tuple[bo
     teams = payload.get("teams") or {}
     league = payload.get("league") or {}
     evidence = {
-        "provider": row.get("provider") or "api_basketball",
+        "provider": row.get("provider") or DEFAULT_PROVIDER.get("basketball") or "",
         "sport": "basketball",
         "retrieved_at": _now(),
         "provider_fixture_id": str(payload.get("id")),

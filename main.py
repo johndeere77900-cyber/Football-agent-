@@ -20,6 +20,7 @@ averages, not cumulative season totals.
 
 import argparse
 import math
+import os
 import sys
 from datetime import datetime, timezone
 
@@ -1351,10 +1352,15 @@ def predict_fixture(
     )
 
     prov_meta = provider_meta or fixture.get("provider_provenance") or {}
-    provider_name = prov_meta.get("provider") or prov_meta.get("data_source") or fixture.get("source", "api_football")
+    provider_name = (
+        prov_meta.get("provider")
+        or prov_meta.get("data_source")
+        or fixture.get("source")
+        or ("api_football" if os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER") in ("1", "true", "TRUE", "yes") else "")
+    )
 
-    # Enforce Provider ID Isolation: If fixture originates from secondary provider (football_data_org),
-    # its team IDs belong to secondary provider namespace and MUST NOT be passed to API-Football endpoints.
+    # Enforce Provider ID Isolation: a fixture's team ids belong to the namespace
+    # that issued them and are never passed to another provider's endpoints.
     if provider_name == "football_data_org":
         return _insufficient_prediction(
             fixture,
@@ -1475,7 +1481,24 @@ def predict_fixture(
             h2h = bundle["h2h"]
             provider_feature_provenance = bundle.get("provenance")
         else:
+            # API-Football and football-data.org are retired from active football
+            # acquisition. Their resolver is reachable only for an explicitly
+            # authorized legacy/historical run, so the autonomous lifecycle can
+            # never treat a retired provider as a silent fallback.
+            if os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER") not in ("1", "true", "TRUE", "yes"):
+                return _insufficient_prediction(
+                    fixture,
+                    is_live,
+                    (
+                        f"Fixture provider '{provider_name or 'unknown'}' is not an active football "
+                        "acquisition channel (API-Football and football-data.org are retired)."
+                    ),
+                    failure_stage="provider_retired",
+                    provider_meta=provider_meta,
+                )
+
             from data_resolver import DataResolver
+
             resolver = DataResolver()
             home_stats = resolver.get_team_statistics(
                 home_team["id"],
@@ -1549,6 +1572,7 @@ def predict_fixture(
                 home_team_name=home_team["name"],
                 away_team_name=away_team["name"],
             )
+
 
     elo_snap = historical_elo.fixture_elo_snapshot(
         db_fixtures,

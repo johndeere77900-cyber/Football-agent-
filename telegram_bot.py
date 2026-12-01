@@ -571,18 +571,47 @@ def format_fixture_date(value):
         return parsed.astimezone(timezone.utc).date().isoformat()
 
 
+# Competition labels whose canonical spelling is an acronym rather than title case.
+_LEAGUE_ACRONYMS = {"nba", "epl", "ucl", "uel"}
+
+
 def _league_name(league_id):
     for name, mapped in getattr(config, "LEAGUE_NAME_TO_ID", {}).items():
         if str(mapped) == str(league_id):
-            return name.title()
+            return name.upper() if name in _LEAGUE_ACRONYMS else name.title()
+    if str(league_id) == "12":
+        return "NBA"
     return f"League {league_id}" if league_id is not None else "Unknown league"
+
+
+# Canonical ids look like ``football_team_<league>_<provider_id>``,
+# ``football_team_<slug>`` or ``basketball_<league>_<slug>``. Only the human part
+# may ever be shown to a reader; the sport/team prefix and a leading numeric
+# league segment are identity machinery, not a club name.
+_TEAM_ID_PREFIXES = (
+    "football_team_",
+    "basketball_team_",
+    "football_",
+    "basketball_",
+)
 
 
 def _display_team(canonical_id):
     text = str(canonical_id or "").strip()
     if not text:
         return "Unknown"
-    return text.replace("_", " ").replace("-", " ").title()
+    for prefix in _TEAM_ID_PREFIXES:
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    tokens = [t for t in text.replace("-", "_").split("_") if t]
+    if len(tokens) > 1 and tokens[0].isdigit():
+        tokens = tokens[1:]
+    # An id-only canonical carries no human name; showing the number would imply
+    # an identity the data does not support.
+    if not tokens or all(token.isdigit() for token in tokens):
+        return "Unknown"
+    return " ".join(token.capitalize() for token in tokens)
 
 
 def _lifecycle_snapshot(row):
@@ -654,7 +683,10 @@ def _game_from_lifecycle(row):
     return {
         "id": game_id,
         "date": kickoff,
-        "time": kickoff[11:16] + " UTC" if len(kickoff) >= 16 else "time TBA",
+        # Displayed in the reader's timezone, exactly like football. Slicing the
+        # stored UTC text printed the previous local day's clock beside a local
+        # date whenever a game tipped off near local midnight.
+        "time": format_fixture_time(fixture),
         "league": fixture["league"],
         "teams": fixture["teams"],
         "status": fixture["fixture"]["status"],
@@ -1901,10 +1933,10 @@ def handle_health_op():
     except Exception:
         db_status = "FAILED"
 
-    fb_key = getattr(config, "API_FOOTBALL_KEY", None) or os.environ.get("API_FOOTBALL_KEY")
-    bk_key = getattr(config, "API_BASKETBALL_KEY", None) or os.environ.get("API_BASKETBALL_KEY") or fb_key
-    fb_data = "CONFIGURED" if fb_key else "UNAVAILABLE"
-    bk_data = "CONFIGURED" if bk_key else "UNAVAILABLE"
+    # Active acquisition channels are keyless; a retired provider's credential is
+    # never reported as the operational football or basketball data route.
+    fb_data = "ESPN SOCCER + FOTMOB (KEYLESS)"
+    bk_data = "ESPN NBA (KEYLESS)"
 
     all_ds = storage.get_all_historical_datasets()
     if not all_ds:
@@ -1932,6 +1964,7 @@ def handle_health_op():
         f"• *Prediction Engine:* VERIFIED",
         f"• *Football Data API:* {fb_data}",
         f"• *Basketball Data API:* {bk_data}",
+        "• *Retired Providers:* API-Football, football-data.org, API-Basketball",
         f"• *Historical Datasets:* {ds_status}",
         f"• *Calibration Layer:* {calib_health}",
         f"• *GitHub Actions Integration:* {gh_status}",
@@ -2256,7 +2289,8 @@ def handle_config_op():
         "• *Configured Sports:* Football, Basketball",
         f"• *Configured Football Leagues:* {len(config.ALLOWED_LEAGUE_IDS)} leagues",
         f"• *Configured Basketball Leagues:* {len(config.ALLOWED_BASKETBALL_LEAGUE_IDS)} leagues",
-        "• *API Providers:* API-Football (Active for live football), ESPN Scoreboards (Active for historical basketball), API-Basketball (Fallback), The Odds API (Active)",
+        "• *API Providers:* ESPN Soccer + FotMob (football acquisition), ESPN NBA (basketball acquisition), The Odds API (market odds)",
+        "• *Retired Providers:* API-Football, football-data.org API, API-Basketball",
         "• *API Keys / Credentials:* REDACTED / SECURE",
     ]
     return "\n".join(lines)
@@ -2269,41 +2303,47 @@ def handle_retrain_op():
 
 def handle_provider_status_op():
     """Execute /provider_status operation displaying data provider telemetry."""
+    import provider_registry
+
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    af_used = storage.get_api_request_count("api_football", today_str)
-    ab_used = storage.get_api_request_count("api_basketball", today_str)
     odds_used = storage.get_api_request_count("odds_api", today_str)
-
-    af_key = getattr(config, "API_FOOTBALL_KEY", None) or os.environ.get("API_FOOTBALL_KEY")
-    ab_key = getattr(config, "API_BASKETBALL_KEY", None) or os.environ.get("API_BASKETBALL_KEY")
-    fd_key = getattr(config, "FOOTBALL_DATA_API_KEY", None) or os.environ.get("FOOTBALL_DATA_API_KEY")
     odds_key = getattr(config, "ODDS_API_KEY", None) or os.environ.get("ODDS_API_KEY")
 
     lines = [
         "📡 *DATA PROVIDER TELEMETRY*",
         "",
-        "⚽ *API-Football (Live Predictions):*",
-        f"• Status: {'CONFIGURED' if af_key else 'UNAVAILABLE'}",
-        f"• Daily Quota: {af_used} / {getattr(config, 'API_FOOTBALL_DAILY_CREDIT_LIMIT', 100)} credits",
+        "⚽ *Football (active):* ESPN Soccer + FotMob",
+        "🏀 *Basketball (active):* ESPN NBA",
+        "🚫 *Retired:* API-Football, football-data.org API, API-Basketball",
         "",
-        "⚽ *Direct CSV & SoccerData (Historical Football):*",
-        "• Status: ACTIVE (Direct CSV & Subprocess Execution)",
-        "",
-        "⚽ *football-data.org (Live Standings & Team Stats Fallback):*",
-        f"• Status: {'CONFIGURED' if fd_key else 'UNAVAILABLE'}",
-        "",
-        "🏀 *ESPN URL Scoreboards (Historical Basketball Primary):*",
-        f"• Status: {'ENABLED' if getattr(config, 'ENABLE_ESPN_BASKETBALL', True) else 'DISABLED'}",
-        "",
-        "🏀 *API-Basketball (Basketball Fallback):*",
-        f"• Status: {'CONFIGURED' if ab_key else 'UNAVAILABLE'}",
-        f"• Daily Quota: {ab_used} / {getattr(config, 'API_BASKETBALL_DAILY_CREDIT_LIMIT', 100)} credits",
-        "",
-        "🎲 *The Odds API (Market Odds):*",
-        f"• Status: {'CONFIGURED' if odds_key else 'UNAVAILABLE'}",
-        f"• Monthly Quota: {odds_used} / {getattr(config, 'ODDS_API_MONTHLY_REQUEST_LIMIT', 500)} requests",
     ]
+    for entry in provider_registry.list_providers():
+        capabilities = entry.get("capabilities") or {}
+        verified = sorted(
+            context
+            for context, state in capabilities.items()
+            if state == provider_registry.VERIFIED
+        )
+        if verified:
+            lines.append(f"• {entry['provider']} ({entry['sport']}): active for {', '.join(verified)}")
+        else:
+            lines.append(
+                f"• {entry['provider']} ({entry['sport']}): "
+                f"{capabilities.get('discovery') or 'inactive'} (not an active acquisition channel)"
+            )
+        if entry.get("health") in ("healthy", "failing"):
+            lines.append(f"  – health this run: {entry['health']}")
+        limitations = entry.get("known_limitations") or []
+        if limitations:
+            lines.append(f"  – note: {limitations[0]}")
+    lines.extend(
+        [
+            "",
+            "🎲 *The Odds API (Market Odds):*",
+            f"• Status: {'CONFIGURED' if odds_key else 'UNAVAILABLE'}",
+            f"• Monthly Quota: {odds_used} / {getattr(config, 'ODDS_API_MONTHLY_REQUEST_LIMIT', 500)} requests",
+        ]
+    )
     return "\n".join(lines)
 
 

@@ -59,6 +59,31 @@ _CSV_STUB_MODULES = {
 # scrape and held a CI worker until the job timed out.
 
 
+# Modules that exercise the legacy two-route resolver directly. The resolver now
+# refuses to run unless a caller opts in explicitly, because API-Football and
+# football-data.org are retired from the active bot; these suites are the
+# authorized legacy callers.
+_LEGACY_RESOLVER_OPT_IN_MODULES = _LEGACY_RESOLVER_MODULES | {
+    "test_architecture_boundary",
+    "test_multi_source_football",
+    "test_coverage_fallback_scenarios",
+    "test_zero_network_and_provider_order",
+    "test_provider_identity_regression",
+    "test_main",
+    "test_phase3_production_integration",
+    "test_historical_workflow_verification",
+    "test_neon_persistence_b2",
+    "test_predictions",
+}
+
+
+@pytest.fixture(autouse=True)
+def allow_legacy_provider_resolver(monkeypatch, request):
+    module = request.module.__name__.rsplit(".", 1)[-1]
+    if module in _LEGACY_RESOLVER_OPT_IN_MODULES:
+        monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+
+
 @pytest.fixture(autouse=True)
 def stub_unmocked_historical_stages(monkeypatch, request):
     module = request.module.__name__.rsplit(".", 1)[-1]

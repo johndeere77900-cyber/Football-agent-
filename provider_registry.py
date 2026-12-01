@@ -24,6 +24,10 @@ import config as _config
 FOOTBALL_COMPETITIONS = [39, 140, 135, 78, 61, 2, 3, 5, 1, 4, 88, 94]
 BASKETBALL_COMPETITIONS = [12]
 
+# API-Football and API-Basketball are retired from active acquisition. Their
+# adapters still exist for explicitly opted-in historical and manual runs, but
+# they are not registered here, so no lifecycle route can select them.
+
 LIFECYCLE_CONTEXTS = ("discovery", "prematch", "live", "final_result")
 
 # Capability states. Only VERIFIED entries may be routed to.
@@ -101,38 +105,6 @@ def _entry(
 
 PROVIDERS: Dict[str, Dict[str, Any]] = {
     # ---------------------------------------------------------------- football
-    "api_football": _entry(
-        name="api_football",
-        sport="football",
-        competitions=FOOTBALL_COMPETITIONS,
-        base_url="https://v3.football.api-sports.io",
-        endpoints={
-            "fixtures_by_date": "/fixtures",
-            "live_fixtures": "/fixtures?live=all",
-            "fixture_result": "/fixtures",
-            "team_statistics": "/teams/statistics",
-            "head_to_head": "/fixtures/headtohead",
-            "recent_form": "/fixtures",
-            "standings": "/standings",
-        },
-        capabilities={
-            "discovery": VERIFIED,
-            "prematch": VERIFIED,
-            "live": VERIFIED,
-            "final_result": VERIFIED,
-        },
-        fields=_FOOTBALL_FIELDS,
-        auth_env="API_FOOTBALL_KEY",
-        rate_limit="config.API_FOOTBALL_DAILY_CREDIT_LIMIT per day",
-        id_namespace="api_football",
-        parser_version="api_football.v1",
-        provenance="api_football",
-        freshness_minutes=15,
-        limitations=[
-            "Statistics are supplied only for fixtures the provider covers.",
-            "Historical budget is a separate, smaller quota pool.",
-        ],
-    ),
     "espn_soccer": _entry(
         name="espn_soccer",
         sport="football",
@@ -196,31 +168,6 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         ],
     ),
     # --------------------------------------------------------------- basketball
-    "api_basketball": _entry(
-        name="api_basketball",
-        sport="basketball",
-        competitions=BASKETBALL_COMPETITIONS,
-        base_url="https://v1.basketball.api-sports.io",
-        endpoints={
-            "games_by_date": "/games?date={YYYY-MM-DD}",
-            "live_games": "/games?live=all",
-            "game_lookup": "/games?id={game_id}",
-            "team_statistics": "/statistics?team={team_id}&league={league_id}&season={season}",
-        },
-        capabilities={
-            "discovery": VERIFIED,
-            "prematch": VERIFIED,
-            "live": VERIFIED,
-            "final_result": VERIFIED,
-        },
-        fields=["fixtures", "status", "score", "clock", "statistics"],
-        auth_env="API_BASKETBALL_KEY",
-        rate_limit="config.API_BASKETBALL_DAILY_CREDIT_LIMIT per day",
-        id_namespace="api_basketball",
-        parser_version="basketball_api.v1",
-        provenance="api_basketball",
-        freshness_minutes=15,
-    ),
     "espn_nba": _entry(
         name="espn_nba",
         sport="basketball",
