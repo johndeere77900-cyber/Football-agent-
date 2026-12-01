@@ -78,11 +78,25 @@ resolver.get_standings(...)               # RuntimeError: retired provider
 ```
 
 The only switch that restores a retired route is
-`ENABLE_RETIRED_PROVIDER_RESOLVER=1`. **No workflow sets it** (`daily.yml`,
-`historical.yml` and `backtest.yml` were cleaned in this change), so no manual,
-scheduled, historical or autonomous run can reach a retired provider by default.
-Running prediction with the flag unset yields an explicit
-`failure_stage="provider_retired"` instead of an API-Football call.
+`ENABLE_RETIRED_PROVIDER_RESOLVER=1`, and it is a **local reproduction switch
+only**: `_retired_route_opt_in_enabled()` returns `False` — with a stderr warning
+— whenever `ENVIRONMENT=production` or `REQUIRE_NEON` is set, so a stray
+environment variable on a scheduled, historical or autonomous run cannot
+reactivate a retired provider. `historical_sync._retired_provider_opt_in()`
+applies the same rule to the API-Basketball pagination block. **No workflow sets
+the variable** (`daily.yml`, `historical.yml` and `backtest.yml` were cleaned in
+this change), so no manual, scheduled, historical or autonomous run can reach a
+retired provider by default. Running prediction with the flag unset yields an
+explicit `failure_stage="provider_retired"` instead of an API-Football call.
+
+No active path calls a retired resolver method even optimistically.
+`main.get_league_avg_goals()` — used by active Telegram football predictions —
+now reads `config.LEAGUE_AVG_GOALS` directly instead of attempting
+`DataResolver.get_standings()` and swallowing the refusal. The remaining call
+sites in `main.predict_fixture()` sit inside the guarded legacy branch, and
+`_recent_feature`/`_h2h_feature` receive pre-fetched provider history
+(`matches=`) so they never query the resolver. `main.check_competition_coverage()`
+is reachable only from the guarded `DataResolver.get_league_coverage()` route.
 
 There are no legacy basketball CLI acquisition paths left. `main.run_daily_basketball`
 and `main.run_grading_basketball` drive `live_lifecycle.discover`/`prematch` and
@@ -330,7 +344,8 @@ and the adapter modules are preserved; only reachability changed.
 | `main.py --sport basketball --grade` | `basketball_api.get_game_result` | keyless `verify_results` + `grade` (ESPN NBA) |
 | `--find-league`, `--check-coverage`, `--raw-debug` | API-Football diagnostics | retired; exit with a message pointing at `--provider-health` |
 | Historical football `--with-enrichment` | `DataResolver.get_enriched_fixtures` (API-Football) | never attempted; reports the keyless `football_csv_enrichment.py` job |
-| Historical basketball fallback | API-Basketball pagination | never attempted unless `ENABLE_RETIRED_PROVIDER_RESOLVER=1`; reports `api_basketball_retired_provider` |
+| Historical basketball fallback | API-Basketball pagination | never attempted unless `ENABLE_RETIRED_PROVIDER_RESOLVER=1` **and** not production; reports `api_basketball_retired_provider` |
+| `main.get_league_avg_goals` (Telegram predictions) | `DataResolver.get_standings` (API-Football → football-data.org) | configured `config.LEAGUE_AVG_GOALS` only; no retired route attempted |
 | `DataResolver` construction | raised unless opted in (broke keyless historical sync) | keyless; each retired *route* fails closed with `RuntimeError` |
 
 Manual runs discover the requested local date **and the previous provider
@@ -361,9 +376,13 @@ redacts URL userinfo (`scheme://user:***@host`), `password`/`passwd`/`pwd`/
 truncation. It is applied by `storage._connect` (a failed connect raises a
 redacted `RuntimeError` with the original exception suppressed, so no chained
 traceback can print the DSN), `provider_health.redact`, `live_lifecycle._fail`
-(stored `error_state`), `historical_sync` report `error`/`error_detail`, and
-`telegram_bot._redact`. `run_safe_preflight` prints only whether the URL is
-configured, never the value.
+(stored `error_state`), `historical_sync` report `error`/`error_detail`,
+`migrate_sqlite_to_neon`'s failure message, and `telegram_bot._redact`.
+Standalone provider passwords (`npg_…`) are redacted even without a
+`password=` label. `run_safe_preflight` prints only whether the URL is
+configured, never the value, `historical_sync` prints the Neon backend as a
+boolean, and no workflow enables shell tracing or echoes a secret. See §12 for
+the incident this closes.
 
 ### Read-only production re-verification (post-fix, read-only session)
 
@@ -396,3 +415,71 @@ pre-match continue on `espn_soccer` alone. Practical impact: the FotMob second
 opinion, xG and possession fields are unavailable while the block lasts; the
 fixture list, kickoff times, results and pre-match predictions are unaffected
 because ESPN supplies them.
+
+## 12. Credential incident investigation (2026-12-01)
+
+An earlier read-only production diagnostic printed a fragment of the production
+Neon connection string into the agent's tool output. This section records what was
+established, what was not, and how the redaction boundary now prevents a repeat.
+No password, complete URI or fragment is reproduced here.
+
+### Confirmed facts
+
+| Question | Evidence |
+| --- | --- |
+| Which operation produced the output | A read-only connectivity probe run from the private scratch directory `.api_cache/` (`whoami_phase2.py`, which prints DSN-derived attributes and session identity). It is not part of the repository, not imported by the application and never runs in CI. `pgq.py`, the read-only query helper used for the same session, prints only the project/branch/db label and a generic refusal message. |
+| What type of connection-string information was printed | Structured **non-secret components**: endpoint hostname, port, database name, role username and the query-parameter map. The probe never reads or prints the password field, and no code path formats the full URI. The exact printed string cannot be re-read from this session (see "Evidence limits"). |
+| Logging destination and retention | The agent's tool-output transcript for that chat session only. Not a repository file, not a GitHub Actions log, not a tracked artifact, not a commit. The probe never ran in CI, so no workflow log contains its output. |
+| Who or what could access it | The owner of that chat transcript (the repository owner's own account) and the agent runtime that processed the conversation. It was not published, shared or sent to any third party. |
+| Was it copied, shared or exposed outside the execution environment | No evidence of any copy. Nothing was written to the repository (`git log --all -S "npg_"` returns no commit, and no `.env` file has ever been added), nothing was uploaded, and `.api_cache/` is gitignored. |
+| Did the fragment contain credential-bearing material | No. The printed fields are host, port, database, role name and TLS/channel-binding parameters. None of them authenticates on its own; a Neon connection additionally requires the role password, which never appeared in any output. |
+
+### Repository and workflow audit
+
+* No commit in any branch ever contained a Neon password token (`npg_…`), a
+  connection string with userinfo, or an environment file: `git log --all -S
+  "npg_"` and `git log --all --diff-filter=A -- '*.env' '.env*'` are both empty.
+* Every `postgresql://` occurrence in the tree is synthetic test data
+  (`postgresql://user:pass@localhost/db`, `postgresql://fake:fake@fake.neon.tech`…).
+* `.api_cache/` (which holds the private credential files) is gitignored, and
+  `artifacts/` tracks only the FotMob field ledger.
+* The four workflows reference `secrets.NEON_DATABASE_URL` through step `env:`
+  only. None enables shell tracing (`set -x`), dumps the environment
+  (`env`/`printenv`) or echoes the variable; `test_backtest_workflow_wiring.py`
+  asserts the secret never appears in a `run:` command.
+* `run_safe_preflight` reports whether the URL is configured, never its value;
+  `historical_sync` prints the backend as a boolean.
+
+### Redaction boundary (verified)
+
+`secret_redaction.redact_secrets()` is applied at every path that can carry an
+exception or a configuration value to output: `storage._connect` (the failure
+message is redacted and the original exception suppressed with `from None`, so a
+chained traceback cannot print the DSN), `provider_health.redact`,
+`live_lifecycle._fail`, `historical_sync` report `error`/`error_detail`,
+`migrate_sqlite_to_neon`'s failure message, and `telegram_bot._redact`. It covers
+URI userinfo, `password=`/`token=`/`api_key=`/`Authorization`-style pairs,
+`Bearer` values, and standalone `npg_…` provider passwords, always before any
+truncation. `tests/test_secret_redaction.py` exercises the DSN, key/value,
+standalone-token, query-string, truncation, traceback and failed-connect paths.
+
+### Risk assessment
+
+* **Compromise risk established: no.** The exposed material is non-secret
+  connection metadata, and no credential-bearing value was printed, copied or
+  published. This is not evidence of a credential compromise.
+* **Residual risk: low, not zero.** Host/role/database metadata is reconnaissance
+  material, and rotation has not yet been confirmed, so the same password is still
+  in use. That is the reason rotation remains recommended — as a hygiene decision
+  proportional to the incident, not because exposure was demonstrated.
+* **Rotation:** recommended (owner decision), not performed here.
+
+### Evidence limits
+
+The earlier session's tool transcript is not readable from this session, so the
+exact byte-for-byte printed string and the precise probe invocation could not be
+re-inspected; the reconstruction above rests on the probe source that produced it,
+on the repository/CI audit, and on the absence of any credential-bearing value in
+every audited surface. If the owner can read that transcript, the only open
+question it can settle is whether a password value appeared — every other finding
+here is independent of it.

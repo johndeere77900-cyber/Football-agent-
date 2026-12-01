@@ -12,7 +12,7 @@ The historical acquisition and backtesting pipeline is decoupled from live predi
                -> Football-Data.co.uk CSV -> SoccerData FBref
                -> SoccerData MatchHistory
     Basketball: ESPN URL scoreboards (monthly acquisition units)
-               -> API-Basketball (fallback)
+               -> API-Basketball (retired; local opt-in only, ignored in production)
                 ↓
     historical_sync.py (controlled multi-sport historical collector)
                 ↓
@@ -57,7 +57,7 @@ Source-scoped storage validation reads only the approved cohort via `sources=`, 
    - Step 1 (Read-first persistence): Reuse a stored DB dataset when its manifest is `COMPLETE` **and** the persisted records independently pass structural coverage validation on a revalidation run, with no external calls.
    - Step 2 (Approved football route): `config.FOOTBALL_APPROVED_HISTORICAL_PROVIDERS` is the exact runtime order - OpenFootball JSON -> OpenFootball Football.TXT -> OpenFootball internationals -> OpenLigaDB -> Football-Data.co.uk CSV -> SoccerData FBref -> SoccerData MatchHistory. The resolver reads the same order from `sports_knowledge.provider_route()` and filters by competition and edition eligibility. Acquisition stops at the first source that supplies independently validated, sufficient coverage and continues to the next eligible source when a source fails or its data is structurally insufficient.
    - Sofascore is diagnostic-only and is never attempted automatically. Its metadata remains in the knowledge catalogue for controlled health checks.
-   - Step 3 (Approved basketball route): ESPN URL scoreboards (primary, one independent coverage unit per NBA season month) -> API-Basketball (fallback, coverage tracked from its own response pagination).
+   - Step 3 (Approved basketball route): ESPN URL scoreboards only (one independent coverage unit per NBA season month). API-Basketball is retired from active acquisition: its pagination block in `historical_sync.py` is reachable only with an explicit local `ENABLE_RETIRED_PROVIDER_RESOLVER` opt-in, which `historical_sync._retired_provider_opt_in()` ignores in a production environment. Without the opt-in the dataset is reported incomplete with `api_basketball_retired_provider`.
    - A successful HTTP request, a non-empty response, or the exhaustion of every approved provider never establishes complete historical coverage on its own.
 
 3. **DISTINCT PROVIDER OUTCOMES**:
@@ -83,7 +83,7 @@ Source-scoped storage validation reads only the approved cohort via `sources=`, 
    - Persisted games are re-validated after acquisition before a manifest is promoted to `COMPLETE`.
 
 7. **API-FOOTBALL HISTORICAL BUDGET CEILING**:
-   - `API_FOOTBALL_HISTORICAL_DAILY_BUDGET` (default 50, hard cap 50) bounds the API-Football requests issued by the historical *statistics/standings/form backfill* paths. Historical football fixture acquisition itself issues zero API-Football requests.
+   - `API_FOOTBALL_HISTORICAL_DAILY_BUDGET` (default 50, hard cap 50) bounds requests issued by the retained legacy API-Football *statistics/standings/form backfill* code. API-Football is retired from active operation, so that code only runs for an explicitly opted-in local legacy reproduction (never in production). Historical football fixture acquisition itself issues zero API-Football requests.
    - Omitted, invalid, zero, or negative `max_budget` parameters clamp to 50 for historical acquisition.
    - Basketball historical acquisition is bounded separately by `API_BASKETBALL_HISTORICAL_DAILY_BUDGET`.
 
@@ -136,7 +136,7 @@ python3 main.py --historical-sync --sport football --league 39 --season 2024 --w
 python3 main.py --historical-sync --sport basketball --league 12 --season 2024
 ```
 
-Football historical sync requires no football API keys: it uses the direct downloadable CSV source and SoccerData. Basketball historical sync uses ESPN scoreboards by default and only needs `API_BASKETBALL_KEY` for the API-Basketball fallback.
+Football historical sync requires no football API keys: it uses the direct downloadable CSV source and SoccerData. Basketball historical sync uses ESPN scoreboards only. The retired API-Basketball fallback would need `API_BASKETBALL_KEY`, and it is reachable only through the local only `ENABLE_RETIRED_PROVIDER_RESOLVER` opt-in, which is ignored in production — no workflow sets either.
 
 To run database-first backtests:
 ```bash
@@ -200,8 +200,8 @@ competition with no declared window fails closed with lifecycle `UNKNOWN`.
 - ESPN monthly scoreboards are the acquisition units: nine for a standard NBA
   season and thirteen for the COVID-extended 2019-20 season, whose resumption
   months must also be acquired. ESPN months are never reported as API pages.
-- API-Basketball pagination is tracked separately in its own units, from the
-  provider's own paging metadata.
+- API-Basketball pagination (retired, local opt-in only) is tracked separately in
+  its own units, from the provider's own paging metadata.
 - The NBA's published regular-season game totals
   (`config.NBA_EXPECTED_MIN_REGULAR_SEASON_GAMES`) are the independent expected
   season coverage. A season with no established expectation, or a dataset below

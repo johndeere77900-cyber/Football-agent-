@@ -249,87 +249,22 @@ def check_competition_coverage(league_id, season, max_budget=None):
 
 def get_league_avg_goals(league_id, season):
     """
-    Return the configured league scoring average using DataResolver (primary -> secondary).
+    Return the configured league scoring average.
 
-    API standings are preferred. The calculation is:
-
-        total goals for / total matches played
-
-    across the available teams.
-
-    A configured fallback is used only when the API does not provide
-    usable standings data.
+    API-Football and football-data.org are retired from active operation, so this
+    helper never calls ``DataResolver.get_standings()`` (a retired route). The
+    configured table in ``config.LEAGUE_AVG_GOALS`` is the only source, which
+    keeps the active Telegram prediction path free of retired providers.
     """
     cache_key = (league_id, season)
 
     if cache_key in _league_avg_cache:
         return _league_avg_cache[cache_key]
 
-    average = None
-
-    try:
-        from data_resolver import DataResolver
-        resolver = DataResolver()
-        standings, _ = resolver.get_standings(
-            league_id,
-            season,
-        )
-
-        total_goals = 0.0
-        total_played = 0
-
-        for team in standings or []:
-            if not isinstance(team, dict):
-                continue
-
-            all_data = team.get("all", {})
-            if not isinstance(all_data, dict):
-                continue
-
-            played = all_data.get("played")
-
-            goals_data = all_data.get(
-                "goals",
-                {},
-            )
-
-            if not isinstance(goals_data, dict):
-                continue
-
-            goals_for = goals_data.get("for")
-
-            if (
-                isinstance(played, (int, float))
-                and not isinstance(played, bool)
-                and played > 0
-                and isinstance(
-                    goals_for,
-                    (int, float),
-                )
-                and not isinstance(
-                    goals_for,
-                    bool,
-                )
-                and math.isfinite(float(goals_for))
-                and goals_for >= 0
-            ):
-                total_played += int(played)
-                total_goals += float(goals_for)
-
-        if total_played > 0:
-            average = total_goals / total_played
-
-    except Exception:
-        average = None
-
-    if (
-        average is None
-        or average <= 0
-    ):
-        average = config.LEAGUE_AVG_GOALS.get(
-            league_id,
-            config.LEAGUE_AVG_GOALS_FALLBACK,
-        )
+    average = config.LEAGUE_AVG_GOALS.get(
+        league_id,
+        config.LEAGUE_AVG_GOALS_FALLBACK,
+    )
 
     if (
         not _valid_nonnegative_number(average)

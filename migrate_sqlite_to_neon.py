@@ -27,6 +27,7 @@ import sys
 from datetime import datetime, timezone
 
 import config
+import secret_redaction
 import storage
 
 try:
@@ -1255,5 +1256,9 @@ if __name__ == "__main__":
             print("Migration completed with verification warnings.", file=sys.stderr)
             sys.exit(1)
     except Exception as exc:
-        print(f"Migration error: {exc}", file=sys.stderr)
+        # A migration failure must not echo the target DSN or its userinfo.
+        print(
+            f"Migration error: {secret_redaction.redact_secrets(exc, limit=500)}",
+            file=sys.stderr,
+        )
         sys.exit(1)

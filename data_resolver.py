@@ -9,18 +9,29 @@ Implements Direct-Source Architecture for historical football acquisition:
    SoccerData FBref -> SoccerData MatchHistory.
 3. Fail-closed handling when required coverage cannot be established.
 
-Sofascore is not in the automatic historical route. API-Football and
-football-data.org are not historical acquisition providers.
-API-Football and football-data.org are NOT historical football acquisition
-providers; they are retained for live prediction, live fixtures, team form and
-standings workflows whose status codes appear below.
+Active acquisition does NOT run through this module. API-Football and
+football-data.org are retired from active operation: they are neither historical
+acquisition providers nor live/prediction providers, and no scheduled workflow,
+CLI command, Telegram handler or autonomous lifecycle may reach them. Live and
+pre-match acquisition runs on ESPN Soccer/FotMob (football) and ESPN NBA
+(basketball) through ``live_lifecycle`` and ``live_providers``.
 
-Result Status Codes (live/date-based workflows):
-- PRIMARY_SUCCESS: Primary provider (API-Football live) returned valid, sufficient data.
-- PRIMARY_INSUFFICIENT: Primary provider response was missing or malformed.
-- PRIMARY_UNAVAILABLE: Primary provider failed (exception / source unavailable).
-- SECONDARY_SUCCESS: Secondary live provider (football-data.org) returned valid fallback data.
-- SECONDARY_INSUFFICIENT: Secondary provider response was missing or malformed.
+What remains here:
+- ``get_league_fixtures_page()`` and the other keyless historical/history helpers,
+  which read approved keyless providers only.
+- The legacy two-route implementation, retained so existing records and an
+  explicitly authorized legacy run stay reproducible. Every route that would
+  contact a retired provider is guarded by
+  ``_require_retired_route_opt_in()``, which fails closed and refuses to run in
+  a production environment even when ``ENABLE_RETIRED_PROVIDER_RESOLVER`` is set.
+
+Result Status Codes below describe the legacy two-route implementation only; a
+current run never produces them because those routes raise first:
+- PRIMARY_SUCCESS: legacy primary provider (API-Football live) returned data.
+- PRIMARY_INSUFFICIENT: legacy primary response was missing or malformed.
+- PRIMARY_UNAVAILABLE: legacy primary failed (exception / source unavailable).
+- SECONDARY_SUCCESS: legacy secondary provider (football-data.org) returned data.
+- SECONDARY_INSUFFICIENT: legacy secondary response was missing or malformed.
 - NO_DATA: No provider supplied usable data.
 - ERROR: Operational error occurred.
 
@@ -2516,6 +2527,7 @@ class DataResolver:
     # resolver remains only for explicitly opted-in legacy/historical runs, so it
     # can never become a hidden fallback for autonomous acquisition.
     LEGACY_OPT_IN_ENV = "ENABLE_RETIRED_PROVIDER_RESOLVER"
+    _production_opt_in_warned = False
 
     def __init__(self, force_fallback=False):
         # Constructing the resolver is keyless. ``get_league_fixtures_page``
@@ -2526,14 +2538,42 @@ class DataResolver:
         # guarded per method below and fails closed by default.
         self.force_fallback = force_fallback
 
-    def _retired_route_opt_in_enabled(self):
+    @staticmethod
+    def _production_environment():
+        """True when this process is a production run (or requires Neon)."""
         import os
 
-        return os.environ.get(self.LEGACY_OPT_IN_ENV, "").strip().lower() in (
+        env = (getattr(config, "ENVIRONMENT", "") or os.environ.get("ENVIRONMENT", "")).lower()
+        require_neon = getattr(config, "REQUIRE_NEON", False) or os.environ.get(
+            "REQUIRE_NEON", ""
+        ).lower() in ("1", "true", "yes")
+        return env == "production" or require_neon
+
+    def _retired_route_opt_in_enabled(self):
+        import os
+        import sys
+
+        opted_in = os.environ.get(self.LEGACY_OPT_IN_ENV, "").strip().lower() in (
             "1",
             "true",
             "yes",
         )
+        if not opted_in:
+            return False
+        if self._production_environment():
+            # The opt-in is a local reproduction switch, never a production
+            # configuration. A stray environment variable must not reactivate a
+            # retired provider on a scheduled, historical or autonomous run.
+            if not DataResolver._production_opt_in_warned:
+                DataResolver._production_opt_in_warned = True
+                print(
+                    f"WARNING: {self.LEGACY_OPT_IN_ENV} is ignored in a production "
+                    "environment; retired provider routes stay closed.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
+        return True
 
     def _require_retired_route_opt_in(self, operation):
         """Refuse a retired provider route unless a legacy run opted in."""
@@ -2544,7 +2584,7 @@ class DataResolver:
             "football-data.org providers. Active acquisition runs on ESPN "
             "Soccer/FotMob and ESPN NBA; set "
             f"{self.LEGACY_OPT_IN_ENV}=1 only for an explicitly authorized "
-            "legacy run."
+            "legacy run outside production."
         )
 
     def get_fixtures_for_date(self, date_str, league_id=None):

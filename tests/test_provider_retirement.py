@@ -298,6 +298,42 @@ def test_historical_basketball_fallback_is_retired_without_an_opt_in(monkeypatch
     assert historical_sync._retired_provider_opt_in() is True
 
 
+def test_historical_basketball_opt_in_is_ignored_in_production(monkeypatch):
+    import historical_sync
+
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(config, "ENVIRONMENT", "production", raising=False)
+
+    assert historical_sync._retired_provider_opt_in() is False
+
+
+def test_retired_resolver_opt_in_is_ignored_in_production(monkeypatch):
+    from data_resolver import DataResolver
+
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    monkeypatch.setenv("REQUIRE_NEON", "true")
+    monkeypatch.setattr(config, "REQUIRE_NEON", True, raising=False)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        DataResolver().get_standings(39, 2026)
+
+    assert "retired" in str(excinfo.value)
+
+
+def test_league_average_never_reaches_the_retired_standings_route(monkeypatch):
+    import main
+    from data_resolver import DataResolver
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("get_league_avg_goals must not call a retired route")
+
+    monkeypatch.setattr(DataResolver, "get_standings", _forbidden)
+    main._league_avg_cache.clear()
+
+    assert main.get_league_avg_goals(39, 2026) == config.LEAGUE_AVG_GOALS[39]
+
+
 def test_workflows_require_no_retired_provider_credentials():
     from pathlib import Path
 
