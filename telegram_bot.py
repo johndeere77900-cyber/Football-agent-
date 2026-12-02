@@ -17,6 +17,7 @@ Does not perform polling or run background getUpdates loops.
 """
 
 import json
+import math
 import os
 import re
 import uuid
@@ -1439,6 +1440,11 @@ def parse_operation_parameters(operation, text):
         "season": season,
         "sample": parse_quantity(normalized, default=20),
         "request_id": extracted_req_id,
+        # The default prediction reply is the final pick only. A user who asks
+        # for the reasoning opts into the full contract presentation.
+        "details": bool(
+            re.search(r"\b(details?|explain|explanation|why|breakdown|full analysis)\b", normalized)
+        ),
     }
 
     if operation == "knowledge":
@@ -1457,6 +1463,85 @@ def parse_operation_parameters(operation, text):
 # ============================================================================
 # AUTHORITATIVE PREDICTION PRESENTATION FORMATTER
 # ============================================================================
+
+# Key used by the prediction contract for the primary market, per sport.
+_PRIMARY_MARKET = {"football": "match_result", "basketball": "moneyline"}
+
+
+def _outcome_market(markets, market):
+    """The primary market's probabilities from a markets mapping.
+
+    A stored snapshot may nest outcomes under the market key or carry the
+    outcomes directly; both shapes are read, never guessed.
+    """
+    if not isinstance(markets, dict):
+        return {}
+    nested = markets.get(market)
+    if isinstance(nested, dict) and nested:
+        return nested
+    if any(key in markets for key in ("home_win", "draw", "away_win", "home", "away")):
+        return markets
+    return {}
+
+
+def _primary_probabilities(rec, sport, prediction=None):
+    """Primary-market probabilities: calibrated when applied, else raw."""
+    market = _PRIMARY_MARKET.get(sport, "match_result")
+    calibration = rec.get("calibration_metadata") if isinstance(rec.get("calibration_metadata"), dict) else {}
+    sources = []
+    if calibration.get("calibration_status") == "APPLIED":
+        sources.append(rec.get("calibrated_probabilities"))
+    sources.append(rec.get("raw_probabilities"))
+    sources.append(rec.get("markets"))
+    if isinstance(prediction, dict):
+        sources.append(prediction.get("markets"))
+    for source in sources:
+        probabilities = _outcome_market(source, market)
+        if probabilities:
+            return probabilities
+    return {}
+
+
+def format_prediction_concise(prediction, sport="football"):
+    """The default prediction reply: match, final pick and its probability.
+
+    Everything else the contract stores (analysis, quality gates, odds, edge,
+    alternative markets, versions, provenance) is deliberately omitted here and
+    stays available through the detailed formatter when the user asks for it.
+    """
+    rec = prediction.get("prediction_record") if isinstance(prediction, dict) and isinstance(prediction.get("prediction_record"), dict) else prediction
+    rec = rec if isinstance(rec, dict) else {}
+    home = rec.get("home_team") or (prediction.get("home_team") if isinstance(prediction, dict) else None) or "Home"
+    away = rec.get("away_team") or (prediction.get("away_team") if isinstance(prediction, dict) else None) or "Away"
+    match = f"{home} vs {away}"
+
+    if rec.get("insufficient_data"):
+        return f"{match} — Prediction unavailable."
+
+    probabilities = _primary_probabilities(rec, sport, prediction)
+    valid = {
+        str(key): float(value)
+        for key, value in probabilities.items()
+        if isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and 0.0 <= float(value) <= 1.0
+    }
+    if not valid:
+        return f"{match} — Prediction unavailable."
+
+    pick_key = max(valid, key=valid.get)
+    if pick_key in ("home_win", "home"):
+        label = f"{home} Win"
+    elif pick_key in ("away_win", "away"):
+        label = f"{away} Win"
+    elif pick_key == "draw":
+        label = "Draw"
+    else:
+        return f"{match} — Prediction unavailable."
+
+    return f"{match} — Prediction: {label} ({valid[pick_key]:.0%})"
+
 
 def format_prediction_contract_telegram(prediction, sport="football"):
     """
@@ -1647,8 +1732,15 @@ def handle_predict_op(params):
             )
         )
 
+    # Default reply is the final prediction only; the full contract is shown
+    # when the request asked for details.
+    show_details = bool(params.get("details"))
     outputs = [
-        format_prediction_contract_telegram(item.get("prediction", {}), sport=sport)
+        (
+            format_prediction_contract_telegram(item.get("prediction", {}), sport=sport)
+            if show_details
+            else format_prediction_concise(item.get("prediction", {}), sport=sport)
+        )
         for item in results
     ]
     return "\n\n---\n\n".join(outputs)

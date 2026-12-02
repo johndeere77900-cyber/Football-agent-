@@ -719,3 +719,81 @@ def test_fixture_listing_helper_requires_a_horizon_or_a_sport():
     assert telegram_bot.requests_fixture_list("the weather feels strange") is False
     assert telegram_bot.requests_fixture_list("basketball games today") is True
     assert telegram_bot.requests_fixture_list("football fixtures") is True
+
+
+def _concise_prediction(**overrides):
+    record = {
+        "sport": "football",
+        "home_team": "Arsenal",
+        "away_team": "Chelsea",
+        "league_name": "Premier League",
+        "calibration_metadata": {"calibration_status": "APPLIED"},
+        "calibrated_probabilities": {
+            "match_result": {"home_win": 0.72, "draw": 0.18, "away_win": 0.10}
+        },
+        "raw_probabilities": {"match_result": {"home_win": 0.60, "draw": 0.22, "away_win": 0.18}},
+        "confidence": {"label": "High"},
+        "quality_gate": "SIGNAL",
+        "edge": 0.08,
+        "ev": 0.12,
+    }
+    record.update(overrides)
+    return {"prediction_record": record}
+
+
+def test_default_prediction_reply_is_only_match_pick_and_probability():
+    message = telegram_bot.format_prediction_concise(_concise_prediction())
+    assert message == "Arsenal vs Chelsea — Prediction: Arsenal Win (72%)"
+
+
+def test_default_prediction_reply_hides_the_full_contract():
+    message = telegram_bot.format_prediction_concise(_concise_prediction())
+    for hidden in ("Quality Gate", "Signal", "EV", "Edge", "Calibrated", "Safest", "v3.0.0"):
+        assert hidden not in message
+
+
+def test_default_prediction_reply_uses_raw_probabilities_when_not_calibrated():
+    prediction = _concise_prediction(
+        calibration_metadata={"calibration_status": "UNAVAILABLE"},
+        calibrated_probabilities={"match_result": {"home_win": 0.99, "draw": 0.005, "away_win": 0.005}},
+    )
+    assert telegram_bot.format_prediction_concise(prediction) == (
+        "Arsenal vs Chelsea — Prediction: Arsenal Win (60%)"
+    )
+
+
+def test_default_prediction_reply_reports_unavailable_without_inventing_a_pick():
+    no_probabilities = _concise_prediction(
+        calibrated_probabilities={},
+        raw_probabilities={},
+        confidence={"label": "High", "top_pick": "Home Win"},
+    )
+    assert telegram_bot.format_prediction_concise(no_probabilities) == (
+        "Arsenal vs Chelsea — Prediction unavailable."
+    )
+
+    invalid = _concise_prediction(
+        calibrated_probabilities={"match_result": {"home_win": 1.4, "away_win": -0.1}}
+    )
+    assert telegram_bot.format_prediction_concise(invalid) == (
+        "Arsenal vs Chelsea — Prediction unavailable."
+    )
+
+    insufficient = _concise_prediction(insufficient_data=True, reason="model_error")
+    assert telegram_bot.format_prediction_concise(insufficient) == (
+        "Arsenal vs Chelsea — Prediction unavailable."
+    )
+
+
+def test_details_request_opt_in_to_the_full_contract():
+    prediction = _concise_prediction()
+    detailed = telegram_bot.format_prediction_contract_telegram(prediction, sport="football")
+    assert "Quality Gate" in detailed
+    assert "Arsenal vs Chelsea" in detailed
+    assert telegram_bot.format_prediction_concise(prediction) != detailed
+
+
+def test_parse_operation_parameters_marks_detail_requests():
+    assert telegram_bot.parse_operation_parameters("predict", "predict Arsenal details")["details"] is True
+    assert telegram_bot.parse_operation_parameters("predict", "predict Arsenal explain")["details"] is True
+    assert telegram_bot.parse_operation_parameters("predict", "predict Arsenal today")["details"] is False
