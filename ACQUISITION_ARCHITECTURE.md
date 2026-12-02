@@ -60,11 +60,25 @@ plus the exact fields verified for it, and a separate acquisition-level
 | Live prediction input construction | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE |
 | Immutable LIVE snapshot persistence | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE |
 
-`provider_registry.context_fields` makes this enforceable rather than narrative:
-the declared live field set for both ESPN providers is exactly `status`, `score`
-and `clock`, so `route_field(..., "statistics", "live")` and
-`route_field(..., "events", "live")` return no provider. `PARTIALLY_VERIFIED` is
-never routable.
+`provider_registry.context_fields` makes this enforceable rather than narrative.
+ESPN Soccer's live context declares `status`, `score`, `clock` **and**
+`statistics`; the statistics route is owned by the still-`UNVERIFIED`
+`live_detailed_statistics` capability, so it is declared-but-not-routable:
+`route_field(..., "statistics", "live")` and
+`route_field(..., "events", "live")` return no provider. ESPN NBA's live context
+declares `status`, `score` and `clock` only. `PARTIALLY_VERIFIED` is never
+routable.
+
+Declaring the live statistics route (2026-12-02, part 2) is deliberate: the
+acquisition now exists but must not run until it is proven. A 2026-12-02 probe of
+`/summary?event=401879229` returned `boxscore.teams[]` with real values
+(possession 36.1/63.9, 14/21 shots, 4/3 on target, 5/9 corners, cards) and 116
+commentary items, so `live_providers.espn_soccer_live_summary()` parses those
+fields and their provenance, `live_lifecycle._fetch_result()` merges them into a
+live payload **only** when `supports("espn_soccer", "live", "statistics")` is
+true, and a summary failure never fails the scoreboard poll. Until a real in-play
+cycle verifies the route through `record_capability_verification`, no live
+payload carries statistics or events.
 
 `supports()` enforces two levels: the lifecycle context must be `VERIFIED` **and**
 the acquisition capability owning the exact (context, field) route must also be
@@ -73,13 +87,24 @@ verified path. Concretely, ESPN NBA's live context is `PARTIALLY_VERIFIED`, so
 `supports("espn_nba", "live", "score")` is False and
 `route_field("basketball", "score", "live", 12)` is empty, while ESPN Soccer's
 verified live `status`/`score`/`clock` stay routable. A route reopens only via
-`record_capability_verification(..., ok=True, evidence=...)` after a real
-independent observation, and that promotion restores only the granular
-capabilities the reopened context routes (so live statistics and event timelines
-stay `UNVERIFIED`).
+`record_capability_verification(...)` after a real independent observation.
+Promotion now requires a non-empty evidence reference, an explicit list of the
+fields that evidence proves, and (optionally) named lifecycle capabilities; only
+the granular capabilities owning those exact routes are promoted, the evidence
+is validated against the provider and context, and every decision is appended to
+`provider_capability_audit` (proposed in the reviewed migration; the application
+never creates it in production and reports `persisted=false` when it is absent).
+So live statistics and event timelines stay `UNVERIFIED` until separately proven.
 
 A scoreboard observation is therefore **not** a claim of a complete in-play
-feed, and it is not a claim of a live prediction. `live_lifecycle.monitor()`
+feed, and it is not a claim of a live prediction. The same discipline applies to
+model learning: `model_training.py` (2026-12-02) fits the underlying attack/
+defence and offence/defence parameters on a frozen, point-in-time dataset,
+evaluates the candidate on chronological validation and holdout periods, gates
+promotion on sample size and log-loss regression (including per competition),
+and stores versioned artefacts whose `status` is the only mutable field, so
+promotion and rollback restore the previous working model rather than just a
+calibrator. `live_lifecycle.monitor()`
 polls the tracked fixture id on the scoreboard, rejects a stale or clockless
 payload, records the observation and freshness, and `_inplay_snapshot()` creates
 a separate immutable `LIVE` snapshot whose base expected goals come from stored

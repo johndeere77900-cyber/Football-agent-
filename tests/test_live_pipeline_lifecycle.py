@@ -217,9 +217,11 @@ def test_telegram_prediction_uses_lifecycle_snapshot(monkeypatch):
         "predict", f"predict Premier League {row['kickoff_at'][:10]}"
     )
     message = telegram_bot.handle_predict_op(params)
-    assert "PREDICTION" in message
-    assert "Arsenal vs Chelsea" in message
-    assert "Home Win" in message
+    # The default reply is the final prediction only, never the full contract.
+    assert "Arsenal vs Chelsea — Prediction:" in message
+    assert "Arsenal Win" in message
+    assert "Quality Gate" not in message
+    assert "PREDICTION" not in message
 
 
 def test_prediction_failure_reports_lifecycle_diagnostics(monkeypatch):
@@ -294,9 +296,17 @@ def test_live_routes_expose_only_verified_scoreboard_fields():
     assert provider_registry.supports("espn_soccer", "live", "clock", 39)
     for field in ("statistics", "events", "fixtures"):
         assert not provider_registry.supports("espn_soccer", "live", field, 39)
+    # `statistics` is *declared* for the live context (the summary endpoint can
+    # supply it) but is not routable until its own capability is verified, so it
+    # never appears among the currently routable live fields.
     assert provider_registry.context_fields("espn_soccer", "live") == [
-        "clock", "score", "status",
+        "clock", "score", "statistics", "status",
     ]
+    assert [
+        field
+        for field in provider_registry.context_fields("espn_soccer", "live")
+        if provider_registry.supports("espn_soccer", "live", field, 39)
+    ] == ["clock", "score", "status"]
     assert "espn_soccer" not in [
         e["provider"]
         for e in provider_registry.route_field("football", "statistics", "live", 39)
@@ -353,7 +363,15 @@ def test_broad_live_declaration_cannot_bypass_granular_detail():
         # Only a recorded independently verified in-play observation reopens it,
         # and the promotion is scoped to the fields the live context routes.
         provider_registry.record_capability_verification(
-            "espn_nba", "live", ok=True, evidence="in-play scoreboard observed"
+            "espn_nba",
+            "live",
+            ok=True,
+            verified_fields=["score", "status", "clock"],
+            evidence={
+                "provider": "espn_nba",
+                "context": "live",
+                "ref": "test: in-play scoreboard observed",
+            },
         )
         assert provider_registry.supports("espn_nba", "live", "score", 12)
         assert details["live_scoreboard_score"] == provider_registry.VERIFIED
@@ -414,7 +432,11 @@ def test_provider_native_ids_are_namespaced(monkeypatch):
 def restored_fotmob_discovery():
     """Simulate an independently verified FotMob response for this test only."""
     provider_registry.record_capability_verification(
-        "fotmob", "discovery", ok=True, evidence="pytest: simulated verified response"
+        "fotmob",
+        "discovery",
+        ok=True,
+        verified_fields=["fixtures"],
+        evidence="pytest: simulated verified response",
     )
     try:
         yield

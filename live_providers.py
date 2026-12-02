@@ -369,6 +369,89 @@ def espn_soccer_fixture(league_id: Any, fixture_id: Any, kickoff: Any) -> Option
     return None
 
 
+ESPN_SUMMARY_PARSER_VERSION = "espn_soccer.summary.v1"
+
+
+def _summary_statistics(summary: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+    """Home/away team statistics from a summary payload.
+
+    Values are kept exactly as the provider reports them and a statistic the
+    payload omits stays omitted. Nothing is coerced to zero and xG is never
+    inferred: absence is information.
+    """
+    statistics: Dict[str, Dict[str, str]] = {}
+    for team_block in ((summary.get("boxscore") or {}).get("teams") or []):
+        side = str(team_block.get("homeAway") or "").strip().lower()
+        if side not in ("home", "away"):
+            continue
+        values: Dict[str, str] = {}
+        for item in team_block.get("statistics") or []:
+            name = item.get("name")
+            raw = item.get("displayValue")
+            if not name or raw in (None, ""):
+                continue
+            values[str(name)] = str(raw)
+        if values:
+            statistics[side] = values
+    return statistics
+
+
+def _summary_events(summary: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Commentary/key-event timeline when the payload carries one."""
+    events: List[Dict[str, Any]] = []
+    for item in summary.get("commentary") or []:
+        text = item.get("text")
+        if not text:
+            continue
+        clock = item.get("time") or {}
+        events.append(
+            {
+                "provider_event_id": item.get("id"),
+                "sequence": item.get("sequence"),
+                "period": clock.get("period"),
+                "clock": clock.get("displayValue"),
+                "text": str(text),
+                "play": item.get("play"),
+            }
+        )
+    return events
+
+
+def espn_soccer_live_summary(
+    league_id: Any, event_id: Any
+) -> Optional[Dict[str, Any]]:
+    """In-play team statistics and event timeline for one ESPN soccer event.
+
+    The scoreboard does not carry these fields, so they come from the summary
+    endpoint, which was observed to publish an in-play boxscore and commentary
+    (2026-12-02). This function only reports what the payload actually contains:
+    it returns ``None`` when neither statistics nor events are present, so a
+    caller can never mistake an empty summary for verified live statistics.
+    """
+    try:
+        league = int(league_id)
+    except (TypeError, ValueError):
+        return None
+    slug = ESPN_LEAGUES.get(league)
+    if not slug or event_id in (None, ""):
+        return None
+    payload = _get_json(f"{ESPN_SITE}/{slug}/summary?event={event_id}")
+    statistics = _summary_statistics(payload)
+    events = _summary_events(payload)
+    if not statistics and not events:
+        return None
+    return {
+        "provider": "espn_soccer",
+        "provider_event_id": str(event_id),
+        "statistics": statistics,
+        "events": events,
+        "retrieved_at": _iso_now(),
+        "parser_version": ESPN_SUMMARY_PARSER_VERSION,
+        "has_statistics": bool(statistics),
+        "has_events": bool(events),
+    }
+
+
 # ---------------------------------------------------------------------------
 # FotMob day listing
 # ---------------------------------------------------------------------------

@@ -514,7 +514,11 @@ def test_permanent_401_provider_is_not_routed_until_reverified():
         # Only a successful, independently verified response restores the
         # capability; a further 401 closes it again.
         provider_registry.record_capability_verification(
-            "fotmob", "discovery", ok=True, evidence="independent probe: HTTP 200"
+            "fotmob",
+            "discovery",
+            ok=True,
+            verified_fields=["fixtures"],
+            evidence="independent probe: HTTP 200",
         )
         assert provider_registry.supports("fotmob", "discovery", "fixtures", 39)
         assert "fotmob" in [

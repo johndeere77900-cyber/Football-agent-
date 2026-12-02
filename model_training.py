@@ -1,0 +1,1175 @@
+"""Reproducible underlying-model training, out-of-time evaluation and promotion.
+
+The existing ``calibration`` module fits and evaluates probability *calibrators*.
+That is not model retraining: it never changes an expected-goals rate, an attack
+or defence strength, a pace estimate or a home advantage. This module is the
+missing layer. It trains the parameters the prediction models actually consume,
+freezes the training dataset, evaluates a candidate against the incumbent on
+untouched future matches, and promotes only when every gate passes.
+
+Design rules enforced here:
+
+* **Point-in-time.** A training run takes an explicit ``cutoff``; every row at or
+  after it is excluded from fitting and from the frozen dataset fingerprint.
+* **Chronological split.** Fitting uses the earliest 70% of completed rows, model
+  selection the next 15%, and the untouched holdout the final 15%. A candidate is
+  never evaluated on data used to fit it.
+* **No silent overwrite.** Artefacts are versioned rows in ``model_artifacts``;
+  training writes ``candidate`` versions and promotion flips ``status`` only.
+* **Honest gating.** Promotion requires a minimum evaluation sample, no material
+  log-loss regression, and no per-competition regression hidden by the average.
+* **Honest reporting.** If the evidence is too small, the run reports
+  ``insufficient_evidence`` and nothing is promoted. No accuracy is invented.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import hashlib
+import json
+import math
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import config
+import poisson_model
+import storage
+
+FOOTBALL = "football"
+BASKETBALL = "basketball"
+SUPPORTED_SPORTS = (FOOTBALL, BASKETBALL)
+
+# Football completion statuses; basketball uses FT/AOT. Anything else (abandoned,
+# postponed, cancelled, interrupted) is excluded rather than treated as a result.
+FOOTBALL_COMPLETE_STATUSES = frozenset({"FT", "AET", "PEN"})
+BASKETBALL_COMPLETE_STATUSES = frozenset({"FT", "AOT"})
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "train_fraction": 0.70,
+    "validation_fraction": 0.15,
+    "half_life_days": 365.0,
+    "min_train_samples": 200,
+    "min_eval_samples": 300,
+    "log_loss_tolerance": 0.0,
+    "competition_log_loss_tolerance": 0.02,
+    "iterations": 60,
+    "damping": 0.5,
+}
+
+TABLE = "model_artifacts"
+
+_SQLITE_DDL = f"""
+CREATE TABLE IF NOT EXISTS {TABLE} (
+    version              TEXT PRIMARY KEY,
+    sport                TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    created_at           TEXT NOT NULL,
+    training_cutoff      TEXT NOT NULL,
+    dataset_fingerprint  TEXT NOT NULL,
+    params_json          TEXT NOT NULL,
+    metrics_json         TEXT NOT NULL,
+    parent_version       TEXT,
+    feature_version      TEXT,
+    notes                TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_model_artifacts_sport_status
+    ON {TABLE} (sport, status);
+"""
+
+
+class TrainingError(RuntimeError):
+    """Raised when a training request cannot be honoured safely."""
+
+
+def _now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+
+def _settings(overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    merged = dict(DEFAULT_SETTINGS)
+    if overrides:
+        merged.update({k: v for k, v in overrides.items() if v is not None})
+    train = float(merged["train_fraction"])
+    validation = float(merged["validation_fraction"])
+    if not 0 < train < 1 or not 0 <= validation < 1 or train + validation >= 1:
+        raise TrainingError("train/validation fractions must leave a held-out period.")
+    if int(merged["min_eval_samples"]) <= 0:
+        raise TrainingError("min_eval_samples must be positive.")
+    return merged
+
+
+# --------------------------------------------------------------------- dataset
+
+
+def _kickoff(row: Dict[str, Any], sport: str) -> Optional[str]:
+    raw = row.get("kickoff_at") or row.get("game_date")
+    if raw is None:
+        return None
+    return str(raw)
+
+
+def _is_complete(row: Dict[str, Any], sport: str) -> bool:
+    status = str(row.get("status_short") or "").upper()
+    if sport == FOOTBALL:
+        home, away = row.get("home_goals"), row.get("away_goals")
+        if home is None or away is None:
+            return False
+        if status and status not in FOOTBALL_COMPLETE_STATUSES:
+            return False
+        return True
+    home, away = row.get("home_points"), row.get("away_points")
+    if home is None or away is None:
+        return False
+    if status and status not in BASKETBALL_COMPLETE_STATUSES:
+        return False
+    return True
+
+
+def _team_keys(row: Dict[str, Any], sport: str) -> Tuple[Optional[str], Optional[str]]:
+    if sport == FOOTBALL:
+        home = row.get("canonical_home_id") or row.get("home_team_id") or row.get("home_team")
+        away = row.get("canonical_away_id") or row.get("away_team_id") or row.get("away_team")
+    else:
+        home = row.get("home_team_id") or row.get("home_team")
+        away = row.get("away_team_id") or row.get("away_team")
+    return (
+        str(home) if home is not None else None,
+        str(away) if away is not None else None,
+    )
+
+
+def build_dataset(
+    sport: str, rows: Iterable[Dict[str, Any]], cutoff: str
+) -> Dict[str, Any]:
+    """Freeze completed rows strictly before ``cutoff`` into a versioned dataset.
+
+    Rows are rejected (and the rejection counted) rather than repaired: a match
+    without a usable kickoff, both identities and a completed score is not a
+    training example.
+    """
+    if sport not in SUPPORTED_SPORTS:
+        raise TrainingError(f"unsupported sport: {sport}")
+    cutoff_text = str(cutoff)
+    accepted: List[Dict[str, Any]] = []
+    rejected = {"incomplete": 0, "no_kickoff": 0, "no_identity": 0, "at_or_after_cutoff": 0}
+    seen = set()
+    for row in rows:
+        kickoff = _kickoff(row, sport)
+        if not kickoff:
+            rejected["no_kickoff"] += 1
+            continue
+        if kickoff >= cutoff_text:
+            rejected["at_or_after_cutoff"] += 1
+            continue
+        if not _is_complete(row, sport):
+            rejected["incomplete"] += 1
+            continue
+        home, away = _team_keys(row, sport)
+        if not home or not away or home == away:
+            rejected["no_identity"] += 1
+            continue
+        key = (
+            row.get("fixture_id") or row.get("game_id"),
+            row.get("source"),
+            str(row.get("league_id")),
+            row.get("season"),
+            kickoff,
+        )
+        if key in seen:
+            rejected.setdefault("duplicate", 0)
+            rejected["duplicate"] += 1
+            continue
+        seen.add(key)
+        if sport == FOOTBALL:
+            home_score, away_score = int(row["home_goals"]), int(row["away_goals"])
+        else:
+            home_score, away_score = int(row["home_points"]), int(row["away_points"])
+        accepted.append(
+            {
+                "fixture_key": "|".join(str(part) for part in key[:2]) + f"|{key[0]}",
+                "league_id": row.get("league_id"),
+                "season": row.get("season"),
+                "kickoff": kickoff,
+                "home": home,
+                "away": away,
+                "home_score": home_score,
+                "away_score": away_score,
+                "source": row.get("source"),
+            }
+        )
+    accepted.sort(key=lambda r: (r["kickoff"], r["fixture_key"]))
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            [
+                [r["fixture_key"], r["kickoff"], r["home"], r["away"], r["home_score"], r["away_score"]]
+                for r in accepted
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "sport": sport,
+        "cutoff": cutoff_text,
+        "rows": accepted,
+        "row_count": len(accepted),
+        "rejected": rejected,
+        "fingerprint": fingerprint,
+    }
+
+
+def chronological_split(
+    dataset: Dict[str, Any], settings: Optional[Dict[str, Any]] = None
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Earliest rows train, middle rows select, latest rows are the holdout."""
+    settings = _settings(settings)
+    rows = dataset["rows"]
+    n = len(rows)
+    train_end = int(n * float(settings["train_fraction"]))
+    validation_end = train_end + int(n * float(settings["validation_fraction"]))
+    return {
+        "train": rows[:train_end],
+        "validation": rows[train_end:validation_end],
+        "holdout": rows[validation_end:],
+    }
+
+
+# ------------------------------------------------------------------- football
+
+
+def _decay_weights(rows: Sequence[Dict[str, Any]], half_life_days: float) -> List[float]:
+    if not rows:
+        return []
+    half_life = max(float(half_life_days), 1.0)
+    latest = max(_parse_instant(r["kickoff"]) for r in rows)
+    weights = []
+    for row in rows:
+        age_days = max((latest - _parse_instant(row["kickoff"])).total_seconds() / 86400.0, 0.0)
+        weights.append(0.5 ** (age_days / half_life))
+    return weights
+
+
+def _parse_instant(value: str) -> _dt.datetime:
+    text = str(value).strip().replace("Z", "+00:00")
+    try:
+        parsed = _dt.datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise TrainingError(f"unparseable kickoff timestamp: {value!r}") from exc
+    if parsed.tzinfo is None:
+        # Dates without an offset are used consistently (relative ordering and
+        # decay only), never interpreted as a UTC instant for storage.
+        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+    return parsed
+
+
+def fit_football_model(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Fit time-decayed attack/defence strengths and home advantage.
+
+    Expected goals follow the multiplicative Poisson form the prediction engine
+    already uses (``league_average * attack * opponent_defence``), with separate
+    home and away base rates so home advantage is learned rather than assumed.
+    Updates are damped geometric means, which is stable at small samples.
+    """
+    settings = _settings(settings)
+    if not rows:
+        raise TrainingError("cannot fit a football model without completed matches.")
+    weights = _decay_weights(rows, float(settings["half_life_days"]))
+    home_goals = [r["home_score"] for r in rows]
+    away_goals = [r["away_score"] for r in rows]
+    total_weight = sum(weights)
+    league_home = sum(w * g for w, g in zip(weights, home_goals)) / total_weight
+    league_away = sum(w * g for w, g in zip(weights, away_goals)) / total_weight
+    # A zero base rate would collapse every strength; report instead of fudging.
+    if league_home <= 0 or league_away <= 0:
+        raise TrainingError("training set has no goals; cannot estimate a goal rate.")
+
+    teams = sorted({r["home"] for r in rows} | {r["away"] for r in rows})
+    attack = {team: 1.0 for team in teams}
+    defence = {team: 1.0 for team in teams}
+    damping = float(settings["damping"])
+
+    for _ in range(int(settings["iterations"])):
+        att_num = {team: 0.0 for team in teams}
+        att_den = {team: 0.0 for team in teams}
+        def_num = {team: 0.0 for team in teams}
+        def_den = {team: 0.0 for team in teams}
+        for row, weight in zip(rows, weights):
+            home, away = row["home"], row["away"]
+            exp_home = league_home * attack[home] * defence[away]
+            exp_away = league_away * attack[away] * defence[home]
+            att_num[home] += weight * row["home_score"]
+            att_den[home] += weight * exp_home
+            att_num[away] += weight * row["away_score"]
+            att_den[away] += weight * exp_away
+            def_num[away] += weight * row["home_score"]
+            def_den[away] += weight * exp_home
+            def_num[home] += weight * row["away_score"]
+            def_den[home] += weight * exp_away
+        for team in teams:
+            if att_den[team] > 0:
+                ratio = att_num[team] / att_den[team]
+                attack[team] *= ratio ** damping
+            if def_den[team] > 0:
+                ratio = def_num[team] / def_den[team]
+                defence[team] *= ratio ** damping
+        # Identifiability: fix the geometric mean of strengths at 1 so the base
+        # rates keep their meaning.
+        _normalise(attack)
+        _normalise(defence)
+
+    params = {
+        "kind": "football_poisson_strengths",
+        "league_home_goals": round(league_home, 6),
+        "league_away_goals": round(league_away, 6),
+        "attack": {k: round(v, 6) for k, v in attack.items()},
+        "defence": {k: round(v, 6) for k, v in defence.items()},
+        "half_life_days": float(settings["half_life_days"]),
+        "teams_seen": len(teams),
+    }
+    return params
+
+
+def _normalise(strengths: Dict[str, float]) -> None:
+    values = [v for v in strengths.values() if v > 0]
+    if not values:
+        return
+    geometric = math.exp(sum(math.log(v) for v in values) / len(values))
+    if geometric <= 0:
+        return
+    for team in strengths:
+        strengths[team] /= geometric
+
+
+# ----------------------------------------------------------------- basketball
+
+
+def fit_basketball_model(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Fit time-decayed offensive/defensive ratings, home edge and margin spread.
+
+    Ratings are multiplicative around the league scoring average, mirroring the
+    football fit so both sports expose the same parameter shape. The margin
+    standard deviation is learned from the training residuals; it is what turns a
+    rating difference into a moneyline probability.
+    """
+    settings = _settings(settings)
+    if not rows:
+        raise TrainingError("cannot fit a basketball model without completed games.")
+    weights = _decay_weights(rows, float(settings["half_life_days"]))
+    total_weight = sum(weights)
+    league_avg = (
+        sum(w * (r["home_score"] + r["away_score"]) for w, r in zip(weights, rows))
+        / (2.0 * total_weight)
+    )
+    if league_avg <= 0:
+        raise TrainingError("training set has no points; cannot estimate a scoring rate.")
+    home_edge = (
+        sum(w * (r["home_score"] - r["away_score"]) for w, r in zip(weights, rows))
+        / total_weight
+    )
+
+    teams = sorted({r["home"] for r in rows} | {r["away"] for r in rows})
+    offence = {team: 1.0 for team in teams}
+    defence = {team: 1.0 for team in teams}
+    damping = float(settings["damping"])
+
+    for _ in range(int(settings["iterations"])):
+        off_num = {team: 0.0 for team in teams}
+        off_den = {team: 0.0 for team in teams}
+        def_num = {team: 0.0 for team in teams}
+        def_den = {team: 0.0 for team in teams}
+        for row, weight in zip(rows, weights):
+            home, away = row["home"], row["away"]
+            exp_home = league_avg * offence[home] * defence[away] + home_edge / 2.0
+            exp_away = league_avg * offence[away] * defence[home] - home_edge / 2.0
+            exp_home = max(exp_home, 1e-6)
+            exp_away = max(exp_away, 1e-6)
+            off_num[home] += weight * row["home_score"]
+            off_den[home] += weight * exp_home
+            off_num[away] += weight * row["away_score"]
+            off_den[away] += weight * exp_away
+            def_num[away] += weight * row["home_score"]
+            def_den[away] += weight * exp_home
+            def_num[home] += weight * row["away_score"]
+            def_den[home] += weight * exp_away
+        for team in teams:
+            if off_den[team] > 0:
+                offence[team] *= (off_num[team] / off_den[team]) ** damping
+            if def_den[team] > 0:
+                defence[team] *= (def_num[team] / def_den[team]) ** damping
+        _normalise(offence)
+        _normalise(defence)
+
+    residuals = []
+    for row in rows:
+        margin = _basketball_margin(offence, defence, league_avg, home_edge, row["home"], row["away"])
+        residuals.append(margin - (row["home_score"] - row["away_score"]))
+    std = math.sqrt(sum(r * r for r in residuals) / len(residuals)) if residuals else 12.0
+
+    return {
+        "kind": "basketball_offence_defence",
+        "league_average_points": round(league_avg, 6),
+        "home_edge": round(home_edge, 6),
+        "offence": {k: round(v, 6) for k, v in offence.items()},
+        "defence": {k: round(v, 6) for k, v in defence.items()},
+        "margin_std_dev": round(max(std, 1.0), 6),
+        "half_life_days": float(settings["half_life_days"]),
+        "teams_seen": len(teams),
+    }
+
+
+def _basketball_margin(offence, defence, league_avg, home_edge, home, away) -> float:
+    return (
+        league_avg * offence[home] * defence[away]
+        + home_edge / 2.0
+        - (league_avg * offence[away] * defence[home] - home_edge / 2.0)
+    )
+
+
+# ------------------------------------------------------------------ prediction
+
+
+def predict_football(params: Dict[str, Any], home: str, away: str) -> Optional[Dict[str, float]]:
+    """1X2 probabilities for a fixture, or None when a side is unseen.
+
+    An unseen team is refused rather than assigned a default strength: a made-up
+    strength is a fabricated prediction input.
+    """
+    attack = params.get("attack") or {}
+    defence = params.get("defence") or {}
+    if home not in attack or away not in attack or home not in defence or away not in defence:
+        return None
+    home_xg = params["league_home_goals"] * attack[home] * defence[away]
+    away_xg = params["league_away_goals"] * attack[away] * defence[home]
+    grid = poisson_model.build_scoreline_grid(home_xg, away_xg)
+    home_win = draw = away_win = 0.0
+    for h, row in enumerate(grid):
+        for a, probability in enumerate(row):
+            if h > a:
+                home_win += probability
+            elif h == a:
+                draw += probability
+            else:
+                away_win += probability
+    total = home_win + draw + away_win
+    if total <= 0:
+        return None
+    return {
+        "home_win": home_win / total,
+        "draw": draw / total,
+        "away_win": away_win / total,
+        "expected_home_goals": home_xg,
+        "expected_away_goals": away_xg,
+    }
+
+
+def predict_basketball(params: Dict[str, Any], home: str, away: str) -> Optional[Dict[str, float]]:
+    offence = params.get("offence") or {}
+    defence = params.get("defence") or {}
+    if home not in offence or away not in offence or home not in defence or away not in defence:
+        return None
+    margin = _basketball_margin(
+        offence,
+        defence,
+        params["league_average_points"],
+        params["home_edge"],
+        home,
+        away,
+    )
+    std = max(float(params.get("margin_std_dev") or 12.0), 1e-6)
+    home_win = 0.5 * (1.0 + math.erf(margin / (std * math.sqrt(2))))
+    return {"home_win": home_win, "away_win": 1.0 - home_win, "expected_margin": margin}
+
+
+def predict(params: Dict[str, Any], sport: str, home: str, away: str) -> Optional[Dict[str, float]]:
+    if sport == FOOTBALL:
+        return predict_football(params, home, away)
+    if sport == BASKETBALL:
+        return predict_basketball(params, home, away)
+    raise TrainingError(f"unsupported sport: {sport}")
+
+
+# ---------------------------------------------------------------- evaluation
+
+
+def _log_loss(probabilities: Sequence[float], outcomes: Sequence[str], labels: Sequence[str]) -> float:
+    total = 0.0
+    for probs, actual in zip(probabilities, outcomes):
+        p = _probability_of(probs, actual, labels)
+        total += -math.log(min(max(p, 1e-12), 1.0))
+    return total / len(outcomes)
+
+
+def _probability_of(probs: Dict[str, float], outcome: str, labels: Sequence[str]) -> float:
+    if len(labels) == 3:
+        key = {"home": "home_win", "draw": "draw", "away": "away_win"}[outcome]
+    else:
+        key = "home_win" if outcome == "home" else "away_win"
+    return float(probs.get(key, 1e-12))
+
+
+def _brier(probabilities: Sequence[Dict[str, float]], outcomes: Sequence[str], labels: Sequence[str]) -> float:
+    total = 0.0
+    for probs, actual in zip(probabilities, outcomes):
+        score = 0.0
+        for label in labels:
+            target = 1.0 if label == actual else 0.0
+            score += (_probability_of(probs, label, labels) - target) ** 2
+        total += score
+    return total / len(outcomes)
+
+
+def evaluate_model(
+    params: Dict[str, Any], sport: str, rows: Sequence[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Score a frozen parameter set on rows it was not fitted on."""
+    labels = ["home", "draw", "away"] if sport == FOOTBALL else ["home", "away"]
+    probabilities: List[Dict[str, float]] = []
+    outcomes: List[str] = []
+    competitions: Dict[str, List[int]] = {}
+    skipped = 0
+    for row in rows:
+        prediction = predict(params, sport, row["home"], row["away"])
+        if prediction is None:
+            skipped += 1
+            continue
+        if sport == FOOTBALL:
+            actual = (
+                "home"
+                if row["home_score"] > row["away_score"]
+                else "draw"
+                if row["home_score"] == row["away_score"]
+                else "away"
+            )
+        else:
+            actual = "home" if row["home_score"] > row["away_score"] else "away"
+        probabilities.append(prediction)
+        outcomes.append(actual)
+        competitions.setdefault(str(row.get("league_id")), []).append(len(outcomes) - 1)
+
+    if not probabilities:
+        return {
+            "samples": 0,
+            "skipped_unseen_teams": skipped,
+            "accuracy": None,
+            "log_loss": None,
+            "brier": None,
+            "by_competition": {},
+        }
+
+    correct = 0
+    for probs, actual in zip(probabilities, outcomes):
+        best = max(labels, key=lambda label: _probability_of(probs, label, labels))
+        if best == actual:
+            correct += 1
+    by_competition = {}
+    for league_id, indexes in competitions.items():
+        subset_probs = [probabilities[i] for i in indexes]
+        subset_outcomes = [outcomes[i] for i in indexes]
+        hits = sum(
+            1
+            for probs, actual in zip(subset_probs, subset_outcomes)
+            if max(labels, key=lambda label: _probability_of(probs, label, labels)) == actual
+        )
+        by_competition[league_id] = {
+            "samples": len(indexes),
+            "accuracy": hits / len(indexes),
+            "log_loss": _log_loss(subset_probs, subset_outcomes, labels),
+        }
+    return {
+        "samples": len(probabilities),
+        "skipped_unseen_teams": skipped,
+        "accuracy": correct / len(probabilities),
+        "log_loss": _log_loss(probabilities, outcomes, labels),
+        "brier": _brier(probabilities, outcomes, labels),
+        "by_competition": by_competition,
+    }
+
+
+def compare_candidate(
+    candidate: Dict[str, Any],
+    incumbent: Optional[Dict[str, Any]],
+    settings: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Decide whether a candidate may replace the incumbent.
+
+    A candidate that is merely newer is never promoted. The decision names every
+    gate that failed so an operator can see why the incumbent was retained.
+    """
+    settings = _settings(settings)
+    reasons: List[str] = []
+    if not candidate or candidate.get("samples", 0) < int(settings["min_eval_samples"]):
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": [
+                f"evaluation sample {candidate.get('samples', 0) if candidate else 0} "
+                f"< required {settings['min_eval_samples']}"
+            ],
+        }
+    if candidate.get("log_loss") is None:
+        return {"promote": False, "decision": "insufficient_evidence", "reasons": ["no log loss"]}
+    if incumbent is None:
+        return {"promote": True, "decision": "no_incumbent", "reasons": ["first model for this sport"]}
+    incumbent_loss = incumbent.get("log_loss")
+    if incumbent_loss is None:
+        return {"promote": True, "decision": "incumbent_unscored", "reasons": ["incumbent has no metric"]}
+    if candidate["log_loss"] > incumbent_loss + float(settings["log_loss_tolerance"]):
+        reasons.append(
+            f"log loss regressed: candidate {candidate['log_loss']:.4f} > "
+            f"incumbent {incumbent_loss:.4f} + tolerance {settings['log_loss_tolerance']}"
+        )
+    tolerance = float(settings["competition_log_loss_tolerance"])
+    incumbent_by_comp = incumbent.get("by_competition") or {}
+    for league_id, metrics in (candidate.get("by_competition") or {}).items():
+        reference = incumbent_by_comp.get(league_id)
+        if not reference or reference.get("log_loss") is None:
+            continue
+        if metrics["samples"] < 30:
+            continue
+        if metrics["log_loss"] > reference["log_loss"] + tolerance:
+            reasons.append(
+                f"competition {league_id} regressed: {metrics['log_loss']:.4f} > "
+                f"{reference['log_loss']:.4f} + {tolerance}"
+            )
+    if reasons:
+        return {"promote": False, "decision": "retain_incumbent", "reasons": reasons}
+    return {
+        "promote": True,
+        "decision": "candidate_better_or_equal",
+        "reasons": [
+            f"log loss {candidate['log_loss']:.4f} <= incumbent {incumbent_loss:.4f} "
+            f"+ tolerance {settings['log_loss_tolerance']}"
+        ],
+    }
+
+
+# ------------------------------------------------------------------- registry
+
+
+def _connect():
+    return storage._connect()
+
+
+def ensure_schema() -> None:
+    """Create the local artefact table (PostgreSQL schema is review-owned)."""
+    conn, db_type = _connect()
+    try:
+        if db_type == "postgres":
+            with contextlib.closing(conn.cursor()) as cur:
+                cur.execute("SELECT to_regclass(%s)", (f"public.{TABLE}",))
+                if cur.fetchone()[0] is None:
+                    raise TrainingError(
+                        "model_artifacts is absent from PostgreSQL; apply the reviewed "
+                        "migration before training in that deployment."
+                    )
+            return
+        conn.executescript(_SQLITE_DDL)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def save_artifact(artifact: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist one immutable artefact row (candidate by default)."""
+    ensure_schema()
+    version = artifact["version"]
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            values = (
+                version,
+                artifact["sport"],
+                artifact.get("status", "candidate"),
+                artifact.get("created_at") or _now(),
+                artifact["training_cutoff"],
+                artifact["dataset_fingerprint"],
+                json.dumps(artifact["params"], sort_keys=True),
+                json.dumps(artifact["metrics"], sort_keys=True),
+                artifact.get("parent_version"),
+                artifact.get("feature_version") or getattr(config, "FEATURE_VERSION", None),
+                artifact.get("notes"),
+            )
+            if db_type == "postgres":
+                cur.execute(
+                    f"INSERT INTO {TABLE} (version, sport, status, created_at, training_cutoff,"
+                    " dataset_fingerprint, params_json, metrics_json, parent_version,"
+                    " feature_version, notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                    " ON CONFLICT (version) DO NOTHING",
+                    values,
+                )
+            else:
+                conn.execute(
+                    f"INSERT OR IGNORE INTO {TABLE} (version, sport, status, created_at,"
+                    " training_cutoff, dataset_fingerprint, params_json, metrics_json,"
+                    " parent_version, feature_version, notes)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    values,
+                )
+        conn.commit()
+    finally:
+        conn.close()
+    artifact = dict(artifact)
+    artifact["status"] = artifact.get("status", "candidate")
+    return artifact
+
+
+def get_artifact(version: str) -> Optional[Dict[str, Any]]:
+    ensure_schema()
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(
+                f"SELECT version, sport, status, created_at, training_cutoff,"
+                f" dataset_fingerprint, params_json, metrics_json, parent_version,"
+                f" feature_version, notes FROM {TABLE} WHERE version = {placeholder}",
+                (version,),
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    return _row_to_artifact(row)
+
+
+def _row_to_artifact(row) -> Optional[Dict[str, Any]]:
+    if not row:
+        return None
+    return {
+        "version": row[0],
+        "sport": row[1],
+        "status": row[2],
+        "created_at": row[3],
+        "training_cutoff": row[4],
+        "dataset_fingerprint": row[5],
+        "params": json.loads(row[6]),
+        "metrics": json.loads(row[7]),
+        "parent_version": row[8],
+        "feature_version": row[9],
+        "notes": row[10],
+    }
+
+
+def active_artifact(sport: str) -> Optional[Dict[str, Any]]:
+    ensure_schema()
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(
+                f"SELECT version, sport, status, created_at, training_cutoff,"
+                f" dataset_fingerprint, params_json, metrics_json, parent_version,"
+                f" feature_version, notes FROM {TABLE}"
+                f" WHERE sport = {placeholder} AND status = 'active'"
+                " ORDER BY created_at DESC LIMIT 1",
+                (sport,),
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    return _row_to_artifact(row)
+
+
+def _set_status(version: str, status: str) -> None:
+    ensure_schema()
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(
+                f"UPDATE {TABLE} SET status = {placeholder} WHERE version = {placeholder}",
+                (status, version),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def promote(version: str) -> Dict[str, Any]:
+    """Atomically make one candidate the active model and retire the incumbent."""
+    candidate = get_artifact(version)
+    if candidate is None:
+        raise TrainingError(f"unknown model version: {version}")
+    if candidate["status"] not in ("candidate", "active", "retired"):
+        raise TrainingError(f"version {version} has unusable status {candidate['status']!r}")
+    incumbent = active_artifact(candidate["sport"])
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(
+                f"UPDATE {TABLE} SET status = 'retired' WHERE sport = {placeholder}"
+                f" AND status = 'active' AND version <> {placeholder}",
+                (candidate["sport"], version),
+            )
+            cur.execute(
+                f"UPDATE {TABLE} SET status = 'active' WHERE version = {placeholder}",
+                (version,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "promoted": version,
+        "previous_active": incumbent["version"] if incumbent else None,
+        "sport": candidate["sport"],
+    }
+
+
+def rollback(sport: str, reason: str, expected_active_version: Optional[str] = None) -> Dict[str, Any]:
+    """Restore the most recently retired model for a sport.
+
+    Rollback must be reproducible and must never guess: when the caller names the
+    expected active version, a mismatch aborts instead of rolling back a model
+    someone else promoted.
+    """
+    current = active_artifact(sport)
+    if current is None:
+        raise TrainingError(f"no active {sport} model to roll back from.")
+    if expected_active_version and current["version"] != expected_active_version:
+        raise TrainingError(
+            f"active {sport} model changed: expected {expected_active_version}, found {current['version']}."
+        )
+    ensure_schema()
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(
+                f"SELECT version, created_at FROM {TABLE} WHERE sport = {placeholder}"
+                f" AND status = 'retired' AND version <> {placeholder}"
+                " ORDER BY created_at DESC LIMIT 1",
+                (sport, current["version"]),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise TrainingError(f"no retired {sport} model available to restore.")
+            restored = row[0]
+            cur.execute(
+                f"UPDATE {TABLE} SET status = 'retired' WHERE version = {placeholder}",
+                (current["version"],),
+            )
+            cur.execute(
+                f"UPDATE {TABLE} SET status = 'active' WHERE version = {placeholder}",
+                (restored,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "sport": sport,
+        "rolled_back_from": current["version"],
+        "restored": restored,
+        "reason": reason,
+    }
+
+
+# ---------------------------------------------------------------- orchestration
+
+
+def train_candidate(
+    sport: str,
+    dataset: Dict[str, Any],
+    *,
+    settings: Optional[Dict[str, Any]] = None,
+    incumbent: Optional[Dict[str, Any]] = None,
+    persist: bool = True,
+    notes: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fit a candidate on the train split and evaluate it out of time.
+
+    The candidate is only saved as a ``candidate`` artefact; promotion is a
+    separate, auditable call. Nothing is written when the evidence is too small.
+    """
+    settings = _settings(settings)
+    if dataset.get("sport") != sport:
+        raise TrainingError("dataset sport does not match the training request.")
+    split = chronological_split(dataset, settings)
+    if len(split["train"]) < int(settings["min_train_samples"]):
+        return {
+            "sport": sport,
+            "status": "insufficient_training_data",
+            "dataset": {
+                "fingerprint": dataset.get("fingerprint"),
+                "rows": dataset.get("row_count"),
+                "cutoff": dataset.get("cutoff"),
+            },
+            "split_sizes": {k: len(v) for k, v in split.items()},
+            "required_train_samples": int(settings["min_train_samples"]),
+            "candidate": None,
+            "decision": {"promote": False, "decision": "insufficient_evidence",
+                          "reasons": ["training sample below minimum"]},
+        }
+    if sport == FOOTBALL:
+        params = fit_football_model(split["train"], settings)
+    else:
+        params = fit_basketball_model(split["train"], settings)
+
+    validation = evaluate_model(params, sport, split["validation"])
+    holdout = evaluate_model(params, sport, split["holdout"])
+    combined_rows = list(split["validation"]) + list(split["holdout"])
+    combined = evaluate_model(params, sport, combined_rows)
+
+    incumbent_metrics = (incumbent or {}).get("metrics") if incumbent else None
+    decision = compare_candidate(combined, incumbent_metrics, settings)
+
+    version = (
+        f"{sport}-{str(dataset['cutoff'])[:10]}-{dataset['fingerprint'][:10]}"
+    )
+    artifact = {
+        "version": version,
+        "sport": sport,
+        "status": "candidate",
+        "created_at": _now(),
+        "training_cutoff": dataset["cutoff"],
+        "dataset_fingerprint": dataset["fingerprint"],
+        "params": params,
+        "metrics": {
+            **combined,
+            "validation": validation,
+            "holdout": holdout,
+            "dataset_rows": dataset.get("row_count"),
+            "train_samples": len(split["train"]),
+            "decision": decision["decision"],
+            "decision_reasons": decision["reasons"],
+        },
+        "parent_version": (incumbent or {}).get("version"),
+        "feature_version": getattr(config, "FEATURE_VERSION", None),
+        "notes": notes,
+    }
+    saved = save_artifact(artifact) if persist else artifact
+    return {
+        "sport": sport,
+        "status": "trained",
+        "version": version,
+        "dataset": {
+            "fingerprint": dataset.get("fingerprint"),
+            "rows": dataset.get("row_count"),
+            "cutoff": dataset.get("cutoff"),
+            "rejected": dataset.get("rejected"),
+        },
+        "split_sizes": {k: len(v) for k, v in split.items()},
+        "candidate": saved,
+        "metrics": artifact["metrics"],
+        "decision": decision,
+        "promotion_applied": False,
+    }
+
+
+def run_training(
+    sport: str,
+    cutoff: str,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+    *,
+    settings: Optional[Dict[str, Any]] = None,
+    promote_if_better: bool = False,
+    notes: Optional[str] = None,
+) -> Dict[str, Any]:
+    """End-to-end: build the frozen dataset, train, gate, optionally promote."""
+    if rows is None:
+        rows = load_rows(sport, cutoff)
+    dataset = build_dataset(sport, rows, cutoff)
+    incumbent = active_artifact(sport)
+    result = train_candidate(
+        sport,
+        dataset,
+        settings=settings,
+        incumbent=incumbent,
+        notes=notes,
+    )
+    if (
+        promote_if_better
+        and result.get("status") == "trained"
+        and result["decision"]["promote"]
+    ):
+        result["promotion"] = promote(result["version"])
+        result["promotion_applied"] = True
+    return result
+
+
+# ---------------------------------------------------------------- source rows
+
+
+_ROW_SQL = {
+    FOOTBALL: (
+        "SELECT fixture_id, league_id, season, kickoff_at, status_short, home_team,"
+        " away_team, home_goals, away_goals, canonical_home_id, canonical_away_id, source"
+        " FROM historical_fixtures WHERE kickoff_at < %s AND home_goals IS NOT NULL"
+        " AND away_goals IS NOT NULL ORDER BY kickoff_at"
+    ),
+    BASKETBALL: (
+        "SELECT game_id, league_id, season, game_date, status_short, home_team,"
+        " away_team, home_points, away_points, home_team_id, away_team_id, source"
+        " FROM historical_basketball_games WHERE game_date < %s AND home_points IS NOT NULL"
+        " AND away_points IS NOT NULL ORDER BY game_date"
+    ),
+}
+_ROW_FIELDS = {
+    FOOTBALL: [
+        "fixture_id", "league_id", "season", "kickoff_at", "status_short", "home_team",
+        "away_team", "home_goals", "away_goals", "canonical_home_id", "canonical_away_id",
+        "source",
+    ],
+    BASKETBALL: [
+        "game_id", "league_id", "season", "game_date", "status_short", "home_team",
+        "away_team", "home_points", "away_points", "home_team_id", "away_team_id", "source",
+    ],
+}
+
+
+def load_rows(sport: str, cutoff: str) -> List[Dict[str, Any]]:
+    """Read completed historical rows before ``cutoff`` from the configured DB."""
+    if sport not in _ROW_SQL:
+        raise TrainingError(f"unsupported sport: {sport}")
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(_ROW_SQL[sport].replace("%s", placeholder), (str(cutoff),))
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    fields = _ROW_FIELDS[sport]
+    return [dict(zip(fields, row)) for row in rows]
+
+
+def _wilson_interval(correct: int, samples: int, z: float = 1.96) -> Tuple[float, float]:
+    """95% Wilson score interval for a binomial proportion."""
+    if samples <= 0:
+        return (0.0, 1.0)
+    p = correct / samples
+    denominator = 1.0 + (z * z) / samples
+    centre = (p + (z * z) / (2 * samples)) / denominator
+    half = (
+        z * math.sqrt(p * (1 - p) / samples + (z * z) / (4 * samples * samples))
+    ) / denominator
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def _pick_metrics(params, sport: str, rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    labels = ["home", "draw", "away"] if sport == FOOTBALL else ["home", "away"]
+    probabilities: List[Dict[str, float]] = []
+    outcomes: List[str] = []
+    skipped = 0
+    for row in rows:
+        prediction = predict(params, sport, row["home"], row["away"])
+        if prediction is None:
+            skipped += 1
+            continue
+        if sport == FOOTBALL:
+            actual = (
+                "home"
+                if row["home_score"] > row["away_score"]
+                else "draw"
+                if row["home_score"] == row["away_score"]
+                else "away"
+            )
+        else:
+            actual = "home" if row["home_score"] > row["away_score"] else "away"
+        probabilities.append(prediction)
+        outcomes.append(actual)
+    if not probabilities:
+        return {"samples": 0, "skipped_unseen_teams": skipped, "accuracy": None}
+    correct = sum(
+        1
+        for probs, actual in zip(probabilities, outcomes)
+        if max(labels, key=lambda label: _probability_of(probs, label, labels)) == actual
+    )
+    low, high = _wilson_interval(correct, len(outcomes))
+    return {
+        "samples": len(outcomes),
+        "skipped_unseen_teams": skipped,
+        "correct": correct,
+        "incorrect": len(outcomes) - correct,
+        "accuracy": correct / len(outcomes),
+        "accuracy_ci95": [low, high],
+        "log_loss": _log_loss(probabilities, outcomes, labels),
+        "brier": _brier(probabilities, outcomes, labels),
+    }
+
+
+def primary_pick_report(
+    params: Dict[str, Any],
+    sport: str,
+    rows: Sequence[Dict[str, Any]],
+    *,
+    target: float = 0.70,
+    min_samples: int = 500,
+) -> Dict[str, Any]:
+    """Formal accuracy target for the primary pick, reported honestly.
+
+    The primary output is the model's top 1X2 selection for football and its top
+    moneyline selection for basketball. Football and basketball are never pooled,
+    and when rows carry a ``prediction_context`` the PRE_MATCH and LIVE cohorts are
+    reported separately. A high predicted probability is not treated as evidence
+    of high accuracy: both metrics are returned.
+
+    The target is only *met* when the observed accuracy reaches it on at least
+    ``min_samples`` independently settled predictions. A narrower interval, a
+    single competition or a cherry-picked market cannot substitute for sample
+    size.
+    """
+    overall = _pick_metrics(params, sport, rows)
+    by_competition: Dict[str, Any] = {}
+    by_context: Dict[str, Any] = {}
+    for row in rows:
+        competition = str(row.get("league_id"))
+        by_competition.setdefault(competition, []).append(row)
+        context = row.get("prediction_context")
+        if context:
+            by_context.setdefault(str(context), []).append(row)
+    report = {
+        "sport": sport,
+        "primary_market": "match_result_1x2" if sport == FOOTBALL else "moneyline",
+        "target": float(target),
+        "min_samples": int(min_samples),
+        "overall": overall,
+        "by_competition": {
+            key: _pick_metrics(params, sport, subset)
+            for key, subset in sorted(by_competition.items())
+        },
+        "by_context": {
+            key: _pick_metrics(params, sport, subset)
+            for key, subset in sorted(by_context.items())
+        },
+        "caveat": (
+            "Accuracy is the observed top-pick hit rate on settled predictions; "
+            "predicted probabilities are reported separately as calibration metrics."
+        ),
+    }
+    accuracy = overall.get("accuracy")
+    if overall.get("samples", 0) < int(min_samples) or accuracy is None:
+        report["status"] = "insufficient_sample"
+        report["target_met"] = False
+    elif accuracy >= float(target):
+        report["status"] = "target_met"
+        report["target_met"] = True
+    else:
+        report["status"] = "target_not_met"
+        report["target_met"] = False
+    return report
+
+
+__all__ = [
+    "FOOTBALL",
+    "BASKETBALL",
+    "TrainingError",
+    "build_dataset",
+    "chronological_split",
+    "fit_football_model",
+    "fit_basketball_model",
+    "predict",
+    "evaluate_model",
+    "compare_candidate",
+    "save_artifact",
+    "get_artifact",
+    "active_artifact",
+    "promote",
+    "rollback",
+    "train_candidate",
+    "run_training",
+    "load_rows",
+    "primary_pick_report",
+]

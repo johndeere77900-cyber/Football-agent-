@@ -257,6 +257,26 @@ def _fetch_result(
             provider_registry.record_health(provider, ok=False, failure_category=type(exc).__name__)
             return None
         provider_registry.record_health(provider, ok=bool(payload))
+        if payload and provider_registry.supports("espn_soccer", "live", "statistics"):
+            # In-play statistics/timeline are a separate capability. They are only
+            # requested once that exact route is VERIFIED, and a summary failure
+            # never turns a healthy scoreboard poll into a failed cycle.
+            try:
+                summary = live_providers.espn_soccer_live_summary(league_id, fixture_id)
+            except Exception:
+                summary = None
+            if summary:
+                payload = {
+                    **payload,
+                    "statistics": summary["statistics"],
+                    "events": summary["events"],
+                    "statistics_provenance": {
+                        "provider": summary["provider"],
+                        "endpoint": "summary",
+                        "retrieved_at": summary["retrieved_at"],
+                        "parser_version": summary["parser_version"],
+                    },
+                }
         return payload
     if sport == "football" and provider == "fotmob":
         try:
@@ -2459,12 +2479,16 @@ def verify_results(limit: Optional[int] = None, sport: Optional[str] = None) -> 
 
 def learn(limit: Optional[int] = None) -> Dict[str, Any]:
     import calibration
+    import model_training
 
+    cutoff_timestamp = _now()
     evaluations: Dict[str, Dict[str, Any]] = {}
     stage_failures: List[Dict[str, Any]] = []
     for sport in ("football", "basketball"):
         try:
-            evaluations[sport] = calibration.evaluate_and_promote(sport=sport, cutoff_timestamp=_now())
+            evaluations[sport] = calibration.evaluate_and_promote(
+                sport=sport, cutoff_timestamp=cutoff_timestamp
+            )
         except Exception as exc:
             evaluations[sport] = {"sport": sport, "status": "error", "reason": str(exc)}
             # Evaluation itself could not run, so this is reported as a stage
@@ -2472,6 +2496,36 @@ def learn(limit: Optional[int] = None) -> Dict[str, Any]:
             stage_failures.append(
                 {
                     "sport": sport,
+                    "stage": "calibration",
+                    "error_class": type(exc).__name__,
+                    "error": str(exc)[:300],
+                }
+            )
+        # Retraining the underlying model is a separate stage from refitting its
+        # calibrator. A candidate is trained, frozen and evaluated out of time,
+        # but never promoted here: promotion is an explicit operator decision on
+        # an auditable model_artifacts version.
+        try:
+            training = model_training.run_training(
+                sport, cutoff_timestamp, promote_if_better=False
+            )
+            evaluations.setdefault(sport, {"sport": sport})["model_training"] = {
+                "status": training.get("status"),
+                "version": training.get("version"),
+                "decision": (training.get("decision") or {}).get("decision"),
+                "dataset_rows": (training.get("dataset") or {}).get("rows"),
+                "promotion_applied": False,
+            }
+        except Exception as exc:
+            evaluations.setdefault(sport, {"sport": sport})["model_training"] = {
+                "status": "error",
+                "error_class": type(exc).__name__,
+                "error": str(exc)[:300],
+            }
+            stage_failures.append(
+                {
+                    "sport": sport,
+                    "stage": "model_training",
                     "error_class": type(exc).__name__,
                     "error": str(exc)[:300],
                 }

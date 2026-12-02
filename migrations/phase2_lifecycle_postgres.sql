@@ -152,3 +152,49 @@ CREATE TABLE IF NOT EXISTS provider_health (
     isolation_until         TEXT,
     updated_at              TEXT NOT NULL
 );
+
+-- 8. Provider capability verification audit (append-only) -------------------
+-- capability_audit.py writes one row per promotion/closure decision. The
+-- application never updates or deletes rows, and it never creates this table in
+-- production: without it, decisions still apply in process and the audit event
+-- reports persisted=false instead of pretending to have been recorded.
+CREATE TABLE IF NOT EXISTS provider_capability_audit (
+    event_id                   TEXT PRIMARY KEY,
+    recorded_at                TEXT NOT NULL,
+    provider                   TEXT NOT NULL,
+    context                    TEXT NOT NULL,
+    ok                         BOOLEAN NOT NULL,
+    verified_fields_json       TEXT NOT NULL,
+    verified_capabilities_json TEXT NOT NULL,
+    evidence                   TEXT,
+    evidence_source            TEXT,
+    observed_at                TEXT,
+    failure_category           TEXT,
+    actor                      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_capability_audit_provider
+    ON provider_capability_audit (provider, context, recorded_at);
+
+-- 9. Versioned underlying-model artefacts ------------------------------------
+-- model_training.py fits attack/defence (football) and offence/defence
+-- (basketball) parameters, freezes the training dataset fingerprint and stores
+-- out-of-time metrics. Rows are immutable except for `status`
+-- (candidate -> active -> retired) so promotion and rollback are reversible and
+-- auditable without rewriting parameters.
+CREATE TABLE IF NOT EXISTS model_artifacts (
+    version             TEXT PRIMARY KEY,
+    sport               TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    training_cutoff     TEXT NOT NULL,
+    dataset_fingerprint TEXT NOT NULL,
+    params_json         TEXT NOT NULL,
+    metrics_json        TEXT NOT NULL,
+    parent_version      TEXT,
+    feature_version     TEXT,
+    notes               TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_artifacts_sport_status
+    ON model_artifacts (sport, status);

@@ -167,8 +167,22 @@ score, elapsed minute and period, refuses a clockless payload, and enforces the
 15-minute live freshness limit. `_inplay_snapshot()` persists a separate
 immutable LIVE snapshot conditioned on the pre-match expected goals plus the
 current score/clock; the base expected goals still come from stored pre-match
-history. No in-play team statistics or event timeline is requested, and none is
-advertised (`context_fields["live"] == ["clock", "score", "status"]`).
+history. The live context also *declares* `statistics`, but that route is owned
+by the still-`UNVERIFIED` `live_detailed_statistics` capability, so no live
+payload carries statistics or events and `route_field(..., "statistics",
+"live")` returns no provider. `context_fields["live"] == ["clock", "score",
+"statistics", "status"]`; the routable subset is `["clock", "score", "status"]`.
+- **In-play statistics/timeline (implemented 2026-12-02, not routable):**
+`live_providers.espn_soccer_live_summary()` parses `boxscore.teams[].statistics`
+(possession, shots, shots on target, corners, cards; missing values stay absent,
+xG is never inferred) plus the `commentary` timeline into a provenance-carrying
+dict. `live_lifecycle._fetch_result()` requests it only when
+`supports("espn_soccer", "live", "statistics")` is true and merges it into the
+live payload, and a summary failure never fails the scoreboard poll. Evidence
+for the parser: `/summary?event=401879229` (2026-12-02) returned real boxscore
+values and 116 commentary items. The route stays closed until a real in-play
+cycle is recorded through `record_capability_verification`, which now requires
+the evidence reference and the exact verified fields.
 - **Gaps:** repeated live polling and LIVE snapshot persistence are
 `PARTIALLY_VERIFIED`: implemented and unit-tested, but no configured-competition
 live fixture was available during the audit, so no real polling cycle was

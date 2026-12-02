@@ -201,15 +201,18 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             # displayClock "45'+1'", score 0-0, parsed to 1H/elapsed 45).
             "final_result": VERIFIED,
         },
-        # The scoreboard's status/score/clock are verified for live use. It does
-        # not carry team statistics or a play-by-play timeline, and the
-        # lifecycle never asks the summary endpoint during a live cycle, so
-        # those fields are deliberately absent from the live route.
+        # The scoreboard's status/score/clock are verified for live use. The
+        # scoreboard carries no team statistics, so live ``statistics`` is
+        # declared but owned by the still-UNVERIFIED ``live_detailed_statistics``
+        # capability: the lifecycle asks the summary endpoint for it only once
+        # that route is verified, and until then the field is absent from every
+        # live payload. Declaring the route is what makes a future verification
+        # explicit instead of a silent broadening of the scoreboard.
         fields=["fixtures", "status", "score", "clock", "statistics"],
         context_fields={
             "discovery": ["fixtures", "status"],
             "prematch": ["statistics"],
-            "live": ["score", "status", "clock"],
+            "live": ["score", "status", "clock", "statistics"],
             "final_result": ["status", "score"],
         },
         capability_detail={
@@ -491,45 +494,180 @@ _DECLARED_CAPABILITIES: Dict[str, Dict[str, str]] = {
     name: dict(entry["capabilities"]) for name, entry in PROVIDERS.items()
 }
 
+# Granular capability state is promoted at runtime too, so the reset must restore
+# it; otherwise a promoted detail would leak into the next decision (or test).
+_DECLARED_DETAIL: Dict[str, Dict[str, str]] = {
+    name: dict(entry.get("capability_detail") or {}) for name, entry in PROVIDERS.items()
+}
+
+
+# Capabilities that describe a lifecycle-level property rather than one
+# (context, field) route. They are recorded for audit only: promoting them can
+# never route a field on its own, because routing is gated by the field's own
+# acquisition capability.
+CROSS_CUTTING_CAPABILITIES = frozenset(
+    {"repeated_live_polling", "live_prediction_inputs", "live_snapshot_persistence"}
+)
+
+
+def _validate_evidence(provider_name: str, context: str, evidence: Any) -> str:
+    """Validate and normalise the evidence reference for a promotion.
+
+    Evidence may be an operator-supplied string reference (a log line, probe
+    name or fixture id) or a mapping. A mapping is checked against the decision
+    it is meant to support, so evidence gathered for one provider or context can
+    never be replayed to open another.
+    """
+    if evidence is None:
+        raise ValueError(
+            "ok=True requires an auditable evidence reference; a capability is "
+            "never promoted on assumption."
+        )
+    if isinstance(evidence, str):
+        text = evidence.strip()
+        if not text:
+            raise ValueError("ok=True requires a non-empty evidence reference.")
+        return text
+    if isinstance(evidence, dict):
+        claimed_provider = evidence.get("provider")
+        claimed_context = evidence.get("context")
+        if claimed_provider is not None and str(claimed_provider).strip().lower() != provider_name:
+            raise ValueError(
+                f"evidence belongs to provider {claimed_provider!r}, not {provider_name!r}."
+            )
+        if claimed_context is not None and str(claimed_context).strip() != context:
+            raise ValueError(
+                f"evidence belongs to context {claimed_context!r}, not {context!r}."
+            )
+        reference = none_or_blank(
+            evidence.get("ref")
+            or evidence.get("reference")
+            or evidence.get("url")
+            or evidence.get("detail")
+        )
+        if reference is None:
+            raise ValueError(
+                "evidence mapping must carry a non-empty ref/reference/url/detail value."
+            )
+        return reference
+    raise ValueError("evidence must be a string reference or a mapping with a ref.")
+
+
+def none_or_blank(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
 
 def record_capability_verification(
     provider_name: str,
     context: str,
     *,
     ok: bool,
+    verified_fields: Optional[Iterable[str]] = None,
+    verified_capabilities: Optional[Iterable[str]] = None,
     failure_category: Optional[str] = None,
     observed_at: Optional[str] = None,
-    evidence: Optional[str] = None,
+    evidence: Any = None,
+    evidence_source: Optional[str] = None,
+    actor: str = "system",
+    persist_audit: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Controlled recovery path for a verified/unavailable capability.
 
-    A capability is never promoted on assumption. ``ok=True`` must mean a real,
-    independently verified response from that provider's endpoint; only then is
-    the capability set back to ``VERIFIED`` and the permanent-failure block
-    cleared. ``ok=False`` with a permanent access category marks the capability
-    ``UNAVAILABLE`` and blocks routing until such a success is recorded.
+    A capability is never promoted on assumption, and a successful probe never
+    promotes a whole context by default. ``ok=True`` requires:
+
+    * a non-empty ``evidence`` reference (a string, or a mapping whose
+      ``provider``/``context`` must match this decision);
+    * an explicit ``verified_fields`` list of the (context, field) routes the
+      evidence proves. Each name must be a field already mapped to this context
+      by ``context_fields`` — the caller cannot invent coverage;
+    * optionally, ``verified_capabilities`` naming lifecycle-level capabilities
+      (repeated polling, live prediction input construction, LIVE snapshot
+      persistence) proven separately by more than one response.
+
+    Only the acquisition capabilities that own those exact routes are promoted,
+    so a verified scoreboard can never reopen live statistics or an event
+    timeline. The broad context flag becomes ``VERIFIED`` because a verified
+    observation now exists; per-field routing is still governed by each field's
+    own capability state.
+
+    ``ok=False`` with a permanent access category marks the context
+    ``UNAVAILABLE`` and blocks routing until a verified response is recorded.
+
+    Every decision is appended to ``capability_audit``; the returned entry
+    carries the audit event id under ``verification_audit_event_id``.
     """
     entry = get_provider(provider_name)
     if entry is None:
         return None
     if context not in LIFECYCLE_CONTEXTS:
         raise ValueError(f"unknown lifecycle context: {context}")
+
+    fields: List[str] = []
+    capabilities: List[str] = []
+    reference: Optional[str] = None
+
+    if ok:
+        if verified_fields is None:
+            raise ValueError(
+                "ok=True requires the explicit verified_fields this evidence proves; "
+                "a broad context promotion is not allowed."
+            )
+        requested = [str(f).strip() for f in verified_fields if str(f).strip()]
+        if not requested:
+            raise ValueError("ok=True requires at least one explicitly verified field.")
+        allowed = set(context_fields(provider_name, context))
+        unsupported = sorted(set(requested) - allowed)
+        if unsupported:
+            raise ValueError(
+                f"{provider_name}/{context} does not declare verified fields "
+                f"{unsupported}; mapping says {sorted(allowed)}."
+            )
+        fields = sorted(set(requested))
+        capabilities = sorted(
+            {
+                str(c).strip()
+                for c in (verified_capabilities or [])
+                if str(c).strip()
+            }
+        )
+        detail_declared = entry.get("capability_detail") or {}
+        unknown_caps = sorted(set(capabilities) - set(detail_declared))
+        if unknown_caps:
+            raise ValueError(
+                f"{provider_name} declares no capability detail {unknown_caps}."
+            )
+        for capability in capabilities:
+            routes = _DETAIL_ROUTES.get(capability)
+            if routes is not None and not any(
+                route_context == context for route_context, _ in routes
+            ):
+                raise ValueError(
+                    f"capability {capability!r} has no route in context {context!r}."
+                )
+        reference = _validate_evidence(provider_name, context, evidence)
+
     stamp = observed_at or _dt.datetime.now(_dt.timezone.utc).isoformat()
     if ok:
+        assert reference is not None  # narrowed by validation above
         entry["capabilities"][context] = VERIFIED
-        # Restore exactly the granular capabilities this context routes. An
-        # unrelated success (for example discovery) must not reopen live
-        # statistics or an event timeline, which have no live route at all.
         detail = entry.get("capability_detail")
         if detail:
-            routed = (entry.get("context_fields") or {}).get(context, [])
-            for routed_field in routed:
-                for capability in detail_capabilities(context, routed_field):
+            # Promote exactly the capabilities that own the validated fields.
+            for verified_field in fields:
+                for capability in detail_capabilities(context, verified_field):
                     if capability in detail:
                         detail[capability] = VERIFIED
+            for capability in capabilities:
+                if capability in detail:
+                    detail[capability] = VERIFIED
         entry["health"] = "healthy"
         entry["last_success_at"] = stamp
         entry["last_failure_category"] = None
+        entry["verification_evidence"] = reference
     else:
         category = failure_category or "unknown"
         if category in PERMANENT_ACCESS_FAILURES:
@@ -539,8 +677,28 @@ def record_capability_verification(
             entry["health"] = "failing"
         entry["last_failure_at"] = stamp
         entry["last_failure_category"] = category
-    if evidence is not None:
-        entry["verification_evidence"] = str(evidence)
+        if evidence is not None:
+            entry["verification_evidence"] = str(evidence)
+
+    if persist_audit:
+        # Imported lazily so the registry keeps no storage dependency at import
+        # time and can be used by pure diagnostic tools.
+        import capability_audit
+
+        event = capability_audit.record_verification_event(
+            provider_name,
+            context,
+            ok=ok,
+            verified_fields=fields,
+            verified_capabilities=capabilities,
+            evidence=evidence,
+            evidence_source=evidence_source,
+            observed_at=observed_at,
+            failure_category=None if ok else (failure_category or "unknown"),
+            actor=actor,
+        )
+        entry["verification_audit_event_id"] = event["event_id"]
+        entry["verification_audit_persisted"] = bool(event.get("persisted"))
     return entry
 
 
@@ -549,11 +707,15 @@ def reset_capability_state() -> None:
     for name, capabilities in _DECLARED_CAPABILITIES.items():
         entry = PROVIDERS[name]
         entry["capabilities"] = dict(capabilities)
+        if entry.get("capability_detail") is not None:
+            entry["capability_detail"] = dict(_DECLARED_DETAIL.get(name) or {})
         entry["health"] = "unknown"
         entry["last_success_at"] = None
         entry["last_failure_at"] = None
         entry["last_failure_category"] = None
         entry.pop("verification_evidence", None)
+        entry.pop("verification_audit_event_id", None)
+        entry.pop("verification_audit_persisted", None)
 
 
 def get_provider(name: str) -> Optional[Dict[str, Any]]:
