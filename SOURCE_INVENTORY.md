@@ -35,7 +35,7 @@ are separate rows.
 |---|---|---|---|---|---|---|---|---|
 | `api_football` | football | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | `API_FOOTBALL_KEY` |
 | `espn_soccer` | football | VERIFIED | UNVERIFIED | PARTIALLY_VERIFIED | VERIFIED | UNVERIFIED | VERIFIED | none |
-| `fotmob` | football | VERIFIED | UNVERIFIED | VERIFIED | VERIFIED | UNVERIFIED | VERIFIED | none |
+| `fotmob` | football | UNAVAILABLE (HTTP 401) | UNAVAILABLE (HTTP 401) | UNAVAILABLE (HTTP 401) | UNAVAILABLE (HTTP 401) | UNAVAILABLE | UNAVAILABLE (HTTP 401) | none |
 | `football_data_csv` (football-data.co.uk) | football | HISTORICAL_ONLY | VERIFIED | PARTIALLY_VERIFIED | HISTORICAL_ONLY | HISTORICAL_ONLY | HISTORICAL_ONLY | none |
 | `openfootball` (JSON + TXT) | football | HISTORICAL_ONLY | VERIFIED | UNAVAILABLE | HISTORICAL_ONLY | HISTORICAL_ONLY | HISTORICAL_ONLY | none |
 | `openligadb` | football (Bundesliga) | HISTORICAL_ONLY | VERIFIED | UNAVAILABLE | HISTORICAL_ONLY | HISTORICAL_ONLY | HISTORICAL_ONLY | none |
@@ -95,9 +95,16 @@ claimed.
 
 ## FotMob (`fotmob`)
 
+- **Current status (2026-12-02):** all capabilities are `unavailable` in
+  `provider_registry`. Unauthenticated `/matches`, `/matchDetails` and `/teams`
+  requests return **HTTP 401** with an empty body (the older `/api/matches` path
+  returns 404), so no FotMob route is active and none is selected as an ordinary
+  fallback. Access controls are never bypassed. A capability returns only when a
+  successful, independently verified response is recorded through
+  `provider_registry.record_capability_verification()`.
 - **Sport:** football. **Base URL:** `https://www.fotmob.com/api/data`
 - **Endpoints:** `/matches?date=YYYYMMDD`, `/matchDetails?matchId={id}`.
-- **Auth:** none. **Coverage:** broad; the day listing contained 149
+- **Auth:** none (currently access-restricted: HTTP 401). **Coverage:** broad; the day listing contained 149
   competitions. Competition identity is gated by both name **and** listing
   country code (`ccode`) so a same-name league from another country cannot be
   accepted.

@@ -105,8 +105,9 @@ jobs:
             exit 1
           fi
 
-          # Football and basketball acquisition is keyless (ESPN Soccer, FotMob,
-          # ESPN NBA), so no retired provider's API key is a worker requirement.
+          # Football and basketball acquisition is keyless (ESPN Soccer and ESPN
+          # NBA; FotMob is currently unavailable with HTTP 401), so no retired
+          # provider's API key is a worker requirement.
           echo "Required credentials are present."
 
           # ---------------------------------------------------------------

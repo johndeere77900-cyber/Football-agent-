@@ -1310,28 +1310,13 @@ def _retired_provider_opt_in() -> bool:
 
     API-Football, football-data.org and API-Basketball are retired from active
     acquisition, so historical sync must never reach them by default. The opt-in
-    is a local reproduction switch: in a production environment it is ignored, so
-    a stray environment variable cannot reactivate the API-Basketball fallback.
+    is a local reproduction switch shared with ``main.py`` and ``data_resolver.py``:
+    in a production environment it is ignored, so a stray environment variable
+    cannot reactivate the API-Basketball pagination fallback.
     """
-    if os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER", "").strip().lower() not in (
-        "1",
-        "true",
-        "yes",
-    ):
-        return False
-    env = (getattr(config, "ENVIRONMENT", "") or os.environ.get("ENVIRONMENT", "")).lower()
-    require_neon = getattr(config, "REQUIRE_NEON", False) or os.environ.get(
-        "REQUIRE_NEON", ""
-    ).lower() in ("1", "true", "yes")
-    if env == "production" or require_neon:
-        print(
-            "WARNING: ENABLE_RETIRED_PROVIDER_RESOLVER is ignored in a production "
-            "environment; the retired provider fallback stays closed.",
-            file=sys.stderr,
-            flush=True,
-        )
-        return False
-    return True
+    import provider_retirement
+
+    return provider_retirement.retired_provider_opt_in()
 
 
 def _print_sync_report(report: dict) -> None:

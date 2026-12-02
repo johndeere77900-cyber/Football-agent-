@@ -334,6 +334,212 @@ def test_league_average_never_reaches_the_retired_standings_route(monkeypatch):
     assert main.get_league_avg_goals(39, 2026) == config.LEAGUE_AVG_GOALS[39]
 
 
+# ------------------------------------------------- production opt-in consistency
+
+def _reset_production_indicators(monkeypatch):
+    import provider_retirement
+
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("REQUIRE_NEON", raising=False)
+    monkeypatch.setattr(config, "ENVIRONMENT", "development", raising=False)
+    monkeypatch.setattr(config, "REQUIRE_NEON", False, raising=False)
+    provider_retirement.reset_warning_state()
+
+
+def _all_gates():
+    import historical_sync
+    import main
+    from data_resolver import DataResolver
+
+    return (
+        main._retired_provider_opt_in_enabled(),
+        DataResolver()._retired_route_opt_in_enabled(),
+        historical_sync._retired_provider_opt_in(),
+    )
+
+
+def test_retired_opt_in_is_local_only_and_identical_across_all_three_gates(monkeypatch):
+    # An explicit local reproduction run is the only place the switch works.
+    _reset_production_indicators(monkeypatch)
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    assert _all_gates() == (True, True, True)
+
+    # ENVIRONMENT=production alone is enough to refuse it.
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(config, "ENVIRONMENT", "production", raising=False)
+    assert _all_gates() == (False, False, False)
+
+    # The config value alone is enough as well.
+    _reset_production_indicators(monkeypatch)
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    monkeypatch.setattr(config, "ENVIRONMENT", "production", raising=False)
+    assert _all_gates() == (False, False, False)
+
+    # REQUIRE_NEON alone (the production database indicator) refuses it too.
+    _reset_production_indicators(monkeypatch)
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    monkeypatch.setenv("REQUIRE_NEON", "true")
+    assert _all_gates() == (False, False, False)
+
+    _reset_production_indicators(monkeypatch)
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    monkeypatch.setattr(config, "REQUIRE_NEON", True, raising=False)
+    assert _all_gates() == (False, False, False)
+
+
+def test_production_cannot_reach_a_retired_provider_through_predict_fixture(monkeypatch):
+    import main
+    import team_identity
+
+    _reset_production_indicators(monkeypatch)
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(config, "ENVIRONMENT", "production", raising=False)
+
+    from data_resolver import DataResolver
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("production reached a retired resolver route")
+
+    monkeypatch.setattr(DataResolver, "get_team_statistics", _forbidden)
+    monkeypatch.setattr(main.storage, "get_team_historical_fixtures", lambda *a, **k: [])
+    monkeypatch.setattr(main.storage, "get_historical_fixtures", lambda *a, **k: [])
+    monkeypatch.setattr(team_identity, "resolve_canonical_team_id", lambda *a, **k: "football_team_39_x")
+
+    fixture = {
+        "fixture": {"id": 1, "date": "2026-12-02T18:00:00Z", "status": {"short": "NS"}},
+        "league": {"id": 39, "season": 2026, "name": "Premier League"},
+        "teams": {"home": {"id": "h", "name": "Arsenal"}, "away": {"id": "a", "name": "Chelsea"}},
+        "provider_provenance": {"provider": "api_football"},
+    }
+    result = main.predict_fixture(fixture, 1.4)
+
+    assert result["insufficient_data"] is True
+    assert result["failure_stage"] == "provider_retired"
+    # The fixture's own provider is still recorded as provenance; it simply was
+    # never executed as an acquisition channel.
+    assert result["provenance"]["provider"] == "api_football"
+
+
+def test_telegram_prediction_path_never_reaches_a_retired_route(monkeypatch):
+    import live_lifecycle
+    import telegram_bot
+
+    _reset_production_indicators(monkeypatch)
+    monkeypatch.setenv("ENABLE_RETIRED_PROVIDER_RESOLVER", "1")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(config, "ENVIRONMENT", "production", raising=False)
+
+    from data_resolver import DataResolver
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("Telegram prediction reached a retired resolver route")
+
+    for name in (
+        "get_fixtures_for_date",
+        "get_standings",
+        "get_team_statistics",
+        "get_team_recent_matches",
+        "get_head_to_head",
+        "get_enriched_fixtures",
+    ):
+        monkeypatch.setattr(DataResolver, name, _forbidden)
+
+    monkeypatch.setattr(
+        live_lifecycle, "discover", lambda *a, **k: {"discovered": 0, "provider_counts": {}}
+    )
+    monkeypatch.setattr(
+        live_lifecycle, "prematch", lambda *a, **k: {"processed": 0, "snapshots_saved": 0}
+    )
+    monkeypatch.setattr(live_lifecycle, "list_tracked", lambda *a, **k: [])
+    monkeypatch.setattr(live_lifecycle, "diagnostics", lambda *a, **k: {})
+
+    message = telegram_bot.handle_predict_op(
+        {"sport": "football", "date": "2026-12-02", "date_label": "today", "quantity": 1}
+    )
+    assert "No football predictions could be produced" in message
+
+
+def test_permanent_401_provider_is_not_routed_until_reverified():
+    provider_registry.reset_capability_state()
+    try:
+        entry = provider_registry.get_provider("fotmob")
+        assert entry["capabilities"]["discovery"] == provider_registry.UNAVAILABLE
+        assert not provider_registry.supports("fotmob", "discovery", "fixtures", 39)
+        assert "fotmob" not in [
+            e["provider"]
+            for e in provider_registry.route_field("football", "fixtures", "discovery", 39)
+        ]
+
+        # Discovery does not even call the adapter for an unavailable capability.
+        calls = []
+
+        def _loader(*args, **kwargs):
+            calls.append(args)
+            return []
+
+        outcome = fixture_merger.discover(
+            "football", "2026-12-02", [39], adapters={"fotmob": _loader}
+        )
+        assert calls == []
+        assert outcome["attempts"][0]["outcome"] == "not_eligible"
+
+        # A permanent access failure blocks a provider even if a stale declaration
+        # still says verified, and it is never routed as an ordinary fallback.
+        entry["capabilities"]["discovery"] = provider_registry.VERIFIED
+        provider_registry.record_health("fotmob", ok=False, failure_category="http_401")
+        assert not provider_registry.supports("fotmob", "discovery", "fixtures", 39)
+        assert "fotmob" not in [
+            e["provider"]
+            for e in provider_registry.route_field("football", "fixtures", "discovery", 39)
+        ]
+
+        # Only a successful, independently verified response restores the
+        # capability; a further 401 closes it again.
+        provider_registry.record_capability_verification(
+            "fotmob", "discovery", ok=True, evidence="independent probe: HTTP 200"
+        )
+        assert provider_registry.supports("fotmob", "discovery", "fixtures", 39)
+        assert "fotmob" in [
+            e["provider"]
+            for e in provider_registry.route_field("football", "fixtures", "discovery", 39)
+        ]
+
+        provider_registry.record_capability_verification(
+            "fotmob", "discovery", ok=False, failure_category="http_401", evidence="probe: HTTP 401"
+        )
+        assert entry["capabilities"]["discovery"] == provider_registry.UNAVAILABLE
+        assert not provider_registry.supports("fotmob", "discovery", "fixtures", 39)
+    finally:
+        provider_registry.reset_capability_state()
+
+
+def test_missing_fotmob_statistics_are_never_coerced_to_zero(monkeypatch):
+    # Missing xG/possession stays missing and keeps provenance; nothing is filled
+    # in for a provider whose endpoint is access-restricted.
+    import main
+    import live_providers
+
+    provider_registry.reset_capability_state()
+    monkeypatch.setattr(
+        live_providers,
+        "fotmob_team_matches",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("access-restricted FotMob endpoint must not be queried")
+        ),
+    )
+    bundle = main._provider_prematch_features(
+        "fotmob",
+        {"id": 39, "season": 2026},
+        {"id": 11, "name": "Arsenal"},
+        {"id": 12, "name": "Chelsea"},
+        "2026-12-02T18:00:00Z",
+    )
+    assert "reason" in bundle
+    assert bundle["failure_stage"] == "provider_not_verified"
+    assert "home_feature" not in bundle
+
+
 def test_workflows_require_no_retired_provider_credentials():
     from pathlib import Path
 

@@ -24,6 +24,9 @@ What remains here:
   contact a retired provider is guarded by
   ``_require_retired_route_opt_in()``, which fails closed and refuses to run in
   a production environment even when ``ENABLE_RETIRED_PROVIDER_RESOLVER`` is set.
+  That production gate is shared with ``main.py`` and ``historical_sync.py`` via
+  ``provider_retirement.retired_provider_opt_in()``, so no caller can be weaker
+  than the resolver itself.
 
 Result Status Codes below describe the legacy two-route implementation only; a
 current run never produces them because those routes raise first:
@@ -2525,8 +2528,11 @@ class DataResolver:
 
     # API-Football and football-data.org are retired from the active bot. The
     # resolver remains only for explicitly opted-in legacy/historical runs, so it
-    # can never become a hidden fallback for autonomous acquisition.
-    LEGACY_OPT_IN_ENV = "ENABLE_RETIRED_PROVIDER_RESOLVER"
+    # can never become a hidden fallback for autonomous acquisition. The gate is
+    # shared with main.py and historical_sync.py so it cannot drift.
+    import provider_retirement as _provider_retirement
+
+    LEGACY_OPT_IN_ENV = _provider_retirement.OPT_IN_ENV
     _production_opt_in_warned = False
 
     def __init__(self, force_fallback=False):
@@ -2541,39 +2547,16 @@ class DataResolver:
     @staticmethod
     def _production_environment():
         """True when this process is a production run (or requires Neon)."""
-        import os
+        import provider_retirement
 
-        env = (getattr(config, "ENVIRONMENT", "") or os.environ.get("ENVIRONMENT", "")).lower()
-        require_neon = getattr(config, "REQUIRE_NEON", False) or os.environ.get(
-            "REQUIRE_NEON", ""
-        ).lower() in ("1", "true", "yes")
-        return env == "production" or require_neon
+        return provider_retirement.production_environment()
 
     def _retired_route_opt_in_enabled(self):
-        import os
-        import sys
+        # One shared gate: local reproduction only, refused in production even
+        # when only ENVIRONMENT=production or only REQUIRE_NEON is present.
+        import provider_retirement
 
-        opted_in = os.environ.get(self.LEGACY_OPT_IN_ENV, "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        )
-        if not opted_in:
-            return False
-        if self._production_environment():
-            # The opt-in is a local reproduction switch, never a production
-            # configuration. A stray environment variable must not reactivate a
-            # retired provider on a scheduled, historical or autonomous run.
-            if not DataResolver._production_opt_in_warned:
-                DataResolver._production_opt_in_warned = True
-                print(
-                    f"WARNING: {self.LEGACY_OPT_IN_ENV} is ignored in a production "
-                    "environment; retired provider routes stay closed.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            return False
-        return True
+        return provider_retirement.retired_provider_opt_in()
 
     def _require_retired_route_opt_in(self, operation):
         """Refuse a retired provider route unless a legacy run opted in."""

@@ -36,6 +36,13 @@ UNVERIFIED = "unverified"
 UNAVAILABLE = "unavailable"
 HISTORICAL_ONLY = "historical_only"
 
+# A permanent authentication/access failure blocks a provider outright: it is
+# not a transient outage to demote behind a healthy fallback, because retrying
+# an access-controlled endpoint on every cycle is pointless and abusive.
+PERMANENT_ACCESS_FAILURES = frozenset(
+    {"http_401", "http_403", "expired_credentials", "access_denied"}
+)
+
 # Maximum age (minutes) of an observation for a field, by lifecycle context.
 # A live score/status must be much fresher than pre-match statistics.
 FRESHNESS_LIMITS_MINUTES = {
@@ -146,13 +153,16 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "matches_by_date": "/matches?date={YYYYMMDD}",
             "match_details": "/matchDetails?matchId={match_id}",
         },
+        # Evidence (2026-12-02): every operational endpoint below returned HTTP
+        # 401 with an empty body for an unauthenticated request, and the older
+        # /api/matches path returned 404. The site root still answers 200, so
+        # this is endpoint access control, not a network or DNS failure. No
+        # header, token or signing scheme is fabricated to work around it.
         capabilities={
-            "discovery": VERIFIED,
-            "prematch": VERIFIED,
-            "live": UNVERIFIED,
-            # live_providers.fotmob_fixture() reads status and score from the same
-            # day listing that supplies discovery.
-            "final_result": VERIFIED,
+            "discovery": UNAVAILABLE,
+            "prematch": UNAVAILABLE,
+            "live": UNAVAILABLE,
+            "final_result": UNAVAILABLE,
         },
         fields=["fixtures", "status", "score", "statistics"],
         auth_env=None,
@@ -162,9 +172,13 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         provenance="fotmob",
         freshness_minutes=60,
         limitations=[
+            "Unavailable since 2026-12-01: /api/data/matches, /api/data/matchDetails and",
+            "/api/data/teams returned HTTP 401 to unauthenticated requests; access",
+            "controls are never bypassed, so no FotMob capability is currently routable.",
             "Supplies possession, xG, shots, shots on target, corners and cards when present.",
             "Not every match or season supplies xG; absence is recorded, never inferred.",
-            "Final results are verified from the day listing status and score only.",
+            "A capability may be restored only after record_capability_verification()",
+            "records a successful, independently verified response.",
         ],
     ),
     # --------------------------------------------------------------- basketball
@@ -317,6 +331,67 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Capabilities exactly as declared at import, used by the controlled recovery
+# reset so a test or diagnostic cannot leave a provider promoted by accident.
+_DECLARED_CAPABILITIES: Dict[str, Dict[str, str]] = {
+    name: dict(entry["capabilities"]) for name, entry in PROVIDERS.items()
+}
+
+
+def record_capability_verification(
+    provider_name: str,
+    context: str,
+    *,
+    ok: bool,
+    failure_category: Optional[str] = None,
+    observed_at: Optional[str] = None,
+    evidence: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Controlled recovery path for a verified/unavailable capability.
+
+    A capability is never promoted on assumption. ``ok=True`` must mean a real,
+    independently verified response from that provider's endpoint; only then is
+    the capability set back to ``VERIFIED`` and the permanent-failure block
+    cleared. ``ok=False`` with a permanent access category marks the capability
+    ``UNAVAILABLE`` and blocks routing until such a success is recorded.
+    """
+    entry = get_provider(provider_name)
+    if entry is None:
+        return None
+    if context not in LIFECYCLE_CONTEXTS:
+        raise ValueError(f"unknown lifecycle context: {context}")
+    stamp = observed_at or _dt.datetime.now(_dt.timezone.utc).isoformat()
+    if ok:
+        entry["capabilities"][context] = VERIFIED
+        entry["health"] = "healthy"
+        entry["last_success_at"] = stamp
+        entry["last_failure_category"] = None
+    else:
+        category = failure_category or "unknown"
+        if category in PERMANENT_ACCESS_FAILURES:
+            entry["capabilities"][context] = UNAVAILABLE
+            entry["health"] = "blocked"
+        else:
+            entry["health"] = "failing"
+        entry["last_failure_at"] = stamp
+        entry["last_failure_category"] = category
+    if evidence is not None:
+        entry["verification_evidence"] = str(evidence)
+    return entry
+
+
+def reset_capability_state() -> None:
+    """Restore declared capability/health state (test and diagnostic helper)."""
+    for name, capabilities in _DECLARED_CAPABILITIES.items():
+        entry = PROVIDERS[name]
+        entry["capabilities"] = dict(capabilities)
+        entry["health"] = "unknown"
+        entry["last_success_at"] = None
+        entry["last_failure_at"] = None
+        entry["last_failure_category"] = None
+        entry.pop("verification_evidence", None)
+
+
 def get_provider(name: str) -> Optional[Dict[str, Any]]:
     """Return a provider entry by name."""
     if not isinstance(name, str):
@@ -346,6 +421,10 @@ def supports(
     if context not in LIFECYCLE_CONTEXTS:
         return False
     if entry["capabilities"].get(context) != VERIFIED:
+        return False
+    # A provider that answered with a permanent authentication/access failure is
+    # not an ordinary active provider again until a verified response restores it.
+    if entry.get("health") == "blocked":
         return False
     # A credentialed provider is only routable when its secret is present: an
     # adapter existing is not proof that the provider is operational.
@@ -384,9 +463,12 @@ def record_health(
         entry["last_success_at"] = stamp
         entry["last_failure_category"] = None
     else:
-        entry["health"] = "failing"
+        category = failure_category or "unknown"
+        # A permanent 401/403 blocks the provider instead of merely demoting it,
+        # so it is not retried as an ordinary fallback on every cycle.
+        entry["health"] = "blocked" if category in PERMANENT_ACCESS_FAILURES else "failing"
         entry["last_failure_at"] = stamp
-        entry["last_failure_category"] = failure_category or "unknown"
+        entry["last_failure_category"] = category
 
 
 def route_field(
@@ -401,13 +483,16 @@ def route_field(
 
     Only verified, competition-covered capabilities are returned. Providers
     marked failing are demoted behind healthy ones but remain available as
-    fallbacks; unavailable and historical-only providers are never returned
-    for a current observation.
+    fallbacks. A provider blocked by a permanent authentication/access failure
+    (HTTP 401/403) is never returned as an ordinary fallback; unavailable and
+    historical-only providers are never returned for a current observation.
     """
     skip = {str(a).lower() for a in (avoid or [])}
     eligible: List[Dict[str, Any]] = []
     for entry in list_providers(sport):
         if entry["provider"] in skip:
+            continue
+        if entry.get("health") == "blocked":
             continue
         if not supports(entry["provider"], context, field=field, league_id=league_id):
             continue

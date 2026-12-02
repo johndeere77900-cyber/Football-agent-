@@ -10,12 +10,14 @@ hidden fallback.
 | Sport | Provider | Discovery | Pre-match | Live | Final result | Credentials |
 | --- | --- | --- | --- | --- | --- | --- |
 | Football | `espn_soccer` (`site.api.espn.com`) | yes | yes | yes | yes | none |
-| Football | `fotmob` (`fotmob.com/api/data`) | yes | yes | no (unverified) | yes | none |
+| Football | `fotmob` (`fotmob.com/api/data`) | no (HTTP 401) | no (HTTP 401) | no | no (HTTP 401) | none |
 | Basketball | `espn_nba` (`site.api.espn.com`) | yes | yes | yes | yes | none |
 
 `provider_registry.PROVIDERS` is the authoritative capability table. Only
 entries whose capability is `verified` and whose competition is configured can be
-routed to. Both remaining providers are keyless, so no API secret is required for
+routed to. ESPN Soccer and ESPN NBA are the only routable providers while
+FotMob's endpoints return HTTP 401; FotMob is registered but every capability is
+`unavailable` (see §10). All three are keyless, so no API secret is required for
 discovery, pre-match features, live observation or result verification.
 
 ### Per-field preference (`fixture_merger`)
@@ -25,6 +27,11 @@ discovery, pre-match features, live observation or result verification.
 * xG — `fotmob` only
 * possession — `fotmob`, then `espn_soccer`
 * basketball (all fields) — `espn_nba`
+
+These are declared preferences, not an override of capability state. While
+FotMob is `unavailable`, routing resolves to `espn_soccer` alone and xG is
+reported missing; a provider whose health is `blocked` by a permanent HTTP
+401/403 is never returned by `route_field()`.
 
 Discovery queries **every** eligible provider for a day and merges per field with
 field-level provenance. It never averages observations, never overwrites a
@@ -79,11 +86,18 @@ resolver.get_standings(...)               # RuntimeError: retired provider
 
 The only switch that restores a retired route is
 `ENABLE_RETIRED_PROVIDER_RESOLVER=1`, and it is a **local reproduction switch
-only**: `_retired_route_opt_in_enabled()` returns `False` — with a stderr warning
-— whenever `ENVIRONMENT=production` or `REQUIRE_NEON` is set, so a stray
-environment variable on a scheduled, historical or autonomous run cannot
-reactivate a retired provider. `historical_sync._retired_provider_opt_in()`
-applies the same rule to the API-Basketball pagination block. **No workflow sets
+only**. The gate is implemented once, in `provider_retirement.py`:
+`main._retired_provider_opt_in_enabled()` (used by `predict_fixture` and the
+legacy CLI paths), `DataResolver._retired_route_opt_in_enabled()` and
+`historical_sync._retired_provider_opt_in()` (the API-Basketball pagination
+block) all delegate to `provider_retirement.retired_provider_opt_in()`, so the
+caller-level check can never drift from or be weaker than the resolver guard
+behind it. It returns `False` — with one stderr warning — whenever
+`ENVIRONMENT=production` or `REQUIRE_NEON` is truthy, including when only one of
+those indicators is present, so a stray environment variable on a scheduled,
+historical or autonomous run cannot reactivate a retired provider. A production
+`predict_fixture` therefore returns `failure_stage="provider_retired"` instead
+of entering the legacy branch, even when the switch is set. **No workflow sets
 the variable** (`daily.yml`, `historical.yml` and `backtest.yml` were cleaned in
 this change), so no manual, scheduled, historical or autonomous run can reach a
 retired provider by default. Running prediction with the flag unset yields an
@@ -328,6 +342,36 @@ the verified football source, and no xG/possession value is synthesised:
 writer merges additively and never coerces a missing cell to zero, and the live
 providers only merge fields FotMob actually returns.
 
+### Capability status and controlled recovery (2026-12-02)
+
+Re-verified with plain, unauthenticated requests before changing the registry:
+
+| Endpoint (the one each capability uses) | Result |
+| --- | --- |
+| `/api/data/matches?date=YYYYMMDD` (discovery, status, score, final result) | `401`, empty body |
+| `/api/data/matchDetails?matchId=5795531` (match statistics, xG, possession) | `401`, empty body |
+| `/api/data/teams?id=8463` (pre-match team history) | `401`, empty body |
+| `/api/matches?date=YYYYMMDD` (older path) | `404` |
+
+`provider_registry` now records all four FotMob capabilities as `unavailable`,
+with the evidence in its `known_limitations`. Consequences, in order:
+
+* `fixture_merger.discover()` reports `not_eligible` and never calls a FotMob
+  adapter, so a 401 is not retried on every cycle;
+* `route_field()` excludes the provider, and a permanent `http_401`/`http_403`
+  health observation marks it `blocked` even if a stale declaration still says
+  `verified`;
+* `main._provider_prematch_features()` fails closed with
+  `failure_stage="provider_not_verified"` for a legacy FotMob lifecycle row;
+* existing FotMob lifecycle rows, enrichment rows and field provenance are kept
+  read-only and unchanged; missing xG/possession stays missing.
+
+Recovery is controlled, not automatic: a capability returns to service only when
+`provider_registry.record_capability_verification(provider, context, ok=True, …)`
+is called after a successful, independently verified response. The same function
+with `ok=False` and an access-failure category marks the capability `unavailable`
+and blocks routing again.
+
 ## 11. Provider retirement completed (2026-12-01)
 
 API-Football, football-data.org API and API-Basketball are no longer operational
@@ -411,10 +455,12 @@ safe, and nothing in the repository prints it.
 
 `provider_health` records the failure (`authentication_failure`, `http_401`) and
 `live_lifecycle` isolates the provider for the cycle, so football discovery and
-pre-match continue on `espn_soccer` alone. Practical impact: the FotMob second
-opinion, xG and possession fields are unavailable while the block lasts; the
-fixture list, kickoff times, results and pre-match predictions are unaffected
-because ESPN supplies them.
+pre-match continue on `espn_soccer` alone. Since the 2026-12-02 capability
+correction the registry also marks the provider `unavailable`/`blocked`, so it is
+not selected as an ordinary fallback at all until a verified response restores
+it. Practical impact: the FotMob second opinion, xG and possession fields are
+unavailable while the block lasts; the fixture list, kickoff times, results and
+pre-match predictions are unaffected because ESPN supplies them.
 
 ## 12. Credential incident investigation (2026-12-01)
 

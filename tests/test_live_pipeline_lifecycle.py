@@ -266,9 +266,15 @@ def test_registry_only_advertises_wired_capabilities():
     assert provider_registry.supports("espn_soccer", "final_result", "score", 39)
     assert provider_registry.supports("espn_soccer", "live", "score", 39)
 
-    assert provider_registry.supports("fotmob", "discovery", "fixtures", 39)
-    assert provider_registry.supports("fotmob", "final_result", "score", 39)
-    assert not provider_registry.supports("fotmob", "live", "score", 39)
+    # FotMob's public endpoints answer HTTP 401 (verified 2026-12-02), so no
+    # FotMob capability is advertised as verified or routable.
+    for context in ("discovery", "prematch", "live", "final_result"):
+        assert not provider_registry.supports("fotmob", context, "fixtures", 39)
+        assert not provider_registry.supports("fotmob", context, "score", 39)
+        assert (
+            provider_registry.get_provider("fotmob")["capabilities"][context]
+            == provider_registry.UNAVAILABLE
+        )
 
     # ESPN NBA is wired for discovery, pre-match data, live scoreboard polling
     # and final results.
@@ -324,7 +330,21 @@ def test_provider_native_ids_are_namespaced(monkeypatch):
     assert second["canonical_fixture_key"] == "fotmob:777"
 
 
-def test_discovery_queries_every_eligible_provider_and_merges(monkeypatch):
+@pytest.fixture
+def restored_fotmob_discovery():
+    """Simulate an independently verified FotMob response for this test only."""
+    provider_registry.record_capability_verification(
+        "fotmob", "discovery", ok=True, evidence="pytest: simulated verified response"
+    )
+    try:
+        yield
+    finally:
+        provider_registry.reset_capability_state()
+
+
+def test_discovery_queries_every_eligible_provider_and_merges(
+    monkeypatch, restored_fotmob_discovery
+):
     fallback = {
         "fixture": {"id": 6112357, "date": _iso(5), "status": {"short": "NS"}},
         "league": {"id": 39, "season": 2026, "name": "Premier League"},

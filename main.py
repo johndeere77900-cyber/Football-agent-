@@ -818,10 +818,24 @@ def _provider_prematch_features(provider_name, league, home_team, away_team, fix
     same provider-native team id.
     """
     import live_providers
+    import provider_registry
     from data_resolver import validate_team_stats_sufficiency
 
     league_id = league.get("id")
     season = league.get("season")
+    # A fixture can carry a provider whose capability is not currently verified
+    # (for example a legacy FotMob row after the endpoint returned HTTP 401).
+    # Fail closed here instead of querying an access-restricted endpoint again.
+    if not provider_registry.supports(
+        provider_name, "prematch", "statistics", league_id=league_id
+    ):
+        return {
+            "reason": (
+                f"{provider_name} is not a verified pre-match statistics provider "
+                "right now; no feature was substituted."
+            ),
+            "failure_stage": "provider_not_verified",
+        }
     home_history = _provider_team_history(provider_name, league_id, season, home_team["id"], fixture_date)
     away_history = _provider_team_history(provider_name, league_id, season, away_team["id"], fixture_date)
 
@@ -1216,19 +1230,19 @@ def _insufficient_prediction(
 
 
 def _retired_provider_opt_in_enabled():
-    """True only for an explicitly authorized legacy/historical run.
+    """True only for an explicitly authorized, non-production legacy run.
 
     API-Football, football-data.org and API-Basketball are retired from active
     acquisition. The retired resolver and the legacy API-Basketball CLI paths
     stay reachable behind this single opt-in so historical work is preserved,
     but no default environment, scheduled workflow or Telegram operation can
-    reach them.
+    reach them. The production refusal is shared with ``data_resolver`` and
+    ``historical_sync`` so this caller-level gate can never be weaker than the
+    resolver guard behind it.
     """
-    return os.environ.get("ENABLE_RETIRED_PROVIDER_RESOLVER", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    import provider_retirement
+
+    return provider_retirement.retired_provider_opt_in()
 
 
 def _load_active_calibrator(sport, league_id=None, season=None, cutoff_timestamp=None):
@@ -2032,9 +2046,9 @@ def run_daily(
     """Generate and persist football pre-match predictions for a local date.
 
     Acquisition runs exclusively on the keyless lifecycle providers (ESPN
-    Soccer and, when verified, FotMob). API-Football and football-data.org are
-    retired, so this entry point never reaches a retired resolver route and
-    never needs a retired credential.
+    Soccer, and FotMob only while its capability is verified). API-Football and
+    football-data.org are retired, so this entry point never reaches a retired
+    resolver route and never needs a retired credential.
     """
     validate_date_string(date_str)
     validate_positive_int(limit, "limit")
@@ -2291,8 +2305,8 @@ def run_backtest_command(
 _RETIRED_DIAGNOSTIC_MESSAGE = (
     "This command inspects capabilities of the retired providers "
     "(API-Football, football-data.org API, API-Basketball). Active acquisition "
-    "runs on ESPN Soccer/FotMob and ESPN NBA; use `--provider-health` to "
-    "inspect the current provider registry."
+    "runs on ESPN Soccer and ESPN NBA (FotMob is currently unavailable); use "
+    "`--provider-health` to inspect the current provider registry."
 )
 
 
