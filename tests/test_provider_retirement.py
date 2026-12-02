@@ -460,6 +460,23 @@ def test_telegram_prediction_path_never_reaches_a_retired_route(monkeypatch):
     assert "No football predictions could be produced" in message
 
 
+def test_partially_verified_capability_is_never_routed():
+    # PARTIALLY_VERIFIED records implemented-but-not-demonstrated work; it is
+    # never a routing credential, even for a field that is otherwise verified.
+    provider_registry.reset_capability_state()
+    entry = provider_registry.get_provider("espn_soccer")
+    try:
+        entry["capabilities"]["live"] = provider_registry.PARTIALLY_VERIFIED
+        assert not provider_registry.supports("espn_soccer", "live", "score", 39)
+        assert "espn_soccer" not in [
+            e["provider"]
+            for e in provider_registry.route_field("football", "score", "live", 39)
+        ]
+    finally:
+        provider_registry.reset_capability_state()
+    assert provider_registry.supports("espn_soccer", "live", "score", 39)
+
+
 def test_permanent_401_provider_is_not_routed_until_reverified():
     provider_registry.reset_capability_state()
     try:

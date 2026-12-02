@@ -285,6 +285,55 @@ def test_registry_only_advertises_wired_capabilities():
     assert not provider_registry.supports("football_data_csv", "final_result", "score", 39)
 
 
+def test_live_routes_expose_only_verified_scoreboard_fields():
+    """A verified live scoreboard must not drag unimplemented feeds with it."""
+    # ESPN Soccer live is a scoreboard observation: status, score and clock.
+    assert provider_registry.supports("espn_soccer", "live", "score", 39)
+    assert provider_registry.supports("espn_soccer", "live", "status", 39)
+    assert provider_registry.supports("espn_soccer", "live", "clock", 39)
+    for field in ("statistics", "events", "fixtures"):
+        assert not provider_registry.supports("espn_soccer", "live", field, 39)
+    assert provider_registry.context_fields("espn_soccer", "live") == [
+        "clock", "score", "status",
+    ]
+    assert "espn_soccer" not in [
+        e["provider"]
+        for e in provider_registry.route_field("football", "statistics", "live", 39)
+    ]
+    assert "espn_soccer" not in [
+        e["provider"]
+        for e in provider_registry.route_field("football", "events", "live", 39)
+    ]
+
+    # Detailed live statistics and an event timeline are not implemented in the
+    # live route, so they are never advertised as verified acquisition.
+    detail = provider_registry.get_provider("espn_soccer")["capability_detail"]
+    assert detail["live_scoreboard_score"] == provider_registry.VERIFIED
+    assert detail["live_clock_and_period"] == provider_registry.VERIFIED
+    assert detail["live_detailed_statistics"] == provider_registry.UNVERIFIED
+    assert detail["live_event_timeline"] == provider_registry.UNVERIFIED
+
+    # ESPN NBA live is quarter/clock/score from the scoreboard only.
+    assert provider_registry.context_fields("espn_nba", "live") == [
+        "clock", "score", "status",
+    ]
+    assert provider_registry.supports("espn_nba", "live", "clock", 12)
+    for field in ("statistics", "events", "fixtures"):
+        assert not provider_registry.supports("espn_nba", "live", field, 12)
+    assert "espn_nba" not in [
+        e["provider"]
+        for e in provider_registry.route_field("basketball", "statistics", "live", 12)
+    ]
+    nba_detail = provider_registry.get_provider("espn_nba")["capability_detail"]
+    assert nba_detail["live_detailed_statistics"] == provider_registry.UNVERIFIED
+    assert nba_detail["live_event_timeline"] == provider_registry.UNVERIFIED
+
+    # Pre-match statistics and final-result score routes are unaffected.
+    assert provider_registry.supports("espn_nba", "prematch", "statistics", 12)
+    assert provider_registry.supports("espn_soccer", "final_result", "score", 39)
+    assert provider_registry.supports("espn_soccer", "prematch", "statistics", 39)
+
+
 def test_final_result_never_borrows_another_providers_identity(monkeypatch):
     _seed(
         lifecycle_id="football:football_data_csv:9004",

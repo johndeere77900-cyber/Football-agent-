@@ -9,9 +9,9 @@ hidden fallback.
 
 | Sport | Provider | Discovery | Pre-match | Live | Final result | Credentials |
 | --- | --- | --- | --- | --- | --- | --- |
-| Football | `espn_soccer` (`site.api.espn.com`) | yes | yes | yes | yes | none |
+| Football | `espn_soccer` (`site.api.espn.com`) | yes | yes | yes (scoreboard only) | yes | none |
 | Football | `fotmob` (`fotmob.com/api/data`) | no (HTTP 401) | no (HTTP 401) | no | no (HTTP 401) | none |
-| Basketball | `espn_nba` (`site.api.espn.com`) | yes | yes | yes | yes | none |
+| Basketball | `espn_nba` (`site.api.espn.com`) | yes | yes | yes (scoreboard only) | yes | none |
 
 `provider_registry.PROVIDERS` is the authoritative capability table. Only
 entries whose capability is `verified` and whose competition is configured can be
@@ -37,6 +37,43 @@ Discovery queries **every** eligible provider for a day and merges per field wit
 field-level provenance. It never averages observations, never overwrites a
 higher-ranked observation with a lower-ranked one, and records conflicts instead
 of resolving them silently.
+
+### Live capability granularity (2026-12-02)
+
+"Live" is not one capability. The registry records a routable lifecycle context
+plus the exact fields verified for it, and a separate acquisition-level
+`capability_detail`; `SOURCE_INVENTORY.md` reproduces the full matrix.
+
+| Capability | ESPN Soccer | ESPN NBA | FotMob |
+| --- | --- | --- | --- |
+| Live scoreboard observation (status, score, clock/period) | VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE (401) |
+| Repeated live polling with freshness enforcement | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE |
+| Event timeline acquisition | UNVERIFIED | UNVERIFIED | UNAVAILABLE |
+| Detailed in-play team/player statistics | UNVERIFIED | UNVERIFIED | UNAVAILABLE |
+| Live prediction input construction | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE |
+| Immutable LIVE snapshot persistence | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE |
+
+`provider_registry.context_fields` makes this enforceable rather than narrative:
+the live route for both ESPN providers is exactly `status`, `score` and `clock`,
+so `route_field(..., "statistics", "live")` and `route_field(..., "events",
+"live")` return no provider. `PARTIALLY_VERIFIED` is never routable.
+
+A scoreboard observation is therefore **not** a claim of a complete in-play
+feed, and it is not a claim of a live prediction. `live_lifecycle.monitor()`
+polls the tracked fixture id on the scoreboard, rejects a stale or clockless
+payload, records the observation and freshness, and `_inplay_snapshot()` creates
+a separate immutable `LIVE` snapshot whose base expected goals come from stored
+pre-match history conditioned on the observed clock, status and score. Missing
+statistics are recorded as missing; none are synthesised.
+
+Evidence limits from the 2026-12-02 audit: one genuinely in-play ESPN soccer
+event (unconfigured Bolivian league) was fetched and parsed correctly by the
+adapter (`1H`, elapsed 45, 0–0), but no configured-competition live fixture and
+no in-play NBA game were available, so no real repeated polling cycle or LIVE
+snapshot was demonstrated. ESPN's summary endpoint does publish an in-play
+boxscore for that event, yet the live path never requests it, so detailed live
+statistics remain `UNVERIFIED` and unroutable. FotMob stays `UNAVAILABLE` behind
+HTTP 401.
 
 ### Pre-match features
 
@@ -190,11 +227,19 @@ the table stays `DISCOVERED` by design (identity never fabricates a canonical id
 
 ## 7. Known gaps
 
-* FotMob has no verified live feed; a FotMob-only fixture is tracked and can be
-  graded from the day listing, but gets no in-play observations.
+* FotMob is access-restricted (HTTP 401), so every FotMob capability is
+  unavailable; its adapters and historical rows are retained, and a FotMob-only
+  lifecycle row gets no in-play observations until a verified response restores
+  a capability.
 * ESPN has no bulk live endpoint; live monitoring polls the tracked fixture id.
+* In-play football uses status, elapsed minute, period and score from the
+  scoreboard only — no in-play event timeline and no team statistics.
 * In-play basketball uses quarter, clock and score from the scoreboard only — no
   possession or live team statistics.
+* Repeated live polling and LIVE snapshot persistence were not demonstrated
+  against a suitable live fixture (no configured-competition football match and
+  no in-play NBA game during the 2026-12-02 audit); they are `PARTIALLY_VERIFIED`
+  at acquisition level and remain unit-tested, not fabricated.
 * A team that has never appeared in `team_identities` cannot become `TRACKED`
   until it is registered (by name resolution against existing identities, or by
   an explicit `team_identity.register_canonical_team_identity()` call).

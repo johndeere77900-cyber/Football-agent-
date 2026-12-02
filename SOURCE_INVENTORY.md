@@ -1,6 +1,6 @@
 # Data Source Inventory and Capability Evidence
 
-Last audited: 2026-11-27 (UTC). Branch: `feat/autonomous-live-prediction-learning`.
+Last audited: 2026-12-02 (UTC). Branch: `fix/provider-independent-acquisition`.
 
 This inventory records what each configured provider can actually do **in this
 repository**, not what its public documentation advertises. A capability is
@@ -34,7 +34,7 @@ are separate rows.
 | Provider | Sport | Discovery | Historical fixtures | Historical statistics | Pre-match features | Live in-play | Final result | Credential |
 |---|---|---|---|---|---|---|---|---|
 | `api_football` | football | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | `API_FOOTBALL_KEY` |
-| `espn_soccer` | football | VERIFIED | UNVERIFIED | PARTIALLY_VERIFIED | VERIFIED | UNVERIFIED | VERIFIED | none |
+| `espn_soccer` | football | VERIFIED | UNVERIFIED | PARTIALLY_VERIFIED | VERIFIED | VERIFIED (scoreboard: status, score, clock) | VERIFIED | none |
 | `fotmob` | football | UNAVAILABLE (HTTP 401) | UNAVAILABLE (HTTP 401) | UNAVAILABLE (HTTP 401) | UNAVAILABLE (HTTP 401) | UNAVAILABLE | UNAVAILABLE (HTTP 401) | none |
 | `football_data_csv` (football-data.co.uk) | football | HISTORICAL_ONLY | VERIFIED | PARTIALLY_VERIFIED | HISTORICAL_ONLY | HISTORICAL_ONLY | HISTORICAL_ONLY | none |
 | `openfootball` (JSON + TXT) | football | HISTORICAL_ONLY | VERIFIED | UNAVAILABLE | HISTORICAL_ONLY | HISTORICAL_ONLY | HISTORICAL_ONLY | none |
@@ -46,7 +46,7 @@ are separate rows.
 | `sofascore` (via SoccerData) | football | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | none (no adapter) |
 | `statsbomb_open` | football | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | licence |
 | `understat` | football | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | none |
-| `espn_nba` | basketball | VERIFIED | PARTIALLY_VERIFIED | VERIFIED | VERIFIED | UNVERIFIED | VERIFIED | none |
+| `espn_nba` | basketball | VERIFIED | PARTIALLY_VERIFIED | VERIFIED | VERIFIED | VERIFIED (scoreboard: status, score, period, clock) | VERIFIED | none |
 | `api_basketball` | basketball | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | `API_BASKETBALL_KEY` |
 | `basketball_reference` | basketball | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | permission |
 | `thesportsdb` | both | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | no adapter |
@@ -54,6 +54,64 @@ are separate rows.
 Configured football competitions: `[39, 140, 135, 78, 61, 2, 3, 5, 1, 4, 88, 94]`.
 Configured basketball competition: `[12]`. Coverage beyond these lists is not
 claimed.
+
+### Granular live capability matrix (2026-12-02)
+
+A live scoreboard response is **not** proof of a complete in-play feed. The
+matrix below separates what the repository actually acquires for each live
+capability. It is mirrored by `provider_registry.<provider>["capability_detail"]`
+and enforced by `provider_registry.context_fields`.
+
+| Live capability | ESPN Soccer | ESPN NBA | FotMob |
+|---|---|---|---|
+| Discovery and fixture identity | VERIFIED | VERIFIED | UNAVAILABLE (HTTP 401) |
+| Pre-match feature acquisition | VERIFIED | VERIFIED | UNAVAILABLE (HTTP 401) |
+| Live scoreboard status | VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE (HTTP 401) |
+| Live scoreboard score | VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE (HTTP 401) |
+| Live clock / period | VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE (HTTP 401) |
+| Repeated live polling with freshness enforcement | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE (HTTP 401) |
+| Event timeline acquisition | UNVERIFIED | UNVERIFIED | UNAVAILABLE (HTTP 401) |
+| Detailed in-play team/player statistics | UNVERIFIED | UNVERIFIED | UNAVAILABLE (HTTP 401) |
+| Live prediction input construction | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE (HTTP 401) |
+| Immutable LIVE snapshot persistence | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE (HTTP 401) |
+| Final-result verification | VERIFIED | VERIFIED | UNAVAILABLE (HTTP 401) |
+
+`VERIFIED` here means implemented, called, parsed from a real provider payload
+and exercised through its consumer where the runtime allowed it. `PARTIALLY_VERIFIED`
+means the path exists and is unit-tested but was not demonstrated end to end
+against a suitable live fixture; no value is invented to close the gap.
+`UNVERIFIED` means the repository does not consume that feed at all.
+`provider_registry` only routes `VERIFIED` capability fields: the live route
+for both ESPN providers is exactly `status`, `score` and `clock`, so
+`route_field(..., "statistics", "live")` and `route_field(..., "events", "live")`
+return neither provider.
+
+**Runtime evidence collected 2026-12-02T01:17Z (unauthenticated):**
+
+* ESPN Soccer `all` scoreboard → HTTP 200, 93 events, one genuinely in-play
+event: `401930044` (Bolivian league), `status.type.state="in"`,
+`status.period=1`, `displayClock="45'+1'"`, score 0–0. The adapter's own
+`_espn_event_to_fixture()` parsed it to `status.short="1H"`,
+`status.elapsed=45`, goals 0–0, parser `espn_soccer.live.v2`.
+* The in-play summary for that event → HTTP 200 and published an in-play
+`boxscore.teams[]` (possession, shots, shots on target, corners, cards) plus two
+commentary entries. The lifecycle **does not request** the summary endpoint
+during a live cycle, so those fields remain `UNVERIFIED` for live acquisition and
+are not routable. Observing provider coverage is not the same as implementing it.
+* ESPN NBA scoreboard `20261202` → HTTP 200, 11 events, all pre-game
+(`period=0`, `displayClock="0.0"`). No in-play NBA game existed during the audit
+window, so NBA live state is `PARTIALLY_VERIFIED`: the scoreboard schema carries
+period/clock/score and the mapping is unit-tested, but no live NBA cycle was
+observed.
+* No configured-competition live fixture was available at audit time, so
+repeated live polling, LIVE snapshot persistence and in-play prediction were not
+demonstrated against a real configured fixture. Existing unit tests cover those
+paths without fabricating provider data.
+
+A live scoreboard observation does not imply event/statistics acquisition, and
+neither implies a live prediction: `main.predict_fixture()` builds its base
+expected goals from stored pre-match history and `live_model` conditions that on
+the observed clock, status and score. Missing statistics stay missing.
 
 ---
 
@@ -89,9 +147,21 @@ claimed.
   (Tottenham 51.1% possession, 16 shots, 6 on target; Aston Villa 48.9%,
   12 shots). All-zero ESPN statistics are recorded as a provider coverage
   limitation, not as a parser failure.
-- **Gaps:** live clock/event polling is not implemented, so `live` stays
-  `UNVERIFIED`; xG is not supplied by this parser; undocumented endpoint
-  stability and permitted use remain a review item.
+- **Live scope (2026-12-02):** `live_lifecycle.monitor()` polls the tracked
+espn event id on the same scoreboard (`espn_soccer_fixture`), records status,
+score, elapsed minute and period, refuses a clockless payload, and enforces the
+15-minute live freshness limit. `_inplay_snapshot()` persists a separate
+immutable LIVE snapshot conditioned on the pre-match expected goals plus the
+current score/clock; the base expected goals still come from stored pre-match
+history. No in-play team statistics or event timeline is requested, and none is
+advertised (`context_fields["live"] == ["clock", "score", "status"]`).
+- **Gaps:** repeated live polling and LIVE snapshot persistence are
+`PARTIALLY_VERIFIED`: implemented and unit-tested, but no configured-competition
+live fixture was available during the audit, so no real polling cycle was
+demonstrated. Detailed live statistics and event timelines are `UNVERIFIED` (the
+summary endpoint publishes an in-play boxscore, but the live path never calls
+it). xG is not supplied by this parser; undocumented endpoint stability and
+permitted use remain a review item.
 
 ## FotMob (`fotmob`)
 
@@ -123,9 +193,11 @@ claimed.
   parsed to `home_xg=1.02`, `away_xg=0.63`, `home_possession=51.0`,
   `away_possession=49.0`, shots 13/6, shots on target 3/5, corners 1/5,
   cards 0/1.
-- **Gaps:** live polling not implemented (`live` `UNVERIFIED`); xG absent for
-  some competitions/seasons is recorded per field, never inferred; undocumented
-  endpoint terms/stability remain a review item.
+- **Gaps:** every capability is currently `UNAVAILABLE` because of the HTTP 401
+  access restriction, including live polling; the adapters, entity mappings and
+  historical rows are retained, and routing can return only through a verified
+  response. xG absent for some competitions/seasons is recorded per field, never
+  inferred; undocumented endpoint terms/stability remain a review item.
 
 ## API-Football (`api_football`)
 
@@ -165,9 +237,16 @@ claimed.
   result verified from the ESPN payload, graded, and advanced to
   `HISTORICAL_RECORD_UPDATED`; `lifecycle_events` recorded
   `result_retrieved`, `result_verified`, `prediction_graded`.
-- **Gaps:** in-play polling adapter is not implemented (`live` `UNVERIFIED`),
-  even though the scoreboard exposes clock/period fields. Only competition 12
-  is claimed.
+- **Live scope (2026-12-02):** `live_lifecycle.monitor()` polls the tracked espn
+  game id (`espn_nba_game`) and maps quarter, clock and score from the
+  scoreboard; `basketball_model.predict_live_game()` conditions point-in-time
+  pre-match scoring averages on that state, and refuses a clockless payload.
+  `context_fields["live"] == ["clock", "score", "status"]`; no possession or
+  live team statistics are requested or advertised.
+- **Gaps:** no in-play NBA game existed during the 2026-12-02 audit, so the four
+  live capability-detail entries are `PARTIALLY_VERIFIED` (schema+mapping+tests,
+  no observed live cycle). Detailed live statistics and event timelines are
+  `UNVERIFIED`. Only competition 12 is claimed.
 
 ## API-Basketball (`api_basketball`)
 
@@ -408,7 +487,10 @@ and exactly one replay grading row was added.
 11. FotMob undocumented endpoint stability/terms review pending.
 12. UEFA data-use/licensing review pending.
 13. FIFA data-use/licensing review pending.
-14. Live in-play verification for ESPN Soccer, FotMob and ESPN NBA was not
-    demonstrated (no repeated polling adapter for live in-play payloads), so
-    those capabilities remain `UNVERIFIED` despite the scoreboard exposing
-    clock/period fields.
+14. Repeated live polling and LIVE snapshot persistence for ESPN Soccer and
+    ESPN NBA are `PARTIALLY_VERIFIED`: implemented and unit-tested, but no
+    configured-competition in-play fixture (football) and no in-play NBA game
+    were available during the 2026-12-02 audit, so no real polling cycle was
+    demonstrated. Detailed in-play statistics and event timelines remain
+    `UNVERIFIED` for both providers and are excluded from live routing. FotMob
+    live capabilities remain `UNAVAILABLE` behind the HTTP 401 restriction.

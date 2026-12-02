@@ -7,6 +7,21 @@ live-capable or final-result-capable merely because a historical endpoint
 exists: the ``capabilities`` mapping is authoritative and unverified
 capabilities are excluded from routing.
 
+Two levels are recorded, because a broad lifecycle flag cannot honestly
+describe a partial feed:
+
+* ``capabilities`` — whether the lifecycle context is routable at all.
+* ``context_fields`` — exactly which fields are verified *in that context*.
+  ``supports()`` refuses a field that is not listed for the context even when
+  the context itself is verified, so a working scoreboard cannot drag an
+  unimplemented in-play statistics feed into a route with it.
+* ``capability_detail`` — the acquisition-level evidence for each named
+  capability (discovery, pre-match features, live scoreboard status/score/
+  clock, repeated polling, live prediction inputs, live snapshot persistence,
+  detailed live statistics, event timeline, final result). Values use the same
+  vocabulary, including ``PARTIALLY_VERIFIED`` for a path that exists but was
+  only partly demonstrated. No detail value is routable on its own.
+
 Routing is field-level. For a requested field the registry returns the
 eligible providers ordered by lifecycle stage, verification state, health,
 freshness limit and competition coverage. Conflicting observations are never
@@ -32,6 +47,10 @@ LIFECYCLE_CONTEXTS = ("discovery", "prematch", "live", "final_result")
 
 # Capability states. Only VERIFIED entries may be routed to.
 VERIFIED = "verified"
+# Implemented and exercised in part (for example a parser verified against a
+# real payload but no end-to-end live cycle observed). Never routable, and
+# never a substitute for a field-level VERIFIED declaration.
+PARTIALLY_VERIFIED = "partially_verified"
 UNVERIFIED = "unverified"
 UNAVAILABLE = "unavailable"
 HISTORICAL_ONLY = "historical_only"
@@ -87,7 +106,10 @@ def _entry(
     provenance: str,
     freshness_minutes: int,
     limitations: Iterable[str] = (),
+    context_fields: Optional[Dict[str, Iterable[str]]] = None,
+    capability_detail: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
+    verified_fields = sorted(fields)
     return {
         "provider": name,
         "sport": sport,
@@ -95,7 +117,19 @@ def _entry(
         "base_url": base_url,
         "endpoints": dict(endpoints),
         "capabilities": dict(capabilities),
-        "fields": sorted(fields),
+        "fields": verified_fields,
+        # Per-context verified fields. A provider that declares none keeps the
+        # historical behaviour of advertising its whole field set in every
+        # context; the ESPN entries below are explicit.
+        "context_fields": (
+            {
+                str(context): sorted(set(fields_for_context))
+                for context, fields_for_context in context_fields.items()
+            }
+            if context_fields is not None
+            else {context: verified_fields for context in LIFECYCLE_CONTEXTS}
+        ),
+        "capability_detail": dict(capability_detail or {}),
         "auth_env": auth_env,
         "rate_limit": rate_limit,
         "provider_id_namespace": id_namespace,
@@ -127,10 +161,35 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "live": VERIFIED,
             # live_providers.espn_soccer_fixture() reads period, elapsed minute,
             # status and score from the scoreboard, in the same event namespace
-            # as discovery. Verified against a real in-play scoreboard payload.
+            # as discovery. Verified against a real in-play scoreboard payload
+            # (event 401930044, 2026-12-02T01:17Z: state "in", period 1,
+            # displayClock "45'+1'", score 0-0, parsed to 1H/elapsed 45).
             "final_result": VERIFIED,
         },
-        fields=["fixtures", "status", "score", "statistics"],
+        # The scoreboard's status/score/clock are verified for live use. It does
+        # not carry team statistics or a play-by-play timeline, and the
+        # lifecycle never asks the summary endpoint during a live cycle, so
+        # those fields are deliberately absent from the live route.
+        fields=["fixtures", "status", "score", "clock", "statistics"],
+        context_fields={
+            "discovery": ["fixtures", "status"],
+            "prematch": ["statistics"],
+            "live": ["score", "status", "clock"],
+            "final_result": ["status", "score"],
+        },
+        capability_detail={
+            "discovery_and_fixture_identity": VERIFIED,
+            "prematch_features": VERIFIED,
+            "live_scoreboard_status": VERIFIED,
+            "live_scoreboard_score": VERIFIED,
+            "live_clock_and_period": VERIFIED,
+            "repeated_live_polling": PARTIALLY_VERIFIED,
+            "live_prediction_inputs": PARTIALLY_VERIFIED,
+            "live_snapshot_persistence": PARTIALLY_VERIFIED,
+            "live_detailed_statistics": UNVERIFIED,
+            "live_event_timeline": UNVERIFIED,
+            "final_result_verification": VERIFIED,
+        },
         auth_env=None,
         rate_limit="politeness limited; cached",
         id_namespace="espn",
@@ -138,10 +197,16 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         provenance="espn_soccer",
         freshness_minutes=30,
         limitations=[
-            "Existing parser extracts possession, shots, shots on target, corners and cards.",
-            "xG is not established by the existing parser.",
+            "Existing summary parser extracts possession, shots, shots on target, corners and cards",
+            "from the historical summary endpoint; xG is not established by it.",
             "Live observations come from the scoreboard only: period, elapsed minute,",
-            "status and score. There is no in-play event timeline or live statistics feed.",
+            "status and score. The repository does not request the summary endpoint",
+            "during a live cycle, so no in-play statistics or event timeline is claimed.",
+            "The summary endpoint does publish an in-play boxscore (observed 2026-12-02);",
+            "consuming it live is unverified and would need its own verified implementation.",
+            "Repeated live polling, live prediction input construction and LIVE snapshot",
+            "persistence are implemented and unit-tested but were not exercised against a",
+            "configured in-play fixture in this audit.",
         ],
     ),
     "fotmob": _entry(
@@ -164,7 +229,28 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "live": UNAVAILABLE,
             "final_result": UNAVAILABLE,
         },
-        fields=["fixtures", "status", "score", "statistics"],
+        fields=["fixtures", "status", "score", "clock", "statistics"],
+        context_fields={
+            "discovery": ["fixtures", "status"],
+            "prematch": ["statistics"],
+            "live": ["score", "status", "clock"],
+            "final_result": ["status", "score"],
+        },
+        # Every named capability is currently access-blocked. The adapters and
+        # entity mappings are retained; only routing is closed.
+        capability_detail={
+            "discovery_and_fixture_identity": UNAVAILABLE,
+            "prematch_features": UNAVAILABLE,
+            "live_scoreboard_status": UNAVAILABLE,
+            "live_scoreboard_score": UNAVAILABLE,
+            "live_clock_and_period": UNAVAILABLE,
+            "repeated_live_polling": UNAVAILABLE,
+            "live_prediction_inputs": UNAVAILABLE,
+            "live_snapshot_persistence": UNAVAILABLE,
+            "live_detailed_statistics": UNAVAILABLE,
+            "live_event_timeline": UNAVAILABLE,
+            "final_result_verification": UNAVAILABLE,
+        },
         auth_env=None,
         rate_limit="politeness limited; cached provider listing per day",
         id_namespace="fotmob",
@@ -201,7 +287,30 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "live": VERIFIED,
             "final_result": VERIFIED,
         },
-        fields=["fixtures", "status", "score", "statistics"],
+        fields=["fixtures", "status", "score", "clock", "statistics"],
+        context_fields={
+            "discovery": ["fixtures", "status"],
+            "prematch": ["statistics"],
+            "live": ["score", "status", "clock"],
+            "final_result": ["status", "score"],
+        },
+        capability_detail={
+            "discovery_and_fixture_identity": VERIFIED,
+            "prematch_features": VERIFIED,
+            # The scoreboard schema carries period/clock and the mapping is
+            # covered by tests, but no in-play NBA game existed during the
+            # 2026-12-02 audit window, so the live fields are only partly
+            # demonstrated at acquisition level.
+            "live_scoreboard_status": PARTIALLY_VERIFIED,
+            "live_scoreboard_score": PARTIALLY_VERIFIED,
+            "live_period_and_clock": PARTIALLY_VERIFIED,
+            "repeated_live_polling": PARTIALLY_VERIFIED,
+            "live_prediction_inputs": PARTIALLY_VERIFIED,
+            "live_snapshot_persistence": PARTIALLY_VERIFIED,
+            "live_detailed_statistics": UNVERIFIED,
+            "live_event_timeline": UNVERIFIED,
+            "final_result_verification": VERIFIED,
+        },
         auth_env=None,
         rate_limit="politeness limited; cached",
         id_namespace="espn",
@@ -212,6 +321,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "Game ids and team ids are ESPN-native and are never reused as API-Basketball ids.",
             "Season scoring averages are derived from completed team-schedule games before kickoff.",
             "Live observations supply quarter, clock and score from the scoreboard only.",
+            "No in-play NBA game was available during the 2026-12-02 audit, so repeated",
+            "live polling was not demonstrated against a real in-play game.",
             "In-play predictions condition point-in-time pre-match scoring on that",
             "quarter, clock and score; no possession or live team statistics are supplied.",
         ],
@@ -431,11 +542,26 @@ def supports(
     auth_env = entry.get("auth_env")
     if auth_env and not (os.environ.get(auth_env) or getattr(_config, auth_env, None)):
         return False
-    if field is not None and field not in entry["fields"]:
-        return False
+    if field is not None:
+        # Field-level gate: the field must be verified for this context, not
+        # merely advertised anywhere by the provider. This keeps a working
+        # scoreboard from routing an unimplemented live statistics feed.
+        allowed = (entry.get("context_fields") or {}).get(context)
+        if allowed is None:
+            allowed = entry["fields"]
+        if field not in allowed:
+            return False
     if league_id is not None and int(league_id) not in entry["competitions"]:
         return False
     return True
+
+
+def context_fields(provider_name: str, context: str) -> List[str]:
+    """Fields verified for one provider in one lifecycle context."""
+    entry = get_provider(provider_name)
+    if entry is None or context not in LIFECYCLE_CONTEXTS:
+        return []
+    return list((entry.get("context_fields") or {}).get(context, entry.get("fields") or []))
 
 
 def freshness_limit_minutes(context: str, field: Optional[str]) -> Optional[int]:
