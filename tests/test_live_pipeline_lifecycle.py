@@ -276,12 +276,13 @@ def test_registry_only_advertises_wired_capabilities():
             == provider_registry.UNAVAILABLE
         )
 
-    # ESPN NBA is wired for discovery, pre-match data, live scoreboard polling
-    # and final results.
+    # ESPN NBA is wired for discovery, pre-match data and final results. Its
+    # live context is only PARTIALLY_VERIFIED (no in-play game was observed),
+    # so no live field is routable.
     assert provider_registry.supports("espn_nba", "discovery", "fixtures", 12)
     assert provider_registry.supports("espn_nba", "prematch", "statistics", 12)
     assert provider_registry.supports("espn_nba", "final_result", "score", 12)
-    assert provider_registry.supports("espn_nba", "live", "score", 12)
+    assert not provider_registry.supports("espn_nba", "live", "score", 12)
     assert not provider_registry.supports("football_data_csv", "final_result", "score", 39)
 
 
@@ -313,17 +314,19 @@ def test_live_routes_expose_only_verified_scoreboard_fields():
     assert detail["live_detailed_statistics"] == provider_registry.UNVERIFIED
     assert detail["live_event_timeline"] == provider_registry.UNVERIFIED
 
-    # ESPN NBA live is quarter/clock/score from the scoreboard only.
+    # ESPN NBA live is quarter/clock/score from the scoreboard only, and the
+    # whole live context is PARTIALLY_VERIFIED, so none of it is routable yet.
     assert provider_registry.context_fields("espn_nba", "live") == [
         "clock", "score", "status",
     ]
-    assert provider_registry.supports("espn_nba", "live", "clock", 12)
-    for field in ("statistics", "events", "fixtures"):
+    assert (
+        provider_registry.get_provider("espn_nba")["capabilities"]["live"]
+        == provider_registry.PARTIALLY_VERIFIED
+    )
+    for field in ("clock", "score", "status", "statistics", "events", "fixtures"):
         assert not provider_registry.supports("espn_nba", "live", field, 12)
-    assert "espn_nba" not in [
-        e["provider"]
-        for e in provider_registry.route_field("basketball", "statistics", "live", 12)
-    ]
+    for field in ("score", "status", "clock", "statistics", "events"):
+        assert provider_registry.route_field("basketball", field, "live", 12) == []
     nba_detail = provider_registry.get_provider("espn_nba")["capability_detail"]
     assert nba_detail["live_detailed_statistics"] == provider_registry.UNVERIFIED
     assert nba_detail["live_event_timeline"] == provider_registry.UNVERIFIED
@@ -332,6 +335,34 @@ def test_live_routes_expose_only_verified_scoreboard_fields():
     assert provider_registry.supports("espn_nba", "prematch", "statistics", 12)
     assert provider_registry.supports("espn_soccer", "final_result", "score", 39)
     assert provider_registry.supports("espn_soccer", "prematch", "statistics", 39)
+
+
+def test_broad_live_declaration_cannot_bypass_granular_detail():
+    """A context flag alone must never route a partially verified field."""
+    provider_registry.reset_capability_state()
+    entry = provider_registry.get_provider("espn_nba")
+    details = entry["capability_detail"]
+    try:
+        # Even if something re-declared the broad live context as verified, the
+        # granular capability state still governs the route.
+        entry["capabilities"]["live"] = provider_registry.VERIFIED
+        assert details["live_scoreboard_score"] == provider_registry.PARTIALLY_VERIFIED
+        assert not provider_registry.supports("espn_nba", "live", "score", 12)
+        assert provider_registry.route_field("basketball", "score", "live", 12) == []
+
+        # Only a recorded independently verified in-play observation reopens it,
+        # and the promotion is scoped to the fields the live context routes.
+        provider_registry.record_capability_verification(
+            "espn_nba", "live", ok=True, evidence="in-play scoreboard observed"
+        )
+        assert provider_registry.supports("espn_nba", "live", "score", 12)
+        assert details["live_scoreboard_score"] == provider_registry.VERIFIED
+        assert details["live_period_and_clock"] == provider_registry.VERIFIED
+        assert details["live_detailed_statistics"] == provider_registry.UNVERIFIED
+        assert not provider_registry.supports("espn_nba", "live", "statistics", 12)
+    finally:
+        provider_registry.reset_capability_state()
+    assert not provider_registry.supports("espn_nba", "live", "score", 12)
 
 
 def test_final_result_never_borrows_another_providers_identity(monkeypatch):

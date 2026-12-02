@@ -46,7 +46,7 @@ are separate rows.
 | `sofascore` (via SoccerData) | football | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | none (no adapter) |
 | `statsbomb_open` | football | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | licence |
 | `understat` | football | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | none |
-| `espn_nba` | basketball | VERIFIED | PARTIALLY_VERIFIED | VERIFIED | VERIFIED | VERIFIED (scoreboard: status, score, period, clock) | VERIFIED | none |
+| `espn_nba` | basketball | VERIFIED | PARTIALLY_VERIFIED | VERIFIED | VERIFIED | PARTIALLY_VERIFIED (scoreboard status/score/period/clock; **not routable**) | VERIFIED | none |
 | `api_basketball` | basketball | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | CREDENTIAL_BLOCKED | `API_BASKETBALL_KEY` |
 | `basketball_reference` | basketball | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | LICENSE_BLOCKED | permission |
 | `thesportsdb` | both | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | no adapter |
@@ -81,10 +81,24 @@ and exercised through its consumer where the runtime allowed it. `PARTIALLY_VERI
 means the path exists and is unit-tested but was not demonstrated end to end
 against a suitable live fixture; no value is invented to close the gap.
 `UNVERIFIED` means the repository does not consume that feed at all.
-`provider_registry` only routes `VERIFIED` capability fields: the live route
-for both ESPN providers is exactly `status`, `score` and `clock`, so
-`route_field(..., "statistics", "live")` and `route_field(..., "events", "live")`
-return neither provider.
+`provider_registry` only routes `VERIFIED` capability fields, and it enforces
+both levels: the context must be `VERIFIED` **and** the acquisition capability
+that owns the exact (context, field) route must also be `VERIFIED`. The declared
+live field set is exactly `status`, `score` and `clock` for both ESPN providers,
+so `route_field(..., "statistics", "live")` and
+`route_field(..., "events", "live")` return neither.
+
+ESPN Soccer's live context is `VERIFIED`, so its `status`, `score` and `clock`
+remain routable. ESPN NBA's live context is `PARTIALLY_VERIFIED`, so
+`supports("espn_nba", "live", "score")` is **False** and
+`route_field("basketball", "score", "live", 12)` returns `[]`: the scoreboard
+mapping exists and is unit-tested, but no in-play NBA game was observed, and a
+partially verified capability is never a routing credential. Discovery,
+pre-match statistics and final-result verification for ESPN NBA are unaffected.
+The route reopens only through `record_capability_verification(provider,
+context, ok=True, evidence=...)` after a real independent in-play observation;
+that promotion is scoped to the routed fields and cannot open live statistics or
+an event timeline.
 
 **Runtime evidence collected 2026-12-02T01:17Z (unauthenticated):**
 
@@ -243,10 +257,16 @@ permitted use remain a review item.
   pre-match scoring averages on that state, and refuses a clockless payload.
   `context_fields["live"] == ["clock", "score", "status"]`; no possession or
   live team statistics are requested or advertised.
-- **Gaps:** no in-play NBA game existed during the 2026-12-02 audit, so the four
-  live capability-detail entries are `PARTIALLY_VERIFIED` (schema+mapping+tests,
-  no observed live cycle). Detailed live statistics and event timelines are
-  `UNVERIFIED`. Only competition 12 is claimed.
+- **Live routing (2026-12-02):** the live context is `PARTIALLY_VERIFIED`, so it
+  is registered and documented but **not routable**: `supports("espn_nba",
+  "live", "score")` is False, `route_field(...)` returns nothing for every live
+  field, and `_live_fixtures("basketball")`/`monitor()` skip untracked NBA live
+  adoption until a verified in-play observation is recorded. ESPN NBA remains
+  fully integrated for discovery, pre-match features and final results.
+- **Gaps:** no in-play NBA game existed during the 2026-12-02 audit, so the live
+  capability-detail entries are `PARTIALLY_VERIFIED` (schema+mapping+tests, no
+  observed live cycle) and therefore unroutable. Detailed live statistics and
+  event timelines are `UNVERIFIED`. Only competition 12 is claimed.
 
 ## API-Basketball (`api_basketball`)
 
@@ -491,6 +511,9 @@ and exactly one replay grading row was added.
     ESPN NBA are `PARTIALLY_VERIFIED`: implemented and unit-tested, but no
     configured-competition in-play fixture (football) and no in-play NBA game
     were available during the 2026-12-02 audit, so no real polling cycle was
-    demonstrated. Detailed in-play statistics and event timelines remain
-    `UNVERIFIED` for both providers and are excluded from live routing. FotMob
-    live capabilities remain `UNAVAILABLE` behind the HTTP 401 restriction.
+    demonstrated. ESPN NBA's live context is therefore `PARTIALLY_VERIFIED` and
+    unroutable (its discovery, pre-match and final-result routes are unaffected);
+    ESPN Soccer's live scoreboard remains `VERIFIED` and routable. Detailed
+    in-play statistics and event timelines remain `UNVERIFIED` for both providers
+    and are excluded from live routing. FotMob live capabilities remain
+    `UNAVAILABLE` behind the HTTP 401 restriction.

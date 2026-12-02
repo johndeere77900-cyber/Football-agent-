@@ -11,14 +11,21 @@ hidden fallback.
 | --- | --- | --- | --- | --- | --- | --- |
 | Football | `espn_soccer` (`site.api.espn.com`) | yes | yes | yes (scoreboard only) | yes | none |
 | Football | `fotmob` (`fotmob.com/api/data`) | no (HTTP 401) | no (HTTP 401) | no | no (HTTP 401) | none |
-| Basketball | `espn_nba` (`site.api.espn.com`) | yes | yes | yes (scoreboard only) | yes | none |
+| Basketball | `espn_nba` (`site.api.espn.com`) | yes | yes | no (`PARTIALLY_VERIFIED`, not routable) | yes | none |
 
 `provider_registry.PROVIDERS` is the authoritative capability table. Only
 entries whose capability is `verified` and whose competition is configured can be
-routed to. ESPN Soccer and ESPN NBA are the only routable providers while
-FotMob's endpoints return HTTP 401; FotMob is registered but every capability is
+routed to. ESPN Soccer and ESPN NBA are the only active providers while FotMob's
+endpoints return HTTP 401; FotMob is registered but every capability is
 `unavailable` (see §10). All three are keyless, so no API secret is required for
 discovery, pre-match features, live observation or result verification.
+
+ESPN NBA's live context is `partially_verified` — the scoreboard mapping exists
+and is unit-tested, but no in-play NBA game was observed — so it is registered
+and documented yet excluded from routing. Its discovery, pre-match and
+final-result contexts are `verified` and routed normally; basketball live
+polling is closed until a verified in-play observation is recorded (§1 live
+capability granularity).
 
 ### Per-field preference (`fixture_merger`)
 
@@ -54,9 +61,22 @@ plus the exact fields verified for it, and a separate acquisition-level
 | Immutable LIVE snapshot persistence | PARTIALLY_VERIFIED | PARTIALLY_VERIFIED | UNAVAILABLE |
 
 `provider_registry.context_fields` makes this enforceable rather than narrative:
-the live route for both ESPN providers is exactly `status`, `score` and `clock`,
-so `route_field(..., "statistics", "live")` and `route_field(..., "events",
-"live")` return no provider. `PARTIALLY_VERIFIED` is never routable.
+the declared live field set for both ESPN providers is exactly `status`, `score`
+and `clock`, so `route_field(..., "statistics", "live")` and
+`route_field(..., "events", "live")` return no provider. `PARTIALLY_VERIFIED` is
+never routable.
+
+`supports()` enforces two levels: the lifecycle context must be `VERIFIED` **and**
+the acquisition capability owning the exact (context, field) route must also be
+`VERIFIED`. A broad context declaration therefore cannot reopen a partially
+verified path. Concretely, ESPN NBA's live context is `PARTIALLY_VERIFIED`, so
+`supports("espn_nba", "live", "score")` is False and
+`route_field("basketball", "score", "live", 12)` is empty, while ESPN Soccer's
+verified live `status`/`score`/`clock` stay routable. A route reopens only via
+`record_capability_verification(..., ok=True, evidence=...)` after a real
+independent observation, and that promotion restores only the granular
+capabilities the reopened context routes (so live statistics and event timelines
+stay `UNVERIFIED`).
 
 A scoreboard observation is therefore **not** a claim of a complete in-play
 feed, and it is not a claim of a live prediction. `live_lifecycle.monitor()`
@@ -574,3 +594,44 @@ on the repository/CI audit, and on the absence of any credential-bearing value i
 every audited surface. If the owner can read that transcript, the only open
 question it can settle is whether a password value appeared — every other finding
 here is independent of it.
+
+### Addendum: re-investigation (2026-12-02)
+
+That one open question is now settled by construction rather than by the lost
+transcript. Verified against the probe source (`.api_cache/whoami_phase2.py`) and
+the DSN file it reads:
+
+* The probe prints `urlsplit(dsn).hostname`, `.port`, `.path`, `.username`,
+  `dict(parse_qs(urlsplit(dsn).query))` and server-side session identity. It
+  never reads or prints `urlsplit(dsn).password`, and no code path formats the
+  whole URI.
+* The DSN's query string contains exactly two keys: `channel_binding` and
+  `sslmode`. The password is in the URI userinfo, which the probe never touches.
+  The printed parameter map could therefore only ever contain those two
+  non-secret keys: a password value was not merely absent from the output, it was
+  unreachable from that print statement. (Key names only; no value is reproduced
+  here.)
+* Repository history: no blob in any branch contains a token-shaped Neon password
+  (`npg_` followed by six or more alphanumerics) other than the redaction regex and
+  its placeholders in `secret_redaction.py` and `tests/test_secret_redaction.py`;
+  no blob contains a connection string with real userinfo. Every tracked
+  `postgresql://` occurrence is synthetic test data with a placeholder
+  user/password. `.api_cache/` is gitignored and `git log --all -- .api_cache` is
+  empty.
+
+Correction to the text above: "`git log --all -S "npg_"` returns no commit" was
+imprecise once the redaction code itself contained the `npg_` prefix — that
+search now matches the redaction implementation and its placeholder in unit
+tests. The precise claim (no token-shaped value in any blob) is the one to rely
+on.
+
+One incidental echo occurred during this audit and is recorded for completeness:
+a malformed conninfo attempt made the psycopg parser include the DSN in this
+session's own tool output before the parser was corrected. The connection was
+rejected client-side, nothing was written to any file, commit, workflow log or
+artifact, and no value is reproduced anywhere. It does not change the assessment
+of the original incident; it reinforces the standing rotation recommendation.
+
+**Assessment unchanged:** no confirmed credential exposure or compromise in
+repository, CI or published surfaces; rotation remains a recommended hygiene
+step and an owner decision, not performed here.

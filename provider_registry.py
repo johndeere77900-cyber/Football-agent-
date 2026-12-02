@@ -22,6 +22,14 @@ describe a partial feed:
   vocabulary, including ``PARTIALLY_VERIFIED`` for a path that exists but was
   only partly demonstrated. No detail value is routable on its own.
 
+``supports()`` enforces both levels. A field is routable only when its context
+is ``VERIFIED`` *and* the acquisition capability that owns that exact
+(context, field) route is also ``VERIFIED``. A broad lifecycle declaration can
+therefore never reopen a partially verified path: ESPN NBA's live context is
+``PARTIALLY_VERIFIED`` precisely because each of its live capabilities is, so
+``supports("espn_nba", "live", "score")`` is False until a verified in-play
+observation is recorded through :func:`record_capability_verification`.
+
 Routing is field-level. For a requested field the registry returns the
 eligible providers ordered by lifecycle stage, verification state, health,
 freshness limit and competition coverage. Conflicting observations are never
@@ -61,6 +69,33 @@ HISTORICAL_ONLY = "historical_only"
 PERMANENT_ACCESS_FAILURES = frozenset(
     {"http_401", "http_403", "expired_credentials", "access_denied"}
 )
+
+# Granular acquisition capability -> the (context, field) route it gates. A
+# provider that declares ``capability_detail`` is bound by it: the owning
+# capability must itself be VERIFIED before that field is routable, so a broad
+# context declaration cannot carry a partially verified field into a route.
+# ``live_period_and_clock`` is ESPN NBA's spelling of the soccer
+# ``live_clock_and_period`` capability; both gate the live ``clock`` field.
+_DETAIL_ROUTES: Dict[str, tuple] = {
+    "discovery_and_fixture_identity": (("discovery", "fixtures"),),
+    "prematch_features": (("prematch", "statistics"),),
+    "live_scoreboard_status": (("live", "status"),),
+    "live_scoreboard_score": (("live", "score"),),
+    "live_clock_and_period": (("live", "clock"),),
+    "live_period_and_clock": (("live", "clock"),),
+    "live_detailed_statistics": (("live", "statistics"),),
+    "live_event_timeline": (("live", "events"),),
+    "final_result_verification": (("final_result", "status"), ("final_result", "score")),
+}
+
+
+def detail_capabilities(context: str, field: str) -> List[str]:
+    """Granular acquisition capabilities that own one (context, field) route."""
+    return [
+        name
+        for name, routes in _DETAIL_ROUTES.items()
+        if (context, field) in routes
+    ]
 
 # Maximum age (minutes) of an observation for a field, by lifecycle context.
 # A live score/status must be much fresher than pre-match statistics.
@@ -284,7 +319,13 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             # basketball_model requires from the team schedule.
             "discovery": VERIFIED,
             "prematch": VERIFIED,
-            "live": VERIFIED,
+            # Live is only PARTIALLY_VERIFIED (see capability_detail): the
+            # scoreboard schema carries period/clock/score and the mapping is
+            # unit-tested, but no in-play NBA game was observed. A partially
+            # verified capability is never routable, so live polling and live
+            # prediction stay closed until a real independent in-play
+            # observation is recorded through record_capability_verification().
+            "live": PARTIALLY_VERIFIED,
             "final_result": VERIFIED,
         },
         fields=["fixtures", "status", "score", "clock", "statistics"],
@@ -321,6 +362,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "Game ids and team ids are ESPN-native and are never reused as API-Basketball ids.",
             "Season scoring averages are derived from completed team-schedule games before kickoff.",
             "Live observations supply quarter, clock and score from the scoreboard only.",
+            "Live routing is closed while the live context is PARTIALLY_VERIFIED; discovery,",
+            "pre-match features and final-result verification remain routable.",
             "No in-play NBA game was available during the 2026-12-02 audit, so repeated",
             "live polling was not demonstrated against a real in-play game.",
             "In-play predictions condition point-in-time pre-match scoring on that",
@@ -474,6 +517,16 @@ def record_capability_verification(
     stamp = observed_at or _dt.datetime.now(_dt.timezone.utc).isoformat()
     if ok:
         entry["capabilities"][context] = VERIFIED
+        # Restore exactly the granular capabilities this context routes. An
+        # unrelated success (for example discovery) must not reopen live
+        # statistics or an event timeline, which have no live route at all.
+        detail = entry.get("capability_detail")
+        if detail:
+            routed = (entry.get("context_fields") or {}).get(context, [])
+            for routed_field in routed:
+                for capability in detail_capabilities(context, routed_field):
+                    if capability in detail:
+                        detail[capability] = VERIFIED
         entry["health"] = "healthy"
         entry["last_success_at"] = stamp
         entry["last_failure_category"] = None
@@ -551,6 +604,13 @@ def supports(
             allowed = entry["fields"]
         if field not in allowed:
             return False
+        # Granular gate: the acquisition capability that owns this exact route
+        # must itself be VERIFIED. Without this, flipping a broad context flag
+        # would silently route a PARTIALLY_VERIFIED field.
+        detail = entry.get("capability_detail") or {}
+        for capability in detail_capabilities(context, field):
+            if capability in detail and detail[capability] != VERIFIED:
+                return False
     if league_id is not None and int(league_id) not in entry["competitions"]:
         return False
     return True
