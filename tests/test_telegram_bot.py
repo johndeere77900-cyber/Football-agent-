@@ -736,14 +736,29 @@ def _concise_prediction(**overrides):
         "quality_gate": "SIGNAL",
         "edge": 0.08,
         "ev": 0.12,
+        "market_selection": {
+            "status": "SELECTED",
+            "market_label": "1X2 — Match Result",
+            "selection_label": "Arsenal Win",
+            "model_probability": 0.72,
+            "confidence": "MODERATE",
+            "evidence": {"accuracy": 0.66, "samples": 40, "accuracy_ci95": [0.50, 0.80]},
+        },
     }
     record.update(overrides)
     return {"prediction_record": record}
 
 
-def test_default_prediction_reply_is_only_match_pick_and_probability():
+def test_default_prediction_reply_shows_market_probability_and_confidence():
     message = telegram_bot.format_prediction_concise(_concise_prediction())
-    assert message == "Arsenal vs Chelsea — Prediction: Arsenal Win (72%)"
+    assert message.splitlines() == [
+        "Fixture: Arsenal vs Chelsea",
+        "Best Market: 1X2 — Match Result",
+        "Selection: Arsenal Win",
+        "Probability: 72%",
+        "Confidence: MODERATE",
+        "Historical: 66.0% (n=40, 95% CI 50%–80%)",
+    ]
 
 
 def test_default_prediction_reply_hides_the_full_contract():
@@ -752,36 +767,42 @@ def test_default_prediction_reply_hides_the_full_contract():
         assert hidden not in message
 
 
-def test_default_prediction_reply_uses_raw_probabilities_when_not_calibrated():
+def test_default_prediction_reply_shows_the_selected_market_probability():
     prediction = _concise_prediction(
         calibration_metadata={"calibration_status": "UNAVAILABLE"},
         calibrated_probabilities={"match_result": {"home_win": 0.99, "draw": 0.005, "away_win": 0.005}},
     )
-    assert telegram_bot.format_prediction_concise(prediction) == (
-        "Arsenal vs Chelsea — Prediction: Arsenal Win (60%)"
+    selected = _concise_prediction(
+        market_selection={
+            "status": "SELECTED",
+            "market_label": "1X2 — Match Result",
+            "selection_label": "Arsenal Win",
+            "model_probability": 0.60,
+            "confidence": "MODERATE",
+            "evidence": {"accuracy": 0.55, "samples": 40, "accuracy_ci95": [0.40, 0.69]},
+        }
     )
+    assert telegram_bot.format_prediction_concise(selected).splitlines()[3] == "Probability: 60%"
 
 
-def test_default_prediction_reply_reports_unavailable_without_inventing_a_pick():
-    no_probabilities = _concise_prediction(
-        calibrated_probabilities={},
-        raw_probabilities={},
-        confidence={"label": "High", "top_pick": "Home Win"},
-    )
-    assert telegram_bot.format_prediction_concise(no_probabilities) == (
-        "Arsenal vs Chelsea — Prediction unavailable."
-    )
-
-    invalid = _concise_prediction(
-        calibrated_probabilities={"match_result": {"home_win": 1.4, "away_win": -0.1}}
-    )
-    assert telegram_bot.format_prediction_concise(invalid) == (
-        "Arsenal vs Chelsea — Prediction unavailable."
+def test_default_prediction_reply_reports_no_strong_market_without_inventing_a_pick():
+    no_selection = _concise_prediction(market_selection={})
+    assert telegram_bot.format_prediction_concise(no_selection) == (
+        "Fixture: Arsenal vs Chelsea\n"
+        "Best Market: NO STRONG MARKET\n"
+        "Selection: —\n"
+        "Probability: —\n"
+        "Confidence: NO STRONG MARKET"
     )
 
     insufficient = _concise_prediction(insufficient_data=True, reason="model_error")
     assert telegram_bot.format_prediction_concise(insufficient) == (
-        "Arsenal vs Chelsea — Prediction unavailable."
+        "Fixture: Arsenal vs Chelsea\n"
+        "Best Market: NO STRONG MARKET\n"
+        "Selection: —\n"
+        "Probability: —\n"
+        "Confidence: INSUFFICIENT_DATA\n"
+        "Reason: model_error"
     )
 
 

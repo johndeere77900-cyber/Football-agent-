@@ -2053,6 +2053,19 @@ def save_historical_basketball_games(games, league_id, season, source="api_baske
         conn.close()
 
 
+def _with_market_selection(confidence, market_selection):
+    """Persist selector evidence alongside the prediction's confidence JSON.
+
+    The selector result is written only for new snapshots; an existing row is
+    never modified, and the legacy confidence fields keep their shape.
+    """
+    if not isinstance(market_selection, dict):
+        return confidence
+    base = dict(confidence) if isinstance(confidence, dict) else {}
+    base["market_selection"] = market_selection
+    return base
+
+
 def save_prediction_snapshot(
     fixture_id,
     prediction_timestamp=None,
@@ -2079,6 +2092,7 @@ def save_prediction_snapshot(
     ev=None,
     uncertainty_state=None,
     prediction_record=None,
+    market_selection=None,
     idempotency_key=None,
     lifecycle_id=None,
     model_inputs=None,
@@ -2118,7 +2132,12 @@ def save_prediction_snapshot(
     markets_data = markets or rec.get("markets") or rec.get("raw_probabilities") or {}
     markets_json_str = _json_dumps(markets_data, "markets")
     features_json_str = _json_dumps(features, "features") if features is not None else (_json_dumps(rec.get("feature_snapshot"), "features") if rec.get("feature_snapshot") else None)
-    confidence_json_str = _json_dumps(confidence, "confidence") if confidence is not None else (_json_dumps(rec.get("confidence"), "confidence") if rec.get("confidence") else None)
+    if market_selection is None and isinstance(rec.get("market_selection"), dict):
+        market_selection = rec.get("market_selection")
+    confidence = _with_market_selection(
+        confidence if confidence is not None else rec.get("confidence"), market_selection
+    )
+    confidence_json_str = _json_dumps(confidence, "confidence") if confidence is not None else None
     reasons_json_str = _json_dumps(reason_codes, "reason_codes") if reason_codes is not None else None
     odds_json_str = _json_dumps(odds_comparison, "odds_comparison") if odds_comparison is not None else None
 
@@ -7598,10 +7617,15 @@ def save_prediction_snapshot_cycle(params):
     markets_json_str = _json_dumps(markets_data, "markets")
     features_json_str = _json_dumps(features_data, "features") if features_data is not None else None
     model_inputs_json_str = _json_dumps(model_inputs, "model_inputs") if model_inputs is not None else None
+    market_selection = params.get("market_selection")
+    if market_selection is None and isinstance(rec.get("market_selection"), dict):
+        market_selection = rec.get("market_selection")
+    confidence_payload = (
+        params.get("confidence") if params.get("confidence") is not None else rec.get("confidence")
+    )
+    confidence_payload = _with_market_selection(confidence_payload, market_selection)
     confidence_json_str = (
-        _json_dumps(params.get("confidence"), "confidence")
-        if params.get("confidence") is not None
-        else (_json_dumps(rec.get("confidence"), "confidence") if rec.get("confidence") else None)
+        _json_dumps(confidence_payload, "confidence") if confidence_payload is not None else None
     )
     reasons_json_str = _json_dumps(reason_codes, "reason_codes") if reason_codes is not None else None
     odds_json_str = (

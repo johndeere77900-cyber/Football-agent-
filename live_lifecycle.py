@@ -1244,6 +1244,7 @@ def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
         markets=prediction.get("markets"),
         features=engineered_features,
         confidence=prediction.get("confidence"),
+        market_selection=prediction.get("market_selection"),
         prediction_record=prediction,
         idempotency_key=key,
         lifecycle_id=row["lifecycle_id"],
@@ -1336,6 +1337,17 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
             row, RuntimeError(str(reason)), "model_error", max_retries=MAX_PREMATCH_RETRIES
         )
 
+    import market_intelligence
+
+    market_intelligence.attach_market_selection(
+        prediction,
+        sport="basketball",
+        prediction_context="PRE_MATCH",
+        fixture_id=game_id,
+        league_id=row.get("league_id"),
+        evidence_cutoff=timestamp,
+    )
+
     exact_inputs = prediction.get("model_inputs")
     if not isinstance(exact_inputs, dict):
         return _fail(
@@ -1389,6 +1401,7 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
         markets=prediction.get("markets"),
         features=exact_inputs.get("features") if isinstance(exact_inputs.get("features"), dict) else None,
         confidence=prediction.get("confidence"),
+        market_selection=prediction.get("market_selection"),
         prediction_record=prediction,
         idempotency_key=key,
         lifecycle_id=row["lifecycle_id"],
@@ -1782,6 +1795,17 @@ def _basketball_inplay_snapshot(
         # Never persist a pre-match view under a LIVE context.
         return None
 
+    import market_intelligence
+
+    market_intelligence.attach_market_selection(
+        prediction,
+        sport="basketball",
+        prediction_context="LIVE",
+        fixture_id=int(row["provider_fixture_id"]),
+        league_id=row.get("league_id"),
+        evidence_cutoff=timestamp,
+    )
+
     bucket = int(live_state["remaining_seconds"]) // (INPLAY_CYCLE_BUCKET_MINUTES * 60)
     key = f"{_snapshot_key('basketball', row['provider_fixture_id'], 'LIVE', kickoff)}:{bucket}"
     row = _persist_cycle_key(row, key)
@@ -1898,6 +1922,7 @@ def _inplay_snapshot(row: Dict[str, Any], payload: Dict[str, Any]) -> Optional[i
         data_cutoff_timestamp=prediction.get("data_cutoff_timestamp") or _now(),
         markets=prediction.get("markets"),
         confidence=prediction.get("confidence"),
+        market_selection=prediction.get("market_selection"),
         prediction_record=prediction,
         idempotency_key=key,
         lifecycle_id=row["lifecycle_id"],
@@ -2114,11 +2139,50 @@ def _predicted_selection(markets: Dict[str, Any], market: str) -> Optional[Dict[
     if not isinstance(values, dict):
         return None
 
+    if market == "over_under":
+        # Football totals are stored per line (over_2_5, under_3_5, ...), so the
+        # strongest *line-specific* selection is the gradeable one. Reading a
+        # bare "over"/"under" key silently skipped every football total.
+        picks = []
+        for key, value in values.items():
+            if not isinstance(key, str) or not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            side = "over" if key.startswith("over_") else ("under" if key.startswith("under_") else None)
+            if side is None:
+                continue
+            try:
+                line = float(key.split("_", 1)[1].replace("_", "."))
+            except ValueError:
+                continue
+            picks.append((side, float(value), line))
+        if not picks:
+            return None
+        side, probability, line = max(picks, key=lambda item: item[1])
+        return {"selection": side, "probability": probability, "line": line}
+
+    if market == "team_goals":
+        # Team-goal totals are stored as home_over_1_5 / away_under_0_5 / ...;
+        # the stored key itself is the settlement key in market_grading.
+        picks = []
+        for key, value in values.items():
+            if not isinstance(key, str) or not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            if not (key.startswith("home_") or key.startswith("away_")):
+                continue
+            try:
+                line = float(key.rsplit("_", 2)[-2] + "." + key.rsplit("_", 1)[-1])
+            except ValueError:
+                continue
+            picks.append((key, float(value), line))
+        if not picks:
+            return None
+        selection, probability, line = max(picks, key=lambda item: item[1])
+        return {"selection": selection, "probability": probability, "line": line}
+
     keys = {
         "match_result": ("home_win", "draw", "away_win"),
         "double_chance": ("home_or_draw", "home_or_away", "away_or_draw", "draw_or_away"),
         "btts": ("yes", "no"),
-        "over_under": ("over", "under"),
         "moneyline": ("home_win", "away_win"),
         "total_points": ("over", "under"),
     }.get(market)
@@ -2159,6 +2223,9 @@ def _settle_football(market: str, selection: str, graded: Dict[str, Any], line: 
         if key_line is None:
             return None
         record = (goal_markets.get("over_under") or {}).get(f"{selection}_{key_line}")
+        return None if not isinstance(record, dict) else bool(record.get("won"))
+    if market == "team_goals":
+        record = (goal_markets.get("team_goals") or {}).get(selection)
         return None if not isinstance(record, dict) else bool(record.get("won"))
     return None
 
@@ -2210,7 +2277,15 @@ def _grade_row(
     graded_markets = 0
     for snapshot in snapshots:
         markets = snapshot.get("markets") or {}
-        for market in ("match_result", "double_chance", "btts", "over_under", "moneyline", "total_points"):
+        for market in (
+            "match_result",
+            "double_chance",
+            "btts",
+            "over_under",
+            "team_goals",
+            "moneyline",
+            "total_points",
+        ):
             selection = _predicted_selection(markets, market)
             if selection is None:
                 continue

@@ -1079,3 +1079,28 @@ FOOTBALL_SEASON_COVERAGE_EXCEPTIONS = {
         ),
     },
 }
+
+
+# ---------------------------------------------------------------------------
+# Market intelligence (evidence-based confidence and best-market selection)
+# ---------------------------------------------------------------------------
+# A market/selection segment needs this many settled predictions, settled
+# strictly before the decision timestamp, before any confidence grade is
+# issued. Until then the selector reports INSUFFICIENT_DATA.
+MARKET_EVIDENCE_MIN_SAMPLES = 30
+# Competition-specific evidence is used only when it reaches this many settled
+# fixtures; otherwise sport-wide evidence is used and the scope is reported.
+MARKET_EVIDENCE_COMPETITION_MIN_SAMPLES = 50
+# A recommendation must clear this model probability floor before evidence is
+# even considered.
+MARKET_MIN_SELECTION_PROBABILITY = 0.50
+# Reliability is graded on the lower 95% confidence bound of accuracy ABOVE the
+# market selection's own unconditional base rate (so an easy, high-hit-rate
+# market does not win by being easy).
+MARKET_EVIDENCE_MODERATE_LIFT = 0.03
+MARKET_EVIDENCE_HIGH_LIFT = 0.10
+# Historical probability calibration (expected calibration error) above this is
+# treated as unreliable regardless of hit rate.
+MARKET_MAX_CALIBRATION_ERROR = 0.15
+# Only these grades may produce a recommendation.
+MARKET_ELIGIBLE_GRADES = ("MODERATE", "HIGH")

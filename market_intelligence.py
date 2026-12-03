@@ -1,0 +1,1221 @@
+"""Evidence-based market intelligence for football and basketball predictions.
+
+The model calculates probabilities for several markets. Which one, if any, is
+safe enough to *recommend* is a separate question that only the bot's own
+settled prediction record can answer. This module:
+
+1. Declares the real market inventory: which markets are produced, which can be
+   settled, and which are eligible for a recommendation.
+2. Aggregates settled ``prediction_grading_ledger`` rows into market/selection
+   segments, strictly as of a decision timestamp, separated by sport,
+   PRE_MATCH/LIVE and competition.
+3. Grades the historical reliability of a segment above its own unconditional
+   base rate (a market is not "reliable" merely because it is easy to hit).
+4. Selects one authoritative best market per fixture, or returns
+   ``NO_STRONG_MARKET`` / ``INSUFFICIENT_DATA``.
+
+Nothing here writes to the database, rewrites a snapshot, changes a grading
+rule or invents an outcome. Expected value is kept separate from confidence and
+is only reported when fresh, correctly timestamped odds exist.
+
+Selector version: ``market_intelligence.v1``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import config
+
+SELECTOR_VERSION = "market_intelligence.v1"
+
+# --- documented, configurable evidence thresholds -------------------------
+MIN_SAMPLES = int(getattr(config, "MARKET_EVIDENCE_MIN_SAMPLES", 30))
+COMPETITION_MIN_SAMPLES = int(getattr(config, "MARKET_EVIDENCE_COMPETITION_MIN_SAMPLES", 50))
+MIN_SELECTION_PROBABILITY = float(getattr(config, "MARKET_MIN_SELECTION_PROBABILITY", 0.50))
+MODERATE_LIFT = float(getattr(config, "MARKET_EVIDENCE_MODERATE_LIFT", 0.03))
+HIGH_LIFT = float(getattr(config, "MARKET_EVIDENCE_HIGH_LIFT", 0.10))
+MAX_CALIBRATION_ERROR = float(getattr(config, "MARKET_MAX_CALIBRATION_ERROR", 0.15))
+ELIGIBLE_GRADES = tuple(getattr(config, "MARKET_ELIGIBLE_GRADES", ("MODERATE", "HIGH")))
+
+CONTEXTS = ("PRE_MATCH", "LIVE")
+
+# --- market inventory ------------------------------------------------------
+# produced: the prediction model emits a probability for it.
+# graded:   the grading ledger can settle a predicted selection for it.
+# eligible: the selector may recommend it once evidence is sufficient.
+MARKET_INVENTORY: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "football": {
+        "match_result": {
+            "label": "1X2 — Match Result",
+            "produced": True,
+            "graded": True,
+            "eligible": True,
+            "line_aware": False,
+            "restriction": "Settled on regulation goals (90 minutes).",
+        },
+        "double_chance": {
+            "label": "Double Chance",
+            "produced": True,
+            "graded": True,
+            "eligible": True,
+            "line_aware": False,
+            "restriction": "Derived from the same regulation 1X2 distribution.",
+        },
+        "over_under": {
+            "label": "Total Goals Over/Under",
+            "produced": True,
+            "graded": True,
+            "eligible": True,
+            "line_aware": True,
+            "restriction": "Lines 1.5–5.5; settled on match goals (incl. extra time, excl. penalties).",
+        },
+        "btts": {
+            "label": "Both Teams to Score",
+            "produced": True,
+            "graded": True,
+            "eligible": True,
+            "line_aware": False,
+            "restriction": "Settled on match goals.",
+        },
+        "team_goals": {
+            "label": "Team Goals Over/Under",
+            "produced": True,
+            "graded": True,
+            "eligible": True,
+            "line_aware": True,
+            "restriction": "Home/away 0.5–2.5 lines; settled on match goals.",
+        },
+        "scoreline": {
+            "label": "Correct Score",
+            "produced": True,
+            "graded": False,
+            "eligible": False,
+            "line_aware": False,
+            "restriction": "Excluded from recommendations: a low-probability exact-score market is not a pick.",
+        },
+        "cards": {
+            "label": "Total Cards Over/Under",
+            "produced": True,
+            "graded": False,
+            "eligible": False,
+            "line_aware": True,
+            "restriction": "Only produced when both teams have real card inputs; no settlement path in the ledger.",
+        },
+    },
+    "basketball": {
+        "moneyline": {
+            "label": "Moneyline",
+            "produced": True,
+            "graded": True,
+            "eligible": True,
+            "line_aware": False,
+            "restriction": "Settled on final points including overtime; a draw is not a valid basketball outcome.",
+        },
+        "total_points": {
+            "label": "Total Points Over/Under",
+            "produced": True,
+            "graded": True,
+            "eligible": True,
+            "line_aware": True,
+            "restriction": "Single modelled line (224.5); settled on final combined points.",
+        },
+        "expected_points": {
+            "label": "Expected Points",
+            "produced": True,
+            "graded": False,
+            "eligible": False,
+            "line_aware": False,
+            "restriction": "Model input/context, not a bettable market.",
+        },
+    },
+}
+
+_FOOTBALL_RESULT_KEYS = ("home_win", "draw", "away_win")
+_DOUBLE_CHANCE_KEYS = ("home_or_draw", "away_or_draw", "home_or_away")
+_FOOTBALL_LINES = (1.5, 2.5, 3.5, 4.5, 5.5)
+_TEAM_GOAL_LINES = (0.5, 1.5, 2.5)
+
+
+def market_inventory(sport: Optional[str] = None) -> Dict[str, Any]:
+    """The declared inventory, optionally for one sport."""
+    if sport is None:
+        return {key: dict(value) for key, value in MARKET_INVENTORY.items()}
+    return {key: dict(value) for key, value in MARKET_INVENTORY.get(str(sport).lower(), {}).items()}
+
+
+# ---------------------------------------------------------------------------
+# Evidence loading (read-only)
+# ---------------------------------------------------------------------------
+
+_ROWS_CACHE: Optional[List[Dict[str, Any]]] = None
+
+_SQL = (
+    "SELECT g.market, g.settlement_status, g.predicted_output_json,"
+    " g.actual_outcome_json, g.graded_at, s.id, s.fixture_id, s.sport,"
+    " s.prediction_context, s.prediction_timestamp, s.league_id, s.season,"
+    " s.markets_json, s.home_team, s.away_team"
+    " FROM prediction_grading_ledger g"
+    " JOIN prediction_snapshots s ON s.id = g.snapshot_id"
+    " WHERE g.settlement_status IN ('WON', 'LOST')"
+)
+
+
+def _json(value: Any) -> Any:
+    if value is None or isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, str):
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+        return None
+    return float(value)
+
+
+def _line_key(value: Any) -> Optional[str]:
+    number = _number(value)
+    return None if number is None else str(number).replace(".", "_")
+
+
+def _parse_line(value: Any) -> Optional[float]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.replace("_", "."))
+        except ValueError:
+            return None
+    return None
+
+
+def _goals(value: Any) -> Optional[Tuple[float, float]]:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        home, away = _number(value[0]), _number(value[1])
+        if home is not None and away is not None and home >= 0 and away >= 0:
+            return home, away
+    return None
+
+
+def _result(home: float, away: float) -> str:
+    if home > away:
+        return "home_win"
+    if home < away:
+        return "away_win"
+    return "draw"
+
+
+def reset_evidence_cache() -> None:
+    """Drop the process-level settled-evidence cache (used by tests/tools)."""
+    global _ROWS_CACHE
+    _ROWS_CACHE = None
+
+
+def _load_settled_rows() -> List[Dict[str, Any]]:
+    """Read every settled ledger row joined to its snapshot, once per process.
+
+    The cache is safe for production because a prediction made by this process
+    always has a decision timestamp at or after the moment the cache was filled:
+    a row absent from the cache is simply not used yet. Explicit as-of
+    filtering still runs on every selection, so a caller evaluating a historical
+    prediction gets no row graded or predicted after that timestamp.
+    """
+    global _ROWS_CACHE
+    if _ROWS_CACHE is not None:
+        return _ROWS_CACHE
+
+    import storage
+
+    conn, _db_type = storage._connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            cur.execute(_SQL)
+            raw = cur.fetchall()
+    finally:
+        conn.close()
+
+    rows: List[Dict[str, Any]] = []
+    for r in raw:
+        settlement = str(r[1] or "").upper()
+        if settlement not in ("WON", "LOST"):
+            continue
+        predicted = _json(r[2]) or {}
+        actual = _json(r[3]) or {}
+        sport = str(r[7] or "").lower()
+        regulation = _goals(actual.get("regulation_goals"))
+        match_goals = _goals(actual.get("match_goals"))
+        if sport == "football":
+            result_goals = regulation
+            total_goals = match_goals or regulation
+        else:
+            result_goals = match_goals
+            total_goals = match_goals
+        rows.append(
+            {
+                "market": r[0],
+                "settlement_status": settlement,
+                "selection": predicted.get("selection"),
+                "probability": _number(predicted.get("probability")),
+                "line": _parse_line(predicted.get("line")),
+                "graded_at": str(r[4] or ""),
+                "snapshot_id": r[5],
+                "fixture_id": r[6],
+                "sport": sport,
+                "prediction_context": str(r[8] or "UNKNOWN").upper(),
+                "prediction_timestamp": str(r[9] or ""),
+                "league_id": r[10],
+                "season": r[11],
+                "markets": _json(r[12]) or {},
+                "home_team": r[13],
+                "away_team": r[14],
+                "result_goals": result_goals,
+                "total_goals": total_goals,
+                "actual_result": _result(*result_goals) if result_goals else None,
+            }
+        )
+    _ROWS_CACHE = rows
+    return rows
+
+
+def _as_of_rows(
+    rows: Iterable[Dict[str, Any]],
+    *,
+    before: Optional[str],
+    exclude_fixture: Any = None,
+) -> List[Dict[str, Any]]:
+    """Keep rows settled strictly before ``before``, never the fixture itself."""
+    from time_utils import parse_utc_datetime
+
+    cutoff = parse_utc_datetime(before) if before else None
+    out = []
+    for row in rows:
+        if exclude_fixture is not None and str(row.get("fixture_id")) == str(exclude_fixture):
+            continue
+        if cutoff is not None:
+            predicted_at = parse_utc_datetime(row.get("prediction_timestamp"))
+            graded_at = parse_utc_datetime(row.get("graded_at"))
+            # Both the prediction and its settlement must precede the decision.
+            if predicted_at is None or graded_at is None:
+                continue
+            if not predicted_at < cutoff or not graded_at < cutoff:
+                continue
+        out.append(row)
+    return out
+
+
+def _dedupe(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One settled record per fixture for a market/context (repeated polls)."""
+    chosen: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    for row in rows:
+        key = (row["sport"], row["market"], row["fixture_id"], row["prediction_context"])
+        current = chosen.get(key)
+        if current is None or (row.get("snapshot_id") or 0) > (current.get("snapshot_id") or 0):
+            chosen[key] = row
+    return list(chosen.values())
+
+
+# ---------------------------------------------------------------------------
+# Outcome conditions (unconditional base rate, never the model's own pick)
+# ---------------------------------------------------------------------------
+
+def selection_won(row: Dict[str, Any], market: str, selection: Any, line: Optional[float]) -> Optional[bool]:
+    """Would ``selection`` have won on this stored fixture, objectively?"""
+    if market == "match_result":
+        return None if row.get("actual_result") is None else row["actual_result"] == selection
+    if market == "double_chance":
+        result = row.get("actual_result")
+        if result is None:
+            return None
+        mapping = {
+            "home_or_draw": result in ("home_win", "draw"),
+            "away_or_draw": result in ("away_win", "draw"),
+            "home_or_away": result in ("home_win", "away_win"),
+            "draw_or_away": result in ("draw", "away_win"),
+        }
+        return mapping.get(selection)
+    if market in ("btts",):
+        goals = row.get("total_goals")
+        if goals is None:
+            return None
+        yes = goals[0] >= 1 and goals[1] >= 1
+        return yes if selection == "yes" else (not yes if selection == "no" else None)
+    if market in ("over_under", "total_points"):
+        goals = row.get("total_goals")
+        if goals is None or line is None:
+            return None
+        total = goals[0] + goals[1]
+        if total == line:
+            return None
+        return (total > line) if selection == "over" else (total < line if selection == "under" else None)
+    if market == "team_goals":
+        goals = row.get("total_goals")
+        if goals is None or not isinstance(selection, str):
+            return None
+        key = selection.lower()
+        side = "home" if key.startswith("home_") else ("away" if key.startswith("away_") else None)
+        direction = "over" if "_over_" in key else ("under" if "_under_" in key else None)
+        parsed_line = _parse_line(key.split("_")[-2] + "." + key.split("_")[-1])
+        if side is None or direction is None or parsed_line is None:
+            return None
+        goals_for = goals[0] if side == "home" else goals[1]
+        if goals_for == parsed_line:
+            return None
+        return goals_for > parsed_line if direction == "over" else goals_for < parsed_line
+    if market == "moneyline":
+        return None if row.get("actual_result") is None else row["actual_result"] == selection
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+
+def wilson_interval(wins: int, samples: int, z: float = 1.96) -> Tuple[float, float]:
+    if samples <= 0:
+        return (0.0, 1.0)
+    p = wins / samples
+    denominator = 1.0 + (z * z) / samples
+    centre = (p + (z * z) / (2 * samples)) / denominator
+    half = z * math.sqrt(p * (1 - p) / samples + (z * z) / (4 * samples * samples)) / denominator
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def _calibration(pairs: Sequence[Tuple[float, bool]]) -> Tuple[Dict[str, Any], Optional[float]]:
+    buckets: Dict[int, Dict[str, float]] = {}
+    for probability, won in pairs:
+        bucket = min(int(probability * 10), 9)
+        entry = buckets.setdefault(bucket, {"samples": 0, "wins": 0, "sum_probability": 0.0})
+        entry["samples"] += 1
+        entry["wins"] += 1 if won else 0
+        entry["sum_probability"] += probability
+    calibration = {
+        f"{bucket / 10:.1f}-{(bucket + 1) / 10:.1f}": {
+            "samples": int(data["samples"]),
+            "observed_win_rate": data["wins"] / data["samples"],
+            "mean_predicted_probability": data["sum_probability"] / data["samples"],
+        }
+        for bucket, data in sorted(buckets.items())
+    }
+    total = sum(data["samples"] for data in buckets.values())
+    if total == 0:
+        return calibration, None
+    ece = sum(
+        (data["samples"] / total)
+        * abs((data["sum_probability"] / data["samples"]) - (data["wins"] / data["samples"]))
+        for data in buckets.values()
+    )
+    return calibration, ece
+
+
+def _metrics(
+    accuracy_rows: Sequence[Dict[str, Any]],
+    baseline_rows: Sequence[Dict[str, Any]],
+    market: str,
+    selection: Any,
+    line: Optional[float],
+) -> Dict[str, Any]:
+    pairs: List[Tuple[float, bool]] = []
+    wins = 0
+    log_loss = 0.0
+    brier = 0.0
+    for row in accuracy_rows:
+        probability = row.get("probability")
+        if probability is None:
+            continue
+        p = min(max(float(probability), 1e-12), 1.0)
+        won = row["settlement_status"] == "WON"
+        wins += 1 if won else 0
+        log_loss += -math.log(p) if won else -math.log(1.0 - p)
+        brier += (p - 1.0) ** 2 if won else p ** 2
+        pairs.append((p, won))
+    samples = len(pairs)
+    if samples == 0:
+        return {
+            "samples": 0,
+            "wins": 0,
+            "losses": 0,
+            "accuracy": None,
+            "accuracy_ci95": [0.0, 1.0],
+            "log_loss": None,
+            "brier": None,
+            "brier_skill": None,
+            "baseline_win_rate": None,
+            "baseline_samples": 0,
+            "lift": None,
+            "lift_wilson_low": None,
+            "expected_calibration_error": None,
+            "calibration": {},
+        }
+
+    accuracy = wins / samples
+    low, high = wilson_interval(wins, samples)
+
+    baseline_values = [
+        value
+        for value in (selection_won(row, market, selection, line) for row in baseline_rows)
+        if value is not None
+    ]
+    baseline = (sum(1 for value in baseline_values if value) / len(baseline_values)) if baseline_values else None
+
+    calibration, ece = _calibration(pairs)
+    brier_mean = brier / samples
+    brier_skill = None
+    if baseline is not None and 0.0 < baseline < 1.0:
+        brier_skill = 1.0 - brier_mean / (baseline * (1.0 - baseline))
+
+    lift = None if baseline is None else accuracy - baseline
+    lift_low = None if baseline is None else low - baseline
+
+    return {
+        "samples": samples,
+        "wins": wins,
+        "losses": samples - wins,
+        "accuracy": accuracy,
+        "accuracy_ci95": [low, high],
+        "log_loss": log_loss / samples,
+        "brier": brier_mean,
+        "brier_skill": brier_skill,
+        "baseline_win_rate": baseline,
+        "baseline_samples": len(baseline_values),
+        "lift": lift,
+        "lift_wilson_low": lift_low,
+        "expected_calibration_error": ece,
+        "calibration": calibration,
+    }
+
+
+def confidence_grade(metrics: Dict[str, Any], min_samples: int = MIN_SAMPLES) -> str:
+    """Grade reliability from evidence, never from the raw probability."""
+    if metrics.get("samples", 0) < int(min_samples):
+        return "INSUFFICIENT_DATA"
+    lift_low = metrics.get("lift_wilson_low")
+    ece = metrics.get("expected_calibration_error")
+    if lift_low is None:
+        return "LOW"
+    if ece is not None and ece > MAX_CALIBRATION_ERROR:
+        return "LOW"
+    if lift_low >= HIGH_LIFT:
+        return "HIGH"
+    if lift_low >= MODERATE_LIFT:
+        return "MODERATE"
+    return "LOW"
+
+
+# ---------------------------------------------------------------------------
+# Segment evidence
+# ---------------------------------------------------------------------------
+
+def _scope_rows(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    sport: str,
+    market: str,
+    context: str,
+    league_id: Any,
+    min_samples: int,
+) -> Tuple[List[Dict[str, Any]], str]:
+    pool = [
+        row
+        for row in rows
+        if row["sport"] == sport
+        and row["market"] == market
+        and row["prediction_context"] == context
+    ]
+    if league_id is not None:
+        in_competition = [row for row in pool if str(row.get("league_id")) == str(league_id)]
+        if len(_dedupe(in_competition)) >= max(min_samples, COMPETITION_MIN_SAMPLES):
+            return in_competition, "competition"
+    return pool, "sport"
+
+
+def market_evidence(
+    sport: str,
+    market: str,
+    selection: Any,
+    *,
+    line: Optional[float] = None,
+    context: str = "PRE_MATCH",
+    before: Optional[str] = None,
+    exclude_fixture: Any = None,
+    league_id: Any = None,
+    min_samples: Optional[int] = None,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Settled evidence for one market/selection/line as of ``before``."""
+    sport = str(sport).lower()
+    context = str(context or "PRE_MATCH").upper()
+    threshold = int(min_samples if min_samples is not None else MIN_SAMPLES)
+    all_rows = list(_load_settled_rows() if rows is None else rows)
+
+    scoped, scope = _scope_rows(
+        all_rows,
+        sport=sport,
+        market=market,
+        context=context,
+        league_id=league_id,
+        min_samples=threshold,
+    )
+    scoped = _as_of_rows(scoped, before=before, exclude_fixture=exclude_fixture)
+
+    accuracy_rows = [
+        row
+        for row in _dedupe(scoped)
+        if row.get("selection") == selection
+        and (line is None or (row.get("line") is not None and abs(row["line"] - line) < 1e-9))
+    ]
+    baseline_rows = _dedupe(scoped)
+
+    metrics = _metrics(accuracy_rows, baseline_rows, market, selection, line)
+    grade = confidence_grade(metrics, min_samples=threshold)
+    graded_at = sorted(row["graded_at"] for row in accuracy_rows if row.get("graded_at"))
+    return {
+        "sport": sport,
+        "market": market,
+        "selection": selection,
+        "line": line,
+        "prediction_context": context,
+        "scope": scope,
+        "min_samples": threshold,
+        "evidence_cutoff": graded_at[-1] if graded_at else None,
+        **metrics,
+        "confidence": grade,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Candidate extraction
+# ---------------------------------------------------------------------------
+
+_SELECTION_LABELS = {
+    "home_win": "Home Win",
+    "draw": "Draw",
+    "away_win": "Away Win",
+    "home_or_draw": "Home or Draw",
+    "away_or_draw": "Away or Draw",
+    "home_or_away": "Home or Away",
+    "yes": "Yes",
+    "no": "No",
+    "over": "Over",
+    "under": "Under",
+}
+
+
+def _selection_label(selection: Any, line: Optional[float], home: str, away: str) -> str:
+    if selection == "home_win":
+        return f"{home} Win" if home else "Home Win"
+    if selection == "away_win":
+        return f"{away} Win" if away else "Away Win"
+    if selection in ("over", "under") and line is not None:
+        return f"{selection.title()} {line:g}"
+    if selection == "home_or_draw":
+        return f"{home or 'Home'} or Draw"
+    if selection == "away_or_draw":
+        return f"{away or 'Away'} or Draw"
+    if selection == "home_or_away":
+        return "Home or Away (No Draw)"
+    base = _SELECTION_LABELS.get(str(selection), str(selection).replace("_", " ").title())
+    if line is not None and str(selection).startswith(("home_", "away_")):
+        return f"{base} {line:g}"
+    return base
+
+
+def _football_candidates(markets: Dict[str, Any], home: str, away: str) -> List[Dict[str, Any]]:
+    candidates: List[Dict[str, Any]] = []
+
+    match_result = markets.get("match_result")
+    if isinstance(match_result, dict):
+        for key in _FOOTBALL_RESULT_KEYS:
+            probability = _number(match_result.get(key))
+            if probability is not None:
+                candidates.append(
+                    {"market": "match_result", "selection": key, "line": None, "probability": probability}
+                )
+
+    double_chance = markets.get("double_chance")
+    if isinstance(double_chance, dict):
+        for key in _DOUBLE_CHANCE_KEYS:
+            probability = _number(double_chance.get(key))
+            if probability is not None:
+                candidates.append(
+                    {"market": "double_chance", "selection": key, "line": None, "probability": probability}
+                )
+
+    btts = markets.get("btts")
+    if isinstance(btts, dict):
+        for key in ("yes", "no"):
+            probability = _number(btts.get(key))
+            if probability is not None:
+                candidates.append(
+                    {"market": "btts", "selection": key, "line": None, "probability": probability}
+                )
+
+    over_under = markets.get("over_under")
+    if isinstance(over_under, dict):
+        for line in _FOOTBALL_LINES:
+            key_line = _line_key(line)
+            for side in ("over", "under"):
+                probability = _number(over_under.get(f"{side}_{key_line}"))
+                if probability is not None:
+                    candidates.append(
+                        {"market": "over_under", "selection": side, "line": line, "probability": probability}
+                    )
+
+    team_goals = markets.get("team_goals")
+    if isinstance(team_goals, dict):
+        for side in ("home", "away"):
+            for line in _TEAM_GOAL_LINES:
+                key_line = _line_key(line)
+                for direction in ("over", "under"):
+                    key = f"{side}_{direction}_{key_line}"
+                    probability = _number(team_goals.get(key))
+                    if probability is not None:
+                        candidates.append(
+                            {
+                                "market": "team_goals",
+                                "selection": key,
+                                "line": line,
+                                "probability": probability,
+                            }
+                        )
+
+    for candidate in candidates:
+        candidate["label"] = _selection_label(candidate["selection"], candidate["line"], home, away)
+        candidate["market_label"] = MARKET_INVENTORY["football"][candidate["market"]]["label"]
+    return candidates
+
+
+def _basketball_candidates(markets: Dict[str, Any], home: str, away: str) -> List[Dict[str, Any]]:
+    candidates: List[Dict[str, Any]] = []
+    moneyline = markets.get("moneyline")
+    if isinstance(moneyline, dict):
+        for key in ("home_win", "away_win"):
+            probability = _number(moneyline.get(key))
+            if probability is not None:
+                candidates.append(
+                    {"market": "moneyline", "selection": key, "line": None, "probability": probability}
+                )
+
+    total_points = markets.get("total_points")
+    if isinstance(total_points, dict):
+        line = _parse_line(total_points.get("line"))
+        for side in ("over", "under"):
+            probability = _number(total_points.get(side))
+            if probability is not None:
+                candidates.append(
+                    {"market": "total_points", "selection": side, "line": line, "probability": probability}
+                )
+
+    for candidate in candidates:
+        candidate["label"] = _selection_label(candidate["selection"], candidate["line"], home, away)
+        candidate["market_label"] = MARKET_INVENTORY["basketball"][candidate["market"]]["label"]
+    return candidates
+
+
+def extract_candidates(
+    sport: str,
+    markets: Dict[str, Any],
+    *,
+    home_team: Optional[str] = None,
+    away_team: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Every recommendable-candidate probability the model actually produced."""
+    if not isinstance(markets, dict):
+        return []
+    sport = str(sport).lower()
+    home = home_team or "Home"
+    away = away_team or "Away"
+    if sport == "football":
+        return _football_candidates(markets, home, away)
+    if sport == "basketball":
+        return _basketball_candidates(markets, home, away)
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Selector
+# ---------------------------------------------------------------------------
+
+def _value_block(market_analysis: Optional[Dict[str, Any]], market: str, selection: str) -> Optional[Dict[str, Any]]:
+    """EV/edge only when the caller supplies fresh, correctly mapped odds."""
+    if not isinstance(market_analysis, dict):
+        return None
+    item = (market_analysis.get(market) or {}).get(selection)
+    if not isinstance(item, dict):
+        return None
+    if item.get("odds_status") != "AVAILABLE":
+        return {"odds_status": item.get("odds_status") or "MISSING", "ev": None, "edge": None}
+    return {
+        "odds_status": "AVAILABLE",
+        "odds": item.get("odds"),
+        "implied_probability": item.get("implied_probability"),
+        "edge": item.get("edge"),
+        "ev": item.get("ev"),
+    }
+
+
+def select_best_market(
+    sport: str,
+    markets: Dict[str, Any],
+    *,
+    prediction_context: str = "PRE_MATCH",
+    fixture_id: Any = None,
+    league_id: Any = None,
+    evidence_cutoff: Optional[str] = None,
+    home_team: Optional[str] = None,
+    away_team: Optional[str] = None,
+    market_analysis: Optional[Dict[str, Any]] = None,
+    min_samples: Optional[int] = None,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Evaluate every valid market and return at most one recommendation."""
+    sport = str(sport).lower()
+    context = str(prediction_context or "PRE_MATCH").upper()
+    if context not in CONTEXTS:
+        context = "PRE_MATCH"
+    threshold = int(min_samples if min_samples is not None else MIN_SAMPLES)
+    cutoff = evidence_cutoff
+    inventory = MARKET_INVENTORY.get(sport, {})
+
+    # A decision without a decision timestamp cannot prove that its evidence is
+    # point-in-time, so it is refused rather than graded against all history.
+    if not isinstance(cutoff, str) or not cutoff.strip():
+        return {
+            "selector_version": SELECTOR_VERSION,
+            "status": "INSUFFICIENT_DATA",
+            "sport": sport,
+            "prediction_context": context,
+            "fixture_id": fixture_id,
+            "league_id": league_id,
+            "market": None,
+            "market_label": None,
+            "selection": None,
+            "selection_label": None,
+            "line": None,
+            "model_probability": None,
+            "confidence": "INSUFFICIENT_DATA",
+            "evidence": None,
+            "reason": "missing_decision_timestamp",
+            "evidence_cutoff": None,
+            "value": None,
+            "evaluated": [],
+        }
+
+    candidates = extract_candidates(
+        sport, markets, home_team=home_team, away_team=away_team
+    )
+
+    evaluated: List[Dict[str, Any]] = []
+    eligible: List[Dict[str, Any]] = []
+    saw_sufficient_evidence = False
+
+    for candidate in candidates:
+        spec = inventory.get(candidate["market"])
+        if not spec or not spec.get("eligible"):
+            evaluated.append({**candidate, "confidence": "NOT_ELIGIBLE", "reason": spec.get("restriction") if spec else "unknown_market"})
+            continue
+        evidence = market_evidence(
+            sport,
+            candidate["market"],
+            candidate["selection"],
+            line=candidate["line"],
+            context=context,
+            before=cutoff,
+            exclude_fixture=fixture_id,
+            league_id=league_id,
+            min_samples=threshold,
+            rows=rows,
+        )
+        reason = None
+        if evidence["confidence"] == "INSUFFICIENT_DATA":
+            reason = "insufficient_evidence"
+        elif evidence["confidence"] not in ELIGIBLE_GRADES:
+            saw_sufficient_evidence = True
+            reason = "evidence_lift_below_threshold"
+        elif candidate["probability"] < MIN_SELECTION_PROBABILITY:
+            saw_sufficient_evidence = True
+            reason = "probability_below_floor"
+        record = {
+            **candidate,
+            "confidence": evidence["confidence"],
+            "evidence": evidence,
+            "reason": reason,
+        }
+        evaluated.append(record)
+        if reason is None:
+            eligible.append(record)
+
+    if not eligible:
+        any_insufficient = any(
+            item.get("confidence") == "INSUFFICIENT_DATA" for item in evaluated
+        )
+        status = "INSUFFICIENT_DATA" if any_insufficient and not saw_sufficient_evidence else "NO_STRONG_MARKET"
+        return {
+            "selector_version": SELECTOR_VERSION,
+            "status": status,
+            "sport": sport,
+            "prediction_context": context,
+            "fixture_id": fixture_id,
+            "league_id": league_id,
+            "model_probability": None,
+            "confidence": "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO_STRONG_MARKET",
+            "market": None,
+            "market_label": None,
+            "selection": None,
+            "selection_label": None,
+            "line": None,
+            "evidence": None,
+            "reason": "no_market_meets_evidence_gate",
+            "evidence_cutoff": cutoff,
+            "value": None,
+            "evaluated": evaluated,
+        }
+
+    # Reliability first: the lower confidence bound on lift over the market's
+    # own base rate, then interval width, then probability as a final tiebreak.
+    def rank_key(item: Dict[str, Any]):
+        evidence = item["evidence"]
+        return (
+            evidence.get("lift_wilson_low") or 0.0,
+            evidence.get("accuracy_ci95", [0.0, 0.0])[0],
+            item["probability"],
+        )
+
+    best = max(eligible, key=rank_key)
+    evidence = best["evidence"]
+    value = _value_block(market_analysis, best["market"], best["selection"])
+    return {
+        "selector_version": SELECTOR_VERSION,
+        "status": "SELECTED",
+        "sport": sport,
+        "prediction_context": context,
+        "fixture_id": fixture_id,
+        "league_id": league_id,
+        "market": best["market"],
+        "market_label": best["market_label"],
+        "selection": best["selection"],
+        "selection_label": best["label"],
+        "line": best["line"],
+        "model_probability": best["probability"],
+        "confidence": evidence["confidence"],
+        "evidence": evidence,
+        "reason": "selected_on_historical_evidence",
+        "evidence_cutoff": cutoff,
+        "value": value,
+        "evaluated": evaluated,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Contract / prediction integration
+# ---------------------------------------------------------------------------
+
+def attach_market_selection(
+    prediction: Dict[str, Any],
+    *,
+    sport: str,
+    prediction_context: str = "PRE_MATCH",
+    fixture_id: Any = None,
+    league_id: Any = None,
+    evidence_cutoff: Optional[str] = None,
+    markets: Optional[Dict[str, Any]] = None,
+    market_analysis: Optional[Dict[str, Any]] = None,
+    min_samples: Optional[int] = None,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Attach the authoritative selection to a prediction/contract in memory.
+
+    Evidence is read from the bot's own settled record. If that record cannot
+    be read, the prediction is still returned, but the selection is explicitly
+    marked unavailable rather than silently invented.
+    """
+    if not isinstance(prediction, dict):
+        raise ValueError("prediction must be a dictionary")
+
+    record = prediction.get("prediction_record") if isinstance(prediction.get("prediction_record"), dict) else prediction
+    source_markets = markets
+    if not isinstance(source_markets, dict):
+        source_markets = record.get("calibrated_probabilities") or record.get("markets") or prediction.get("markets") or {}
+
+    try:
+        selection = select_best_market(
+            sport,
+            source_markets,
+            prediction_context=prediction_context,
+            fixture_id=fixture_id if fixture_id is not None else record.get("fixture_id"),
+            league_id=league_id if league_id is not None else record.get("league_id"),
+            evidence_cutoff=evidence_cutoff or record.get("prediction_timestamp") or record.get("data_cutoff_timestamp"),
+            home_team=record.get("home_team") or prediction.get("home_team"),
+            away_team=record.get("away_team") or prediction.get("away_team"),
+            market_analysis=market_analysis if market_analysis is not None else record.get("market_analysis"),
+            min_samples=min_samples,
+            rows=rows,
+        )
+    except Exception as exc:  # never fail a prediction because evidence is unreadable
+        selection = {
+            "selector_version": SELECTOR_VERSION,
+            "status": "INSUFFICIENT_DATA",
+            "sport": str(sport).lower(),
+            "prediction_context": str(prediction_context or "PRE_MATCH").upper(),
+            "fixture_id": fixture_id,
+            "league_id": league_id,
+            "market": None,
+            "selection": None,
+            "selection_label": None,
+            "model_probability": None,
+            "confidence": "INSUFFICIENT_DATA",
+            "evidence": None,
+            "reason": f"evidence_unavailable: {type(exc).__name__}",
+            "evidence_cutoff": evidence_cutoff,
+            "value": None,
+            "evaluated": [],
+        }
+
+    prediction["market_selection"] = selection
+    if isinstance(prediction.get("prediction_record"), dict):
+        prediction["prediction_record"]["market_selection"] = selection
+    return selection
+
+
+# ---------------------------------------------------------------------------
+# Chronological out-of-sample selector evaluation
+# ---------------------------------------------------------------------------
+
+def chronological_evaluation(
+    *,
+    min_samples: Optional[int] = None,
+    strict_settlement: bool = True,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Score the selector only on evidence available before each prediction.
+
+    ``strict_settlement`` (the authoritative mode) additionally requires the
+    row to have been graded before the decision timestamp. The non-strict mode
+    is a sensitivity check and is labelled as such.
+    """
+    from time_utils import parse_utc_datetime
+
+    all_rows = list(_load_settled_rows() if rows is None else rows)
+    fixtures: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    for row in all_rows:
+        key = (row["sport"], row["fixture_id"], row["prediction_context"])
+        current = fixtures.get(key)
+        if current is None or (row.get("snapshot_id") or 0) > (current.get("snapshot_id") or 0):
+            fixtures[key] = row
+
+    ordered = sorted(
+        fixtures.values(),
+        key=lambda row: (parse_utc_datetime(row.get("prediction_timestamp")) is None, row.get("prediction_timestamp") or ""),
+    )
+
+    per_market: Dict[str, Dict[str, Any]] = {}
+    selector_selected = 0
+    selector_correct = 0
+    primary_correct = 0
+    primary_total = 0
+    skipped_no_evidence_time = 0
+
+    for row in ordered:
+        cutoff = row.get("prediction_timestamp")
+        if parse_utc_datetime(cutoff) is None:
+            skipped_no_evidence_time += 1
+            continue
+        market_rows = all_rows
+        if not strict_settlement:
+            market_rows = _as_of_rows(all_rows, before=cutoff, exclude_fixture=row["fixture_id"])
+        result = select_best_market(
+            row["sport"],
+            row.get("markets") or {},
+            prediction_context=row["prediction_context"],
+            fixture_id=row["fixture_id"],
+            league_id=row.get("league_id"),
+            evidence_cutoff=cutoff,
+            home_team=row.get("home_team"),
+            away_team=row.get("away_team"),
+            min_samples=min_samples,
+            rows=market_rows,
+        )
+        row_primary = _primary_pick(row)
+        if row_primary is not None:
+            won = selection_won(row, row_primary[0], row_primary[1], row_primary[2])
+            if won is not None:
+                primary_total += 1
+                primary_correct += 1 if won else 0
+
+        if result["status"] != "SELECTED":
+            continue
+        key = str(result["market"])
+        entry = per_market.setdefault(key, {"selected": 0, "correct": 0})
+        won = selection_won(row, result["market"], result["selection"], result["line"])
+        if won is None:
+            continue
+        selector_selected += 1
+        selector_correct += 1 if won else 0
+        entry["selected"] += 1
+        entry["correct"] += 1 if won else 0
+
+    return {
+        "fixtures": len(ordered),
+        "skipped_missing_timestamp": skipped_no_evidence_time,
+        "strict_settlement_cutoff": strict_settlement,
+        "min_samples": int(min_samples if min_samples is not None else MIN_SAMPLES),
+        "selector": {
+            "selected": selector_selected,
+            "correct": selector_correct,
+            "accuracy": (selector_correct / selector_selected) if selector_selected else None,
+        },
+        "primary_market_approach": {
+            "selected": primary_total,
+            "correct": primary_correct,
+            "accuracy": (primary_correct / primary_total) if primary_total else None,
+        },
+        "by_market": {
+            market: {
+                **values,
+                "accuracy": (values["correct"] / values["selected"]) if values["selected"] else None,
+            }
+            for market, values in sorted(per_market.items())
+        },
+    }
+
+
+def _primary_pick(row: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[float]]]:
+    """The existing primary-market approach: the highest-probability outcome."""
+    markets = row.get("markets") or {}
+    if row["sport"] == "football":
+        values = markets.get("match_result")
+        if isinstance(values, dict):
+            numeric = {k: _number(v) for k, v in values.items() if _number(v) is not None}
+            if numeric:
+                key = max(numeric, key=numeric.get)
+                return ("match_result", key, None)
+    else:
+        values = markets.get("moneyline")
+        if isinstance(values, dict):
+            numeric = {k: _number(v) for k, v in values.items() if _number(v) is not None}
+            if numeric:
+                key = max(numeric, key=numeric.get)
+                return ("moneyline", key, None)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Read-only report / CLI
+# ---------------------------------------------------------------------------
+
+def report(
+    *,
+    min_samples: Optional[int] = None,
+    evaluation_min_samples: Optional[int] = None,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    all_rows = list(_load_settled_rows() if rows is None else rows)
+    threshold = int(min_samples if min_samples is not None else MIN_SAMPLES)
+    evidence: Dict[str, Any] = {}
+    for sport, markets in MARKET_INVENTORY.items():
+        evidence[sport] = {}
+        for market, spec in markets.items():
+            if not spec.get("graded"):
+                evidence[sport][market] = {
+                    "graded": False,
+                    "reason": spec.get("restriction"),
+                }
+                continue
+            selections = sorted(
+                {
+                    (row.get("selection"), row.get("line"))
+                    for row in all_rows
+                    if row["sport"] == sport and row["market"] == market
+                },
+                key=lambda item: (str(item[0]), item[1] or 0.0),
+            )
+            evidence[sport][market] = {
+                "graded": True,
+                "segments": [
+                    market_evidence(
+                        sport,
+                        market,
+                        selection,
+                        line=line,
+                        context="PRE_MATCH",
+                        min_samples=threshold,
+                        rows=all_rows,
+                    )
+                    for selection, line in selections
+                ],
+            }
+    return {
+        "selector_version": SELECTOR_VERSION,
+        "inventory": MARKET_INVENTORY,
+        "thresholds": {
+            "min_samples": threshold,
+            "competition_min_samples": COMPETITION_MIN_SAMPLES,
+            "min_selection_probability": MIN_SELECTION_PROBABILITY,
+            "moderate_lift": MODERATE_LIFT,
+            "high_lift": HIGH_LIFT,
+            "max_calibration_error": MAX_CALIBRATION_ERROR,
+            "eligible_grades": list(ELIGIBLE_GRADES),
+        },
+        "settled_rows": len(all_rows),
+        "evidence": evidence,
+        "chronological_evaluation": chronological_evaluation(
+            min_samples=evaluation_min_samples,
+            rows=all_rows,
+        ),
+        "chronological_evaluation_prediction_time_cutoff": chronological_evaluation(
+            min_samples=evaluation_min_samples,
+            strict_settlement=False,
+            rows=all_rows,
+        ),
+    }
+
+
+def _main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Read-only market intelligence report.")
+    parser.add_argument("--min-samples", type=int, default=None, help="Evidence sample threshold (default from config).")
+    parser.add_argument(
+        "--evaluation-min-samples",
+        type=int,
+        default=None,
+        help="Threshold used only for the chronological selector evaluation.",
+    )
+    parser.add_argument("--out", default=None, help="Write the full report JSON to this path.")
+    args = parser.parse_args(argv)
+
+    payload = report(min_samples=args.min_samples, evaluation_min_samples=args.evaluation_min_samples)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, default=str)
+    print(json.dumps(payload, indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
+
+
+__all__ = [
+    "SELECTOR_VERSION",
+    "MARKET_INVENTORY",
+    "market_inventory",
+    "market_evidence",
+    "select_best_market",
+    "attach_market_selection",
+    "chronological_evaluation",
+    "report",
+    "reset_evidence_cache",
+    "wilson_interval",
+    "confidence_grade",
+]

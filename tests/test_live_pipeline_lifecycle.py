@@ -263,9 +263,13 @@ def test_telegram_prediction_uses_lifecycle_snapshot(monkeypatch):
         "predict", f"predict Premier League {row['kickoff_at'][:10]}"
     )
     message = telegram_bot.handle_predict_op(params)
-    # The default reply is the final prediction only, never the full contract.
-    assert "Arsenal vs Chelsea — Prediction:" in message
-    assert "Arsenal Win" in message
+    # The default reply is the evidence-based best market only, never the full contract.
+    assert "Fixture: Arsenal vs Chelsea" in message
+    assert "Best Market:" in message
+    assert "Quality Gate" not in message
+    # A snapshot written before the selector existed has no evidence-backed
+    # market, so the honest reply is an explicit no-strong-market result.
+    assert "NO STRONG MARKET" in message
     assert "Quality Gate" not in message
     assert "PREDICTION" not in message
 

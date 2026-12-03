@@ -152,6 +152,17 @@ def block_unmocked_external_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def reset_market_evidence_cache():
+    """The selector caches settled evidence once per process; each test has its
+    own database, so the cache must not leak between tests."""
+    import market_intelligence
+
+    market_intelligence.reset_evidence_cache()
+    yield
+    market_intelligence.reset_evidence_cache()
+
+
+@pytest.fixture(autouse=True)
 def isolate_test_db(tmp_path, monkeypatch):
     """
     Ensure every test runs against a clean, isolated temporary database and cache directory.

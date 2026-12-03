@@ -1867,7 +1867,7 @@ def predict_fixture(
                     f"  Odds lookup failed: {exc}"
                 )
 
-    return {
+    result = {
         "fixture_id": fixture_data["id"],
         "date": fixture_data["date"],
         "home_team": home_team["name"],
@@ -1897,6 +1897,22 @@ def predict_fixture(
         },
         "prediction_record": prediction,
     }
+
+    # The selected market is chosen from the bot's own settled record, strictly
+    # as of this prediction's decision timestamp. It never replaces the model
+    # probabilities and never changes the grading rules.
+    import market_intelligence
+
+    market_intelligence.attach_market_selection(
+        result,
+        sport="football",
+        prediction_context="LIVE" if is_live else "PRE_MATCH",
+        fixture_id=fixture_data["id"],
+        league_id=league["id"],
+        markets=prediction.get("markets") or markets,
+        market_analysis=prediction.get("market_analysis"),
+    )
+    return result
 
 
 # ----------------------------------------------------------------------

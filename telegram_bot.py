@@ -1502,12 +1502,22 @@ def _primary_probabilities(rec, sport, prediction=None):
     return {}
 
 
-def format_prediction_concise(prediction, sport="football"):
-    """The default prediction reply: match, final pick and its probability.
+def _market_selection_for(prediction, rec):
+    """The selector result attached to the contract, if it was run."""
+    for source in (rec, prediction):
+        if isinstance(source, dict) and isinstance(source.get("market_selection"), dict):
+            return source["market_selection"]
+    return {}
 
-    Everything else the contract stores (analysis, quality gates, odds, edge,
-    alternative markets, versions, provenance) is deliberately omitted here and
-    stays available through the detailed formatter when the user asks for it.
+
+def format_prediction_concise(prediction, sport="football"):
+    """The default prediction reply: fixture, best market and its evidence.
+
+    The selected market is the authoritative, evidence-backed recommendation.
+    When no market clears the evidence gate the reply says so explicitly rather
+    than showing a high-probability pick with no historical support.
+    Everything else (quality gates, odds, alternative markets, versions) stays
+    available through the detailed formatter.
     """
     rec = prediction.get("prediction_record") if isinstance(prediction, dict) and isinstance(prediction.get("prediction_record"), dict) else prediction
     rec = rec if isinstance(rec, dict) else {}
@@ -1516,31 +1526,56 @@ def format_prediction_concise(prediction, sport="football"):
     match = f"{home} vs {away}"
 
     if rec.get("insufficient_data"):
-        return f"{match} — Prediction unavailable."
+        return "\n".join(
+            [
+                f"Fixture: {match}",
+                "Best Market: NO STRONG MARKET",
+                "Selection: —",
+                "Probability: —",
+                "Confidence: INSUFFICIENT_DATA",
+                f"Reason: {rec.get('reason') or 'prediction_unavailable'}",
+            ]
+        )
 
-    probabilities = _primary_probabilities(rec, sport, prediction)
-    valid = {
-        str(key): float(value)
-        for key, value in probabilities.items()
-        if isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-        and 0.0 <= float(value) <= 1.0
-    }
-    if not valid:
-        return f"{match} — Prediction unavailable."
+    selection = _market_selection_for(prediction, rec)
+    probability = selection.get("model_probability")
+    if (
+        selection.get("status") == "SELECTED"
+        and selection.get("market_label")
+        and selection.get("selection_label")
+        and isinstance(probability, (int, float))
+        and not isinstance(probability, bool)
+        and math.isfinite(float(probability))
+    ):
+        lines = [
+            f"Fixture: {match}",
+            f"Best Market: {selection['market_label']}",
+            f"Selection: {selection['selection_label']}",
+            f"Probability: {float(probability):.0%}",
+            f"Confidence: {selection.get('confidence') or 'INSUFFICIENT_DATA'}",
+        ]
+        evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
+        accuracy = evidence.get("accuracy")
+        samples = evidence.get("samples")
+        if isinstance(accuracy, (int, float)) and samples:
+            low, high = evidence.get("accuracy_ci95") or [0.0, 1.0]
+            lines.append(
+                f"Historical: {float(accuracy):.1%} (n={int(samples)}, 95% CI {float(low):.0%}–{float(high):.0%})"
+            )
+        return "\n".join(lines)
 
-    pick_key = max(valid, key=valid.get)
-    if pick_key in ("home_win", "home"):
-        label = f"{home} Win"
-    elif pick_key in ("away_win", "away"):
-        label = f"{away} Win"
-    elif pick_key == "draw":
-        label = "Draw"
-    else:
-        return f"{match} — Prediction unavailable."
-
-    return f"{match} — Prediction: {label} ({valid[pick_key]:.0%})"
+    status = selection.get("status")
+    confidence = "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO STRONG MARKET"
+    lines = [
+        f"Fixture: {match}",
+        "Best Market: NO STRONG MARKET",
+        "Selection: —",
+        "Probability: —",
+        f"Confidence: {confidence}",
+    ]
+    if selection.get("reason"):
+        lines.append(f"Reason: {selection['reason']}")
+    return "\n".join(lines)
 
 
 def format_prediction_contract_telegram(prediction, sport="football"):
@@ -1631,6 +1666,50 @@ def format_prediction_contract_telegram(prediction, sport="football"):
         f"• *Calibration Status:* {calib_status}",
         f"• *Uncertainty:* {unc_state}",
         "",
+    ]
+
+    # Evidence-based best market: the selected market's probability is shown
+    # separately from its historical confidence grade.
+    selection = _market_selection_for(prediction, rec)
+    if selection:
+        lines.append("🎯 *Best Market (evidence-based):*")
+        if selection.get("status") == "SELECTED":
+            evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
+            lines.append(f"• *Market:* {selection.get('market_label')}")
+            lines.append(f"• *Selection:* {selection.get('selection_label')}")
+            probability = selection.get("model_probability")
+            if isinstance(probability, (int, float)) and not isinstance(probability, bool):
+                lines.append(f"• *Probability:* {float(probability):.1%}")
+            lines.append(f"• *Historical Confidence:* {selection.get('confidence') or 'INSUFFICIENT_DATA'}")
+            if evidence.get("samples"):
+                lines.append(
+                    f"• *Historical Accuracy:* {float(evidence['accuracy']):.1%} "
+                    f"({evidence.get('wins')}W/{evidence.get('losses')}L, n={evidence.get('samples')})"
+                )
+                lines.append(
+                    f"• *95% CI:* {float(evidence['accuracy_ci95'][0]):.1%}–{float(evidence['accuracy_ci95'][1]):.1%}"
+                )
+                if evidence.get("baseline_win_rate") is not None:
+                    lines.append(f"• *Base Rate:* {float(evidence['baseline_win_rate']):.1%}")
+                if evidence.get("lift") is not None:
+                    lines.append(f"• *Lift vs Base Rate:* {float(evidence['lift']):+.1%}")
+                if evidence.get("expected_calibration_error") is not None:
+                    lines.append(f"• *Calibration Error:* {float(evidence['expected_calibration_error']):.1%}")
+                lines.append(f"• *Evidence Scope:* {evidence.get('scope')} ({evidence.get('prediction_context')})")
+            lines.append(f"• *Evidence Cutoff:* {selection.get('evidence_cutoff') or 'N/A'}")
+            lines.append(f"• *Selector:* {selection.get('selector_version')}")
+            value = selection.get("value")
+            if isinstance(value, dict) and value.get("odds_status") == "AVAILABLE":
+                lines.append(f"• *Value (fresh odds):* EV {value.get('ev')}, Edge {value.get('edge')}")
+            else:
+                lines.append("• *Value:* not assessed (no fresh, correctly timestamped odds)")
+        else:
+            lines.append(f"• *Market:* NO STRONG MARKET ({selection.get('status')})")
+            lines.append(f"• *Reason:* {selection.get('reason')}")
+        lines.append("")
+
+    lines.extend([
+        "",
         f"• *Odds:* {odds_str}",
         f"• *Edge:* {edge_str}",
         f"• *EV:* {ev_str}",
@@ -1638,7 +1717,7 @@ def format_prediction_contract_telegram(prediction, sport="football"):
         f"• *Model Version:* {model_ver}",
         f"• *Feature Version:* {feat_ver}",
         f"• *Calibration Version:* {calib_ver}",
-    ]
+    ])
 
     # Informational non-authoritative safest picks
     safest = prediction.get("safest")
