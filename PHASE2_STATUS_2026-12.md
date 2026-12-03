@@ -347,7 +347,7 @@ remains **CREDENTIAL_BLOCKED / unverified**.
 
 ### 8.9 Checks
 
-* Focused: `test_model_integration_and_performance.py` (new, 12 tests),
+* Focused: `test_model_integration_and_performance.py` (new, 16 tests),
   `test_live_pipeline_lifecycle.py` (including the new no-live settlement test),
   `test_model_training.py`, `test_phase3_football.py`, `test_phase3_basketball.py`,
   `test_poisson_model.py`.
