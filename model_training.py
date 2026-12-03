@@ -109,18 +109,29 @@ def _kickoff(row: Dict[str, Any], sport: str) -> Optional[str]:
 
 
 def _is_complete(row: Dict[str, Any], sport: str) -> bool:
-    status = str(row.get("status_short") or "").upper()
-    if sport == FOOTBALL:
-        home, away = row.get("home_goals"), row.get("away_goals")
-        if home is None or away is None:
-            return False
-        if status and status not in FOOTBALL_COMPLETE_STATUSES:
-            return False
-        return True
-    home, away = row.get("home_points"), row.get("away_points")
-    if home is None or away is None:
+    """A row is a result only with a terminal status *and* a final score.
+
+    A non-null score alone is not proof the match finished: abandoned, postponed
+    and suspended records can carry a score while the result is unresolved. The
+    status is therefore mandatory, never optional.
+    """
+    status = str(row.get("status_short") or "").strip().upper()
+    if not status:
         return False
-    if status and status not in BASKETBALL_COMPLETE_STATUSES:
+    if sport == FOOTBALL:
+        if status not in FOOTBALL_COMPLETE_STATUSES:
+            return False
+        home, away = row.get("home_goals"), row.get("away_goals")
+    else:
+        if status not in BASKETBALL_COMPLETE_STATUSES:
+            return False
+        home, away = row.get("home_points"), row.get("away_points")
+    if isinstance(home, bool) or isinstance(away, bool):
+        return False
+    try:
+        int(home)
+        int(away)
+    except (TypeError, ValueError):
         return False
     return True
 
@@ -151,7 +162,13 @@ def build_dataset(
         raise TrainingError(f"unsupported sport: {sport}")
     cutoff_text = str(cutoff)
     accepted: List[Dict[str, Any]] = []
-    rejected = {"incomplete": 0, "no_kickoff": 0, "no_identity": 0, "at_or_after_cutoff": 0}
+    rejected = {
+        "incomplete": 0,
+        "no_kickoff": 0,
+        "no_identity": 0,
+        "no_provenance": 0,
+        "at_or_after_cutoff": 0,
+    }
     seen = set()
     for row in rows:
         kickoff = _kickoff(row, sport)
@@ -160,6 +177,11 @@ def build_dataset(
             continue
         if kickoff >= cutoff_text:
             rejected["at_or_after_cutoff"] += 1
+            continue
+        # Source provenance is part of the data contract: a result whose origin
+        # is unknown cannot be audited later, so it is not a training example.
+        if not str(row.get("source") or "").strip():
+            rejected["no_provenance"] += 1
             continue
         if not _is_complete(row, sport):
             rejected["incomplete"] += 1
@@ -326,6 +348,9 @@ def fit_football_model(
         "defence": {k: round(v, 6) for k, v in defence.items()},
         "half_life_days": float(settings["half_life_days"]),
         "teams_seen": len(teams),
+        # Per-team completed-match counts let the production path feed a real
+        # sample size to the uncertainty model instead of inventing one.
+        "team_matches": {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams},
     }
     return params
 
@@ -417,6 +442,7 @@ def fit_basketball_model(
         "margin_std_dev": round(max(std, 1.0), 6),
         "half_life_days": float(settings["half_life_days"]),
         "teams_seen": len(teams),
+        "team_matches": {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams},
     }
 
 

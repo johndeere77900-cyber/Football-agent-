@@ -691,15 +691,51 @@ def predict_game(
     if not _valid_number(home_advantage):
         raise ValueError("BASKETBALL_HOME_ADVANTAGE_POINTS must be a finite number.")
 
-    expected_home = (home_for + away_against) / 2.0 + float(home_advantage)
-    expected_away = (home_against + away_for) / 2.0
+    # A promoted, versioned artefact is the authoritative underlying model when
+    # it covers both teams. Its per-team offence/defence ratings, learned home
+    # edge and margin spread replace the built-in average-plus-constant path;
+    # when it cannot score both teams the caller keeps that path unchanged.
+    trained_artifact = None
+    trained_points = None
+    try:
+        import active_model
+
+        trained_artifact = active_model.load_active("basketball")
+        if trained_artifact is not None:
+            trained_points = active_model.basketball_points(
+                trained_artifact,
+                [home_id, home_team.get("name")],
+                [away_id, away_team.get("name")],
+            )
+    except Exception:
+        trained_artifact = None
+        trained_points = None
+
+    margin_std = None
+    if trained_points is not None:
+        expected_home = trained_points["expected_home"]
+        expected_away = trained_points["expected_away"]
+        margin_std = trained_points["margin_std_dev"]
+        _model_inputs_payload.update(
+            {
+                "model_source": "trained_artifact",
+                "model_version": trained_points["model_version"],
+                "dataset_fingerprint": trained_points.get("dataset_fingerprint"),
+                "training_cutoff": trained_points.get("training_cutoff"),
+                "margin_std_dev": margin_std,
+                "expected_points": {"home": expected_home, "away": expected_away},
+            }
+        )
+    else:
+        expected_home = (home_for + away_against) / 2.0 + float(home_advantage)
+        expected_away = (home_against + away_for) / 2.0
 
     if not _valid_number(expected_home) or not _valid_number(expected_away) or expected_home < 0 or expected_away < 0:
         return _insufficient_prediction(game, "Unable to construct valid expected points.")
 
     # 1. MODEL -> RAW PROBABILITIES
     point_diff = expected_home - expected_away
-    p_home = _win_probability(point_diff)
+    p_home = _win_probability(point_diff, margin_std)
     p_away = _validate_probability(1.0 - p_home)
 
     total_expected = expected_home + expected_away
@@ -957,6 +993,10 @@ def predict_game(
             "source": "sports_knowledge",
             "evidence_status": "UNKNOWN",
         }
+
+    if trained_points is not None:
+        contract["model_version"] = trained_points["model_version"]
+        contract["model_source"] = "trained_artifact"
 
     contract.setdefault("model_inputs", _model_inputs_payload)
 

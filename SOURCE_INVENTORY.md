@@ -117,6 +117,12 @@ are not routable. Observing provider coverage is not the same as implementing it
 window, so NBA live state is `PARTIALLY_VERIFIED`: the scoreboard schema carries
 period/clock/score and the mapping is unit-tested, but no live NBA cycle was
 observed.
+* **2026-12-03 re-probe:** unauthenticated ESPN requests from this environment
+  returned HTTP 403 for both the NBA and soccer scoreboards (447/451-byte error
+  bodies), so final-result verification of the 29 eligible completed lifecycle
+  fixtures could not fetch a result. That is an access blockage at the provider
+  edge, not a parser or routing defect, and no result was inferred from stored
+  data to work around it.
 * No configured-competition live fixture was available at audit time, so
 repeated live polling, LIVE snapshot persistence and in-play prediction were not
 demonstrated against a real configured fixture. Existing unit tests cover those

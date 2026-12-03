@@ -141,6 +141,52 @@ def test_finished_without_live_window_verifies_grades_persists_and_recovers(monk
     assert history[0]["goals"] == {"home": 2, "away": 1}
 
 
+def test_prematch_prediction_settles_without_any_live_observation(monkeypatch):
+    """A missed polling cycle must not strand a PRE_MATCH prediction.
+
+    The lifecycle monitor is never called here: verify_results() itself must
+    settle an old PRE_MATCH snapshot from verified terminal evidence, while a
+    fixture still inside its playing window stays untouched.
+    """
+    recent = _seed(
+        lifecycle_id="football:espn_soccer:9101",
+        canonical_fixture_key="espn_soccer:9101",
+        provider="espn_soccer",
+        provider_fixture_id="9101",
+        stage="PREMATCH_SNAPSHOT_SAVED",
+        kickoff_at=_iso(-1),
+    )
+    _save_snapshot(recent, key_suffix="PRE_MATCH_RECENT")
+
+    old = _seed(
+        lifecycle_id="football:espn_soccer:9001",
+        canonical_fixture_key="espn_soccer:9001",
+        provider="espn_soccer",
+        provider_fixture_id="9001",
+        stage="PREMATCH_SNAPSHOT_SAVED",
+        kickoff_at=_iso(-4),
+    )
+    _save_snapshot(old, key_suffix="PRE_MATCH_OLD")
+
+    _canonical_resolver(monkeypatch)
+    monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *args, **kwargs: _finished_payload())
+    monkeypatch.setattr(storage, "save_verified_live_result", lambda **kwargs: {"saved": True})
+
+    result = live_lifecycle.verify_results()
+    assert result["verified"] == 1
+    assert result["graded_rows"] == 1
+    assert result["deferred_in_play"] >= 1
+    assert lstore.get_lifecycle(old["lifecycle_id"])["stage"] == "HISTORICAL_RECORD_UPDATED"
+    assert lstore.get_lifecycle(recent["lifecycle_id"])["stage"] == "PREMATCH_SNAPSHOT_SAVED"
+    graded = _grading_keys()
+    assert graded, "the PRE_MATCH snapshot must be graded from the verified result"
+
+    # A repeat run cannot duplicate the ledger or re-verify the settled fixture.
+    again = live_lifecycle.verify_results()
+    assert again["graded_rows"] == 0
+    assert _grading_keys() == graded
+
+
 def _grading_keys():
     rows = lstore.list_gradings_for_lifecycle(row["lifecycle_id"]) if hasattr(
         lstore, "list_gradings_for_lifecycle"

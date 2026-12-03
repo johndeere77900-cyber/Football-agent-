@@ -104,7 +104,19 @@ evaluates the candidate on chronological validation and holdout periods, gates
 promotion on sample size and log-loss regression (including per competition),
 and stores versioned artefacts whose `status` is the only mutable field, so
 promotion and rollback restore the previous working model rather than just a
-calibrator. `live_lifecycle.monitor()`
+calibrator. That training layer is not isolated: `active_model.py` loads the
+`active` artefact and hands it to the real predictors. Football feeds the
+artefact's per-team attack/defence and learned home/away base goal rates into
+`prediction_engine` (which uses the base rates per side and keeps the historical
+feature ratios as the fallback for an unseen club or no active artefact), and
+basketball replaces the built-in expected-points path with the artefact's
+ratings, home edge and margin spread. The artefact version, dataset fingerprint
+and training cutoff are written into the contract and into each immutable
+PRE_MATCH/LIVE snapshot, so no prediction claims a model version that did not
+produce it. Training only writes `candidate` rows; `promote()` and `rollback()`
+are explicit operator calls.
+
+`live_lifecycle.monitor()`
 polls the tracked fixture id on the scoreboard, rejects a stale or clockless
 payload, records the observation and freshness, and `_inplay_snapshot()` creates
 a separate immutable `LIVE` snapshot whose base expected goals come from stored

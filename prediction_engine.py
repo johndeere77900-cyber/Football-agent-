@@ -427,17 +427,25 @@ def predict_from_features(
     data_cutoff_timestamp = format_utc_iso(dt_cutoff)
 
     # 1. MODEL -> RAW PROBABILITIES
+    # A promoted model artefact learns separate home and away base goal rates.
+    # When they are supplied the engine uses them per side; the historical
+    # feature path leaves them unset and keeps the single league average.
+    home_base_goals = float(features.get("home_league_avg_goals", league_avg_goals))
+    away_base_goals = float(features.get("away_league_avg_goals", league_avg_goals))
+    if home_base_goals <= 0 or away_base_goals <= 0:
+        raise ValueError("Per-side base goal rates must be positive.")
+
     home_xg = poisson_model.expected_goals(
         features["home_attack"],
         features["away_defence"],
-        league_avg_goals,
+        home_base_goals,
         is_home=True,
     )
 
     away_xg = poisson_model.expected_goals(
         features["away_attack"],
         features["home_defence"],
-        league_avg_goals,
+        away_base_goals,
         is_home=False,
     )
 

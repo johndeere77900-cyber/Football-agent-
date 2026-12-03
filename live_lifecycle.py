@@ -1234,6 +1234,12 @@ def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
         home_team=prediction.get("home_team"),
         away_team=prediction.get("away_team"),
         prediction_context="PRE_MATCH",
+        # The exact model version that produced this prediction is part of the
+        # immutable snapshot, so a later promotion never rewrites history.
+        model_version=prediction.get("model_version")
+        or (model_inputs.get("model_version") if isinstance(model_inputs, dict) else None),
+        feature_version=prediction.get("feature_version"),
+        calibration_version=prediction.get("calibration_version"),
         data_cutoff_timestamp=exact_inputs.get("data_cutoff_timestamp") or timestamp,
         markets=prediction.get("markets"),
         features=engineered_features,
@@ -1376,6 +1382,9 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
         home_team=prediction.get("home_team"),
         away_team=prediction.get("away_team"),
         prediction_context="PRE_MATCH",
+        model_version=prediction.get("model_version") or exact_inputs.get("model_version"),
+        feature_version=prediction.get("feature_version") or exact_inputs.get("feature_version"),
+        calibration_version=prediction.get("calibration_version"),
         data_cutoff_timestamp=exact_inputs.get("data_cutoff_timestamp") or timestamp,
         markets=prediction.get("markets"),
         features=exact_inputs.get("features") if isinstance(exact_inputs.get("features"), dict) else None,
@@ -1883,6 +1892,9 @@ def _inplay_snapshot(row: Dict[str, Any], payload: Dict[str, Any]) -> Optional[i
         home_team=prediction.get("home_team"),
         away_team=prediction.get("away_team"),
         prediction_context="LIVE",
+        model_version=prediction.get("model_version"),
+        feature_version=prediction.get("feature_version"),
+        calibration_version=prediction.get("calibration_version"),
         data_cutoff_timestamp=prediction.get("data_cutoff_timestamp") or _now(),
         markets=prediction.get("markets"),
         confidence=prediction.get("confidence"),
@@ -2325,8 +2337,12 @@ def verify_results(limit: Optional[int] = None, sport: Optional[str] = None) -> 
     # row is only verified when the provider reports a finished status; while it
     # is still in play it is deferred without touching its live state.
     in_play_stages = ("LIVE", "INPLAY_OBSERVATION_RECORDED")
+    # A PRE_MATCH prediction must remain gradeable even when the bot never
+    # observed the match in play: a missed polling cycle must not strand it.
+    # Such a row is only settled once the match can actually have finished.
     rows = lstore.list_lifecycles(
         stages=[
+            "PREMATCH_SNAPSHOT_SAVED",
             "LIVE",
             "INPLAY_OBSERVATION_RECORDED",
             "FINAL_RESULT_PENDING",
@@ -2343,6 +2359,22 @@ def verify_results(limit: Optional[int] = None, sport: Optional[str] = None) -> 
             retrying += 1
             continue
         try:
+            if row.get("stage") == "PREMATCH_SNAPSHOT_SAVED":
+                kickoff_dt = _parse(row.get("kickoff_at"))
+                if kickoff_dt is None:
+                    lstore.update_lifecycle(
+                        row["lifecycle_id"],
+                        error_state="kickoff_unknown_for_settlement",
+                        error_class="missing_kickoff",
+                    )
+                    retrying += 1
+                    continue
+                if dt.datetime.now(dt.timezone.utc) - kickoff_dt < dt.timedelta(hours=3):
+                    # Still inside the plausible playing window: leave it to the
+                    # live monitor and never settle it early.
+                    deferred_in_play += 1
+                    continue
+                row = _advance(row, "FINAL_RESULT_PENDING")
             if row.get("stage") == "FINAL_RESULT_PENDING" or row.get("stage") in in_play_stages:
                 provider, reason = _provider_eligible(row, "final_result", "score")
                 if not provider:

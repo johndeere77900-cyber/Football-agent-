@@ -1559,27 +1559,57 @@ def predict_fixture(
         )
     )
 
-    features = (
-        prediction_engine.build_historical_features(
-            historical_snapshot={
-                "home": home_feature,
-                "away": away_feature,
-            },
-            recent_snapshot={
-                "home": recent_home,
-                "away": recent_away,
-            },
-            h2h_snapshot=h2h,
-            league_avg_goals=league_avg_goals,
+    # A promoted, versioned artefact from model_training is the authoritative
+    # underlying model when it covers both clubs. The historical feature path
+    # remains the fallback for an unseen team or a deployment without an active
+    # artefact, so no strength is ever invented.
+    active_artifact = None
+    artifact_features = None
+    try:
+        import active_model
+
+        active_artifact = active_model.load_active("football")
+        if active_artifact is not None:
+            artifact_features = active_model.football_features(
+                active_artifact,
+                [c_home_id, home_team["id"], home_team["name"]],
+                [c_away_id, away_team["id"], away_team["name"]],
+            )
+    except Exception:
+        active_artifact = None
+        artifact_features = None
+
+    if artifact_features is not None:
+        features = artifact_features
+        # The artefact was fitted on settled results without an Elo blend, so
+        # production must not add one after the fact: that would change the
+        # probabilities away from what was evaluated.
+        model_elo_probabilities = None
+        model_elo_weight = 0.0
+    else:
+        features = (
+            prediction_engine.build_historical_features(
+                historical_snapshot={
+                    "home": home_feature,
+                    "away": away_feature,
+                },
+                recent_snapshot={
+                    "home": recent_home,
+                    "away": recent_away,
+                },
+                h2h_snapshot=h2h,
+                league_avg_goals=league_avg_goals,
+            )
         )
-    )
+        model_elo_probabilities = elo_probabilities
+        model_elo_weight = config.ELO_BLEND_WEIGHT
 
     now_utc = time_utils.format_utc_iso(datetime.now(timezone.utc))
     prediction = (
         prediction_engine.predict_from_features(
             features,
-            elo_probabilities=elo_probabilities,
-            elo_weight=config.ELO_BLEND_WEIGHT,
+            elo_probabilities=model_elo_probabilities,
+            elo_weight=model_elo_weight,
             calibrator=_load_active_calibrator("football", league["id"], league["season"], now_utc),
             prediction_timestamp=now_utc,
             data_cutoff_timestamp=now_utc,
@@ -1598,13 +1628,20 @@ def predict_fixture(
     # the model, never a later reconstruction of database state.
     prediction["model_inputs"] = {
         "features": dict(features),
-        "elo_probabilities": dict(elo_probabilities) if elo_probabilities is not None else None,
-        "elo_weight": config.ELO_BLEND_WEIGHT,
+        "elo_probabilities": dict(model_elo_probabilities) if model_elo_probabilities is not None else None,
+        "elo_weight": model_elo_weight,
         "prediction_timestamp": now_utc,
         "data_cutoff_timestamp": now_utc,
-        "model_version": getattr(config, "MODEL_VERSION", None),
+        "model_version": (artifact_features or {}).get("model_version")
+        or getattr(config, "MODEL_VERSION", None),
+        "model_source": "trained_artifact" if artifact_features is not None else "feature_pipeline",
         "feature_version": getattr(config, "FEATURE_VERSION", None),
     }
+    if artifact_features is not None:
+        prediction["model_version"] = artifact_features["model_version"]
+        prediction["model_source"] = "trained_artifact"
+        prediction["model_inputs"]["dataset_fingerprint"] = artifact_features.get("dataset_fingerprint")
+        prediction["model_inputs"]["training_cutoff"] = artifact_features.get("training_cutoff")
 
     prov_meta = provider_meta or {}
     provenance_info = {
@@ -1741,6 +1778,26 @@ def predict_fixture(
                     away_cards,
                 )
             )
+
+    # A LIVE prediction is rebuilt into a fresh contract above, so the model
+    # version and its exact inputs are re-attached here to keep every context
+    # (PRE_MATCH and LIVE) traceable to one versioned artefact.
+    if artifact_features is not None:
+        prediction["model_version"] = artifact_features["model_version"]
+        prediction["model_source"] = "trained_artifact"
+        inputs = prediction.get("model_inputs")
+        if not isinstance(inputs, dict):
+            inputs = {
+                "features": dict(features),
+                "prediction_timestamp": now_utc,
+                "data_cutoff_timestamp": now_utc,
+                "feature_version": getattr(config, "FEATURE_VERSION", None),
+            }
+        inputs["model_version"] = artifact_features["model_version"]
+        inputs["model_source"] = "trained_artifact"
+        inputs["dataset_fingerprint"] = artifact_features.get("dataset_fingerprint")
+        inputs["training_cutoff"] = artifact_features.get("training_cutoff")
+        prediction["model_inputs"] = inputs
 
     # Knowledge context is provenance, never a prediction input. It records
     # whether the competition edition and participant universe are confirmed,
