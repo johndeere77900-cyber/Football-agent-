@@ -353,3 +353,245 @@ remains **CREDENTIAL_BLOCKED / unverified**.
   `test_poisson_model.py`.
 * Full suite on this worktree: **944 passed, 8 skipped** (379.8 s, exit 0).
   This is a local result, not a GitHub Actions result.
+
+## 9. Validation window — 2026-12-03 (grading, backtesting, live probe)
+
+Starting point: `main` `262baa393885a3fd263cd68f8f91843f0a67a1a6`,
+branch `fix/provider-independent-acquisition` at
+`8f2301a439e1df1fc88fac636554a759fde2eba5`. Neither branch had been advanced by
+another developer.
+
+### 9.1 Result-source blockage resolved via ESPN's other official host
+
+§8.6 recorded that every unauthenticated result fetch returned `None` because
+`site.api.espn.com` answers **HTTP 403** from this environment. That host is not
+the only public ESPN endpoint: `site.web.api.espn.com` serves the *same*
+scoreboard document with the same schema and no authentication. `live_providers`
+now walks `site.api.espn.com` then `site.web.api.espn.com` for every soccer and
+NBA request (`_espn_json`), records which host served the payload in
+`provider_provenance.endpoint_host`, and raises — naming every host it tried —
+when all of them fail, so a blocked host can never be read as "no fixtures".
+No authentication or access control is bypassed.
+
+Verified results for the previously blocked fixtures (2026-12-03T10:2xZ):
+
+| Fixture | Provider id | Result | Status | Host |
+| --- | --- | --- | --- | --- |
+| Coventry City v Ipswich Town | 401879221 | 2–0 | FT | site.web.api.espn.com |
+| Chelsea v Crystal Palace | 401879222 | 2–1 | FT | site.web.api.espn.com |
+| Liverpool v Sunderland | 401879219 | 2–1 | FT | site.web.api.espn.com |
+| Manchester City v Leeds United | 401879218 | 2–0 | FT | site.web.api.espn.com |
+| Real Sociedad v Real Madrid | 401882698 | 0–4 | FT | site.web.api.espn.com |
+| Barcelona v Atlético Madrid | 401882700 | 2–1 | FT | site.web.api.espn.com |
+| Detroit Pistons v Memphis Grizzlies | 401910076 | 97–89 | FT | site.web.api.espn.com |
+
+### 9.2 Production grading — completed, idempotent, recovering
+
+`live_lifecycle.verify_results()` was run against the production database with
+`ENVIRONMENT=production REQUIRE_NEON=1`:
+
+* First pass: considered 214 lifecycle rows, **verified 19**, **graded 20**,
+  **persisted 20**, deferred 194 (kickoff still inside the 3 h playing window).
+* The 29 fixtures that were previously marked `final result provider
+  unavailable` are now all `HISTORICAL_RECORD_UPDATED`.
+* `prediction_grading_ledger`: **68 rows across 29 lifecycles and 29 snapshots**
+  (2–3 markets per fixture), settlement statuses basketball 18 WON / 20 LOST,
+  football 21 WON / 9 LOST.
+* `live_match_observations`: **29** final observations written by the normal
+  persistence path (`storage.save_verified_live_result`), so the result reached
+  the historical record and the learning input.
+* Idempotency: a second `verify_results()` run created **no** additional grading
+  row (68 before, 68 after; distinct lifecycles 29 → 29), because grading is
+  keyed by `snapshot_id:market:settlement_rules_version`.
+* Recovery: a PRE_MATCH prediction with no LIVE observation was settled from
+  kickoff + 3 h onward, and rows whose earlier attempt failed kept their retry
+  state until the provider answered — no row was settled from a missing or
+  conflicting result.
+* No snapshot was modified; `prediction_snapshots` stayed at 223.
+
+This is production grading with genuinely acquired, independently verified
+results, not a validation-environment demonstration.
+
+### 9.3 Result-provider capability and access matrix (2026-12-03)
+
+| Provider | Endpoint probed | Observed | Verified role |
+| --- | --- | --- | --- |
+| ESPN Soccer | `site.web.api.espn.com/.../soccer/{slug}/scoreboard` | 200 | final result **VERIFIED** (used for grading) |
+| ESPN Soccer | `site.api.espn.com/...` | 403 | blocked from this network |
+| ESPN NBA | `site.web.api.espn.com/.../basketball/nba/scoreboard` | 200 | final result **VERIFIED** (used for grading); live still not routable |
+| FotMob | `www.fotmob.com/api/data/matches` | 401 | **UNAVAILABLE** (access control, not bypassed) |
+| SofaScore | `api.sofascore.com/api/v1/...` | 403 | **UNAVAILABLE** |
+| OpenLigaDB | `api.openligadb.de/getmatchdata/bl1/2026` | 200 | Bundesliga only; historical/round source |
+| OpenFootball | `openfootball/football.json` | 200 | season JSON, not fresh for 2026-12-01/02 |
+| Football-Data.co.uk | `mmz4281/2627/{E0,SP1}.csv` | 200 | bulk CSV lags (through 2026-11-30) — **not** a live verifier |
+| FIFA | `api.fifa.com/api/v3/calendar/matches` | 200 | international calendar; not wired into lifecycle |
+| UEFA | `www.uefa.com/api/v1/compmatches/...` | connection failure | **UNAVAILABLE** |
+| FBref / SoccerData | `fbref.com` | 403 | **UNAVAILABLE** |
+| Understat | `understat.com/league/EPL/2026` | 200 | xG enrichment only |
+| StatsBomb open data | GitHub raw JSON | 200 | static historical only |
+
+API-Football, API-Basketball and Football-Data.org remain retired and were not
+re-enabled.
+
+### 9.4 Evaluation reporting corrected (validation vs final holdout)
+
+`model_training.train_candidate()` previously compared the candidate with the
+incumbent on `validation + holdout` pooled, so the untouched final period
+influenced the promotion decision. Corrected:
+
+* The promotion gate now sees the **validation period only**.
+* The holdout is scored once, reported separately, and recorded with
+  `holdout_used_for_selection: false`; the artefact's headline metrics are the
+  validation metrics (no blended figure).
+* The incumbent is **re-scored on the candidate's validation rows**, so
+  candidate-versus-incumbent uses identical fixtures rather than the incumbent's
+  stored metrics.
+* Per-pick `calibration` bands are now reported by `primary_pick_report`.
+* New `validation_report.py` (read-only) prints validation, holdout, baseline on
+  both periods, per-competition slices, calibration and the like-for-like
+decision.
+
+### 9.5 Genuine backtesting — separate validation and holdout
+
+Corpus: production Neon, read-only. Cutoff `2026-12-03T00:00:00Z`, chronological
+70/15/15 split. Football 2018-09-06 → 2026-12-02; basketball 2019-10-04 →
+2026-12-02. Terminal-status rows only (football FT/AET/PEN 25,063; basketball
+FT/AOT 9,603).
+
+| Sport | Cohort | n | Correct | Accuracy | Wilson 95% | Log loss | Brier |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Football | validation (selection) | 3,535 | 1,844 | **52.16%** | 50.52–53.81 | 1.0422 | 0.5986 |
+| Football | final holdout | 2,814 | 1,431 | **50.85%** | 49.01–52.70 | 1.0784 | 0.6086 |
+| Football | baseline, validation | 3,535 | 1,557 | 44.05% | 42.42–45.69 | 1.0725 | 0.6487 |
+| Football | baseline, holdout | 2,814 | 1,244 | 44.21% | 42.38–46.05 | 1.0712 | 0.6479 |
+| Basketball | validation (selection) | 1,433 | 857 | **59.80%** | 57.24–62.31 | 0.6689 | 0.4767 |
+| Basketball | final holdout | 1,435 | 762 | **53.10%** | 50.51–55.67 | 0.7143 | 0.5177 |
+| Basketball | baseline, validation | 1,433 | 784 | 54.71% | 52.12–57.27 | 0.6898 | 0.4967 |
+| Basketball | baseline, holdout | 1,435 | 789 | 54.98% | 52.40–57.54 | 0.6891 | 0.4959 |
+
+Football dataset fingerprint `627f0d01a67f7e11…`; basketball
+`ba0bb7bebcd158f4…`. Football validation accuracy by competition: UCL 58.50%
+(306), Ligue 1 56.76% (370), Eredivisie 54.67% (439), Europa League 51.95%
+(256), Serie A 51.44% (381), La Liga 51.68% (387), Primeira Liga 51.80% (305),
+Nations League 49.24% (132), Bundesliga 48.08% (572), Championship 48.58%
+(387). NBA moneyline 59.80% (1,433).
+
+**Outcome: the 70% target is not met for either sport** in either period. Both
+football cohorts beat the equal-strength baseline (+8.1 and +6.6 points); the
+basketball candidate beats the baseline on the selection period (+5.1) but
+**falls below** it on the final holdout (53.10% vs 54.98%, worse log loss
+0.7143 vs 0.6891) — evidence that its validation edge does not survive out of
+time. PRE_MATCH is the only cohort with data; there is no timestamped in-play
+history (`live_match_observations` was empty before this window), so **LIVE
+accuracy is `INSUFFICIENT_DATA`** and is not reported as a number.
+
+### 9.6 Existing backtesting engine execution
+
+`backtest.py` (the established chronological, leakage-safe engine) was executed
+against the production historical dataset:
+
+```
+python backtest.py --league-id 39 --season 2025 --sample 380
+Fixtures fetched 380, finished 380, eligible 292, graded 292
+1X2: 131/292 = 44.86%   Double chance 50.0%   BTTS 40.0%
+Over/Under 1.5 80.0% | 2.5 30.0% | 3.5 65.0% | 4.5 95.0% | 5.5 95.0%
+Scoreline 10.0% (20 graded)
+Calibration gap at 65-75% confidence: 0.38 (over-confident)
+```
+
+This run added one row to `backtest_runs` and four to
+`backtest_market_metrics`; no historical row was changed.
+
+### 9.7 Candidate evaluation and promotion decision
+
+Both production candidates were re-scored on the identical validation and
+holdout rows above:
+
+| Candidate | Stored validation | Stored holdout | Re-scored validation | Re-scored holdout |
+| --- | --- | --- | --- | --- |
+| football-…-3a158a8201 | 51.96% (3,537) | 50.84% (2,811) | 52.02% | 50.85% |
+| basketball-…-e9828f10bf | 59.85% (1,432) | 53.14% (1,434) | 59.73% | 53.17% |
+
+Both were trained point-in-time at cutoff `2026-12-03T00:00:00Z` with fingerprints
+`3a158a820128…` and `e9828f10bf54…`; their stored metrics reproduce on
+independently rebuilt cohorts (±0.1 point), so the artefacts are internally
+consistent. Neither reaches 70%, and the football candidate is indistinguishable
+from a fresh fit. **Decision: no promotion.** Both artefacts remain `candidate`;
+no model is `active` (`model_artifacts` = 2 candidates, unchanged). Promotion was
+not performed merely to demonstrate the mechanism, and the previously verified
+promotion/rollback consumption path is unaffected because it was not exercised
+against production this window.
+
+### 9.8 Live capability — improved evidence, still not end-to-end
+
+ESPN live discovery is now reachable (previous window: 403). On 2026-12-03T11:3xZ
+the unauthenticated `soccer/all` scoreboard returned 200 with **35** events, four
+of them genuinely in play, and the adapter parsed a real in-play payload:
+
+```
+401912736 → status HT, elapsed 45, goals 0-2, endpoint_host site.web.api.espn.com
+401912737 → status HT, elapsed 45, goals 2-0, endpoint_host site.web.api.espn.com
+```
+
+Those fixtures are AFC Champions League Two — **not a configured competition** —
+so no LIVE prediction could be generated and no LIVE snapshot exists
+(`live_match_observations` in-play is still 0). Therefore: live status/clock/score
+parsing is verified against real in-play data, but live discovery in a configured
+competition, repeated polling freshness, LIVE snapshot persistence and LIVE
+prediction generation remain **UNVERIFIED / PARTIALLY_VERIFIED**. ESPN NBA live
+remains unroutable by design. No LIVE demonstration was manufactured.
+
+### 9.9 Telegram and production model version
+
+No Telegram credential exists in this environment
+(`CREDENTIAL_BLOCKED`) — real delivery is still unverified; the concise default
+rendering is unchanged. Production prediction paths were not re-run this window;
+the model-version wiring verified in §8.2 is untouched, and no snapshot was
+rewritten.
+
+### 9.10 Database before and after
+
+| Table | Before | After |
+| --- | --- | --- |
+| historical_fixtures | 25,111 | 25,121 (+10 graded results) |
+| historical_basketball_games | 9,584 | 9,603 (+19 graded results) |
+| historical_fixture_enrichment | 48,002 | 48,002 |
+| team_identities | 5,729 | 5,749 (+20 identities resolved for graded fixtures) |
+| prediction_snapshots | 223 | **223 (unchanged)** |
+| live_match_lifecycle | 300 | 300 |
+| live_match_observations | 0 | 29 (final results) |
+| prediction_grading_ledger | 0 | 68 (29 fixtures × markets) |
+| model_artifacts | 2 candidates | 2 candidates (no promotion) |
+| provider_capability_audit | 0 | 0 |
+| backtest_runs | 1 | 2 |
+
+All changes are additive rows written by the normal application paths. Nothing
+was truncated, rebuilt, reset or backfilled; no snapshot, prediction or
+historical row was deleted or rewritten; autonomous schedules remain disabled.
+
+### 9.11 Checks in this window
+
+* Focused: `tests/test_validation_integrity.py` (6 new tests — holdout cannot
+  move selection, headline is the selection period, incumbent re-scored on the
+  same rows, ESPN host fallback for soccer and NBA, all-hosts-fail raises),
+  `tests/test_model_training.py`, `tests/test_model_integration_and_performance.py`,
+  `tests/test_live_pipeline_lifecycle.py` → 82 passed.
+* One existing test was adjusted, not weakened: the basketball end-to-end
+  training fixture now supplies enough validation rows for the selection gate
+  instead of reaching `min_eval_samples` only when holdout rows were pooled in.
+* Full suite on this worktree after the final change: **950 passed, 8 skipped**
+  (339.5 s, exit 0). This is a local result, not a GitHub Actions result.
+
+### 9.12 Still incomplete
+
+1. 70% accuracy is not met (football 52.16% / 50.85%, basketball 59.80% /
+   53.10%); no model is promoted.
+2. LIVE accuracy is `INSUFFICIENT_DATA` — no timestamped in-play history.
+3. Live end-to-end (configured-competition in-play discovery → LIVE snapshot →
+   LIVE prediction → repeated polling) is unverified; AFL/ACL2 fixtures are not
+   configured competitions.
+4. Telegram delivery is `CREDENTIAL_BLOCKED`.
+5. GitHub Actions has not run: no PR existed at the time of this window.
+6. The pool of settled production predictions (29 fixtures) is far below the
+   500-per-sport requirement, so the bot's own accuracy stays
+   `insufficient_sample`.

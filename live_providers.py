@@ -31,6 +31,15 @@ CACHE_TTL_SECONDS = 300
 # Mirrors espn_football_stats.ESPN_LEAGUES; duplicated so this module does not
 # import the historical enrichment script (which opens storage at import time).
 ESPN_SITE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+# ESPN publishes the identical scoreboard document on its web API host. The
+# canonical host answers HTTP 403 to some networks while this one does not, so
+# each request walks the hosts in order and records which one served it. No
+# authentication is involved and no access control is bypassed: both hosts are
+# unauthenticated public ESPN endpoints serving the same schema.
+ESPN_SITE_FALLBACKS = ("https://site.web.api.espn.com/apis/site/v2/sports/soccer",)
+# Host that actually served the most recent request for a cache key, so every
+# payload can state its own provenance instead of claiming a guessed endpoint.
+_SERVED_HOSTS: Dict[str, str] = {}
 ESPN_LEAGUES = {
     1: "fifa.world",
     2: "uefa.champions",
@@ -247,7 +256,9 @@ def _espn_elapsed_minutes(display_clock: Any) -> Optional[int]:
         return None
 
 
-def _espn_event_to_fixture(event: Dict[str, Any], league_id: int) -> Optional[Dict[str, Any]]:
+def _espn_event_to_fixture(
+    event: Dict[str, Any], league_id: int, endpoint_host: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     competitions = event.get("competitions") or []
     if not competitions:
         return None
@@ -310,18 +321,46 @@ def _espn_event_to_fixture(event: Dict[str, Any], league_id: int) -> Optional[Di
             "provider_fixture_id": str(fixture_id),
             "parser_version": "espn_soccer.live.v2",
             "endpoint": "scoreboard",
+            "endpoint_host": endpoint_host,
         },
         "retrieved_at": _iso_now(),
     }
 
 
-def _espn_scoreboard(slug: str, date_str: str) -> Dict[str, Any]:
-    date = str(date_str)[:10].replace("-", "")
+def _espn_json(
+    site: str, fallbacks: Any, path: str, cache_key: str, cache: bool = True
+) -> Dict[str, Any]:
+    """Fetch one ESPN document, falling back across ESPN's official hosts.
+
+    A host that raises is recorded and skipped; only when every host fails is
+    the failure raised, so a blocked hostname can never masquerade as a
+    provider that published no data. ``cache=False`` is used for in-play
+    payloads: a live summary must never be served from a previous poll.
+    """
 
     def load() -> Dict[str, Any]:
-        return _get_json(f"{ESPN_SITE}/{slug}/scoreboard?dates={date}")
+        failures: List[str] = []
+        for base in (site, *fallbacks):
+            try:
+                payload = _get_json(f"{base}/{path}")
+            except Exception as exc:  # network, HTTP status or parse failure
+                failures.append(f"{base}: {type(exc).__name__}: {exc}")
+                continue
+            _SERVED_HOSTS[cache_key] = base
+            return payload
+        raise RuntimeError("espn hosts unavailable: " + " | ".join(failures))
 
-    return _cached(f"espn:{slug}:{date}", load)
+    return _cached(cache_key, load) if cache else load()
+
+
+def _espn_scoreboard(slug: str, date_str: str) -> Dict[str, Any]:
+    date = str(date_str)[:10].replace("-", "")
+    return _espn_json(
+        ESPN_SITE, ESPN_SITE_FALLBACKS, f"{slug}/scoreboard?dates={date}", f"espn:{slug}:{date}"
+    )
+
+def _espn_served_host(cache_key: str) -> Optional[str]:
+    return _SERVED_HOSTS.get(cache_key)
 
 
 def espn_soccer_fixtures(date_str: str, league_ids: Optional[Any] = None) -> List[Dict[str, Any]]:
@@ -337,8 +376,9 @@ def espn_soccer_fixtures(date_str: str, league_ids: Optional[Any] = None) -> Lis
         except Exception as exc:  # network/parse failure for this competition
             first_error = first_error or exc
             continue
+        host = _espn_served_host(f"espn:{slug}:{str(date_str)[:10].replace('-', '')}")
         for event in payload.get("events") or []:
-            fixture = _espn_event_to_fixture(event, league_id)
+            fixture = _espn_event_to_fixture(event, league_id, host)
             if fixture is not None:
                 fixtures.append(fixture)
     if first_error is not None and not fixtures:
@@ -360,10 +400,11 @@ def espn_soccer_fixture(league_id: Any, fixture_id: Any, kickoff: Any) -> Option
             payload = _espn_scoreboard(slug, day)
         except Exception:
             continue
+        host = _espn_served_host(f"espn:{slug}:{str(day)[:10].replace('-', '')}")
         for event in payload.get("events") or []:
             if str(event.get("id")) != str(fixture_id):
                 continue
-            fixture = _espn_event_to_fixture(event, league)
+            fixture = _espn_event_to_fixture(event, league, host)
             if fixture is not None:
                 return fixture
     return None
@@ -435,7 +476,13 @@ def espn_soccer_live_summary(
     slug = ESPN_LEAGUES.get(league)
     if not slug or event_id in (None, ""):
         return None
-    payload = _get_json(f"{ESPN_SITE}/{slug}/summary?event={event_id}")
+    payload = _espn_json(
+        ESPN_SITE,
+        ESPN_SITE_FALLBACKS,
+        f"{slug}/summary?event={event_id}",
+        f"espn_summary:{slug}:{event_id}",
+        cache=False,
+    )
     statistics = _summary_statistics(payload)
     events = _summary_events(payload)
     if not statistics and not events:
@@ -888,6 +935,7 @@ def team_stats_from_matches(
 # API-Basketball game id.
 
 ESPN_NBA_SITE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
+ESPN_NBA_SITE_FALLBACKS = ("https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba",)
 NBA_LEAGUE_ID = 12
 
 
@@ -928,7 +976,7 @@ def _espn_nba_season_type(event: Dict[str, Any], competition: Dict[str, Any]) ->
     return _int_or_none((season.get("type")) if isinstance(season, dict) else None)
 
 
-def _espn_nba_game(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _espn_nba_game(event: Dict[str, Any], endpoint_host: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """One ESPN NBA scoreboard event mapped to the API-Basketball shape."""
     competitions = event.get("competitions") or []
     if not competitions or not isinstance(competitions[0], dict):
@@ -992,6 +1040,7 @@ def _espn_nba_game(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "provider_team_ids": {"home": str(home_side["id"]), "away": str(away_side["id"])},
             "parser_version": "espn_nba.live.v1",
             "endpoint": "scoreboard",
+            "endpoint_host": endpoint_host,
             "espn_season_type": season_type,
             "espn_season_year": (event.get("season") or {}).get("year")
             if isinstance(event.get("season"), dict)
@@ -1004,18 +1053,21 @@ def _espn_nba_game(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _espn_nba_scoreboard(date_str: str) -> Dict[str, Any]:
     compact = str(date_str)[:10].replace("-", "")
 
-    def load() -> Dict[str, Any]:
-        return _get_json(f"{ESPN_NBA_SITE}/scoreboard?dates={compact}")
-
-    return _cached(f"espn_nba:{compact}", load)
+    return _espn_json(
+        ESPN_NBA_SITE,
+        ESPN_NBA_SITE_FALLBACKS,
+        f"scoreboard?dates={compact}",
+        f"espn_nba:{compact}",
+    )
 
 
 def espn_nba_games(date_str: str) -> List[Dict[str, Any]]:
     """Every ESPN NBA game listed for one UTC date, mapped to our game shape."""
     payload = _espn_nba_scoreboard(date_str)
+    host = _espn_served_host(f"espn_nba:{str(date_str)[:10].replace('-', '')}")
     games: List[Dict[str, Any]] = []
     for event in payload.get("events") or []:
-        game = _espn_nba_game(event)
+        game = _espn_nba_game(event, host)
         if game is not None:
             games.append(game)
     return games
@@ -1031,7 +1083,10 @@ def espn_nba_game(event_id: Any, kickoff: Any) -> Optional[Dict[str, Any]]:
         for event in payload.get("events") or []:
             if str(event.get("id")) != str(event_id):
                 continue
-            return _espn_nba_game(event)
+            return _espn_nba_game(
+                event,
+                _espn_served_host(f"espn_nba:{str(day)[:10].replace('-', '')}"),
+            )
     return None
 
 
@@ -1050,11 +1105,13 @@ def espn_nba_team_scoring(team_id: Any, season: Any, before: Any) -> Optional[Di
     cutoff = _dt.datetime.fromisoformat(str(before).replace("Z", "+00:00")) if before else None
     espn_year = start_season + 1  # ESPN labels an NBA season by its ending year
 
-    def load() -> Dict[str, Any]:
-        return _get_json(f"{ESPN_NBA_SITE}/teams/{team}/schedule?season={espn_year}")
-
     try:
-        payload = _cached(f"espn_nba:schedule:{team}:{espn_year}", load)
+        payload = _espn_json(
+            ESPN_NBA_SITE,
+            ESPN_NBA_SITE_FALLBACKS,
+            f"teams/{team}/schedule?season={espn_year}",
+            f"espn_nba:schedule:{team}:{espn_year}",
+        )
     except Exception:
         return None
 

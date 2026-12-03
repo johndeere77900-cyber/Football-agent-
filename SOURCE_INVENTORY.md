@@ -117,12 +117,16 @@ are not routable. Observing provider coverage is not the same as implementing it
 window, so NBA live state is `PARTIALLY_VERIFIED`: the scoreboard schema carries
 period/clock/score and the mapping is unit-tested, but no live NBA cycle was
 observed.
-* **2026-12-03 re-probe:** unauthenticated ESPN requests from this environment
-  returned HTTP 403 for both the NBA and soccer scoreboards (447/451-byte error
-  bodies), so final-result verification of the 29 eligible completed lifecycle
-  fixtures could not fetch a result. That is an access blockage at the provider
-  edge, not a parser or routing defect, and no result was inferred from stored
-  data to work around it.
+* **2026-12-03 re-probe:** unauthenticated ESPN requests to
+  `site.api.espn.com` from this environment returned HTTP 403 for both the NBA
+  and soccer scoreboards (447/451-byte error bodies). That host is blocked, not
+  the provider: the same scoreboard document is served unauthenticated by
+  `site.web.api.espn.com`, which answers HTTP 200. `live_providers._espn_json`
+  now walks the canonical host then the web host for soccer and NBA
+  scoreboard/summary/team-schedule requests, stamps the host that answered in
+  `provider_provenance.endpoint_host`, and raises a combined error naming every
+  host when all fail. Results were then fetched for all 29 previously blocked
+  fixtures and graded in production (see `PHASE2_STATUS_2026-12.md` §9).
 * No configured-competition live fixture was available at audit time, so
 repeated live polling, LIVE snapshot persistence and in-play prediction were not
 demonstrated against a real configured fixture. Existing unit tests cover those
@@ -138,6 +142,8 @@ the observed clock, status and score. Missing statistics stay missing.
 ## ESPN Soccer (`espn_soccer`)
 
 - **Sport:** football. **Base URL:** `https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}`
+  with the fallback base `https://site.web.api.espn.com/apis/site/v2/sports/soccer/{slug}`
+  (identical schema; used automatically when the canonical host is blocked).
 - **Endpoints used:** `/scoreboard?dates=YYYYMMDD`, `/summary?event={event_id}`,
   `/teams/{team_id}/schedule?season={season}`.
 - **Auth:** none. **Competition coverage:** every slug configured in

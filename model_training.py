@@ -935,11 +935,20 @@ def train_candidate(
 
     validation = evaluate_model(params, sport, split["validation"])
     holdout = evaluate_model(params, sport, split["holdout"])
-    combined_rows = list(split["validation"]) + list(split["holdout"])
-    combined = evaluate_model(params, sport, combined_rows)
 
-    incumbent_metrics = (incumbent or {}).get("metrics") if incumbent else None
-    decision = compare_candidate(combined, incumbent_metrics, settings)
+    # Selection sees the validation period only. The final holdout is scored
+    # afterwards and reported on its own; it never feeds the promotion gate, so
+    # no amount of holdout knowledge can influence which model is chosen.
+    incumbent_metrics: Optional[Dict[str, Any]] = None
+    if incumbent and isinstance(incumbent.get("params"), dict):
+        # Re-score the incumbent on this candidate's validation rows so the two
+        # models are compared over an identical period on identical fixtures.
+        incumbent_metrics = evaluate_model(incumbent["params"], sport, split["validation"])
+        incumbent_metrics["version"] = incumbent.get("version")
+        incumbent_metrics["evaluation"] = "validation"
+    elif incumbent:
+        incumbent_metrics = incumbent.get("metrics")
+    decision = compare_candidate(validation, incumbent_metrics, settings)
 
     version = (
         f"{sport}-{str(dataset['cutoff'])[:10]}-{dataset['fingerprint'][:10]}"
@@ -953,9 +962,14 @@ def train_candidate(
         "dataset_fingerprint": dataset["fingerprint"],
         "params": params,
         "metrics": {
-            **combined,
+            # The headline figure is the selection period, never a blend of the
+            # selection period and the untouched holdout.
+            **validation,
+            "primary_evaluation": "validation",
             "validation": validation,
             "holdout": holdout,
+            "holdout_used_for_selection": False,
+            "incumbent_on_validation": incumbent_metrics,
             "dataset_rows": dataset.get("row_count"),
             "train_samples": len(split["train"]),
             "decision": decision["decision"],
@@ -1113,7 +1127,45 @@ def _pick_metrics(params, sport: str, rows: Sequence[Dict[str, Any]]) -> Dict[st
         "accuracy_ci95": [low, high],
         "log_loss": _log_loss(probabilities, outcomes, labels),
         "brier": _brier(probabilities, outcomes, labels),
+        "calibration": _calibration(probabilities, outcomes, labels),
     }
+
+
+def _calibration(
+    probabilities: Sequence[Dict[str, float]],
+    outcomes: Sequence[str],
+    labels: Sequence[str],
+    bins: Sequence[float] = (0.0, 0.35, 0.45, 0.55, 0.65, 1.0001),
+) -> Dict[str, Any]:
+    """Reliability table for the primary pick's stated probability.
+
+    Each row compares the picking model's confidence with what actually
+    happened in that confidence band, so an over-confident model is visible
+    instead of being hidden behind an accuracy figure.
+    """
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for probs, actual in zip(probabilities, outcomes):
+        label = max(labels, key=lambda item: _probability_of(probs, item, labels))
+        confidence = _probability_of(probs, label, labels)
+        for lower, upper in zip(bins, bins[1:]):
+            if lower <= confidence < upper:
+                key = f"{lower:.2f}-{min(upper, 1.0):.2f}"
+                bucket = buckets.setdefault(
+                    key, {"samples": 0, "probability_sum": 0.0, "correct": 0}
+                )
+                bucket["samples"] += 1
+                bucket["probability_sum"] += confidence
+                bucket["correct"] += 1 if label == actual else 0
+                break
+    table: Dict[str, Any] = {}
+    for key, bucket in sorted(buckets.items()):
+        samples = bucket["samples"]
+        table[key] = {
+            "samples": samples,
+            "mean_confidence": bucket["probability_sum"] / samples,
+            "observed_rate": bucket["correct"] / samples,
+        }
+    return table
 
 
 def primary_pick_report(

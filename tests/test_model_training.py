@@ -204,7 +204,10 @@ def test_run_training_reports_insufficient_data_without_writing():
 
 
 def test_basketball_run_training_end_to_end():
-    rows = _basketball_rows()
+    # Selection is gated on the validation period alone, so the fixture has to
+    # supply enough validation rows (min_eval_samples) independently of the
+    # holdout rather than reaching the threshold only when the two are pooled.
+    rows = _basketball_rows(games=140)
     settings = dict(SPEED, min_train_samples=20)
     result = mt.run_training(
         "basketball", "2026-01-01", rows=rows, settings=settings, promote_if_better=True
