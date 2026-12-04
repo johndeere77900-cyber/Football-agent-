@@ -280,7 +280,13 @@ def apply_calibration_layer(
     Apply calibration layer to raw markets.
     """
     sport_clean = str(sport).lower()
-    calibration_version = getattr(config, "CALIBRATION_VERSION", "v3.0.0")
+    # A calibrated prediction must record the version of the calibrator that
+    # actually produced it. The static config label is only the fallback for an
+    # uncalibrated prediction; a fitted artifact carries its own identity.
+    calibration_version = (
+        getattr(calibrator, "calibration_version", None)
+        or getattr(config, "CALIBRATION_VERSION", "v3.0.0")
+    )
 
     dt_pred = parse_utc_datetime(prediction_timestamp) or parse_utc_datetime(cutoff_timestamp)
     pred_ts = format_utc_iso(dt_pred)

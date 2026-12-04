@@ -1574,6 +1574,7 @@ def predict_fixture(
                 active_artifact,
                 [c_home_id, home_team["id"], home_team["name"]],
                 [c_away_id, away_team["id"], away_team["name"]],
+                league_id=league["id"],
             )
     except Exception:
         active_artifact = None

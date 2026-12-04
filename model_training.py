@@ -39,6 +39,17 @@ FOOTBALL = "football"
 BASKETBALL = "basketball"
 SUPPORTED_SPORTS = (FOOTBALL, BASKETBALL)
 
+# Bumped whenever a rule changes what a version's parameters mean, so a retrain
+# with new rules never collides with (and silently reuses) an older artefact.
+TRAINING_RULES_VERSION = "r2"
+
+# A competition is only scored by the trained artefact when its teams have
+# enough repeated meetings for a strength estimate to mean anything. Cup and
+# international competitions (few matches per team, 400+ different teams) are
+# left to the historical feature path instead of being predicted from noise.
+COMPETITION_MIN_ROWS = 300
+COMPETITION_MIN_MEDIAN_MATCHES = 8
+
 # Football completion statuses; basketball uses FT/AOT. Anything else (abandoned,
 # postponed, cancelled, interrupted) is excluded rather than treated as a result.
 FOOTBALL_COMPLETE_STATUSES = frozenset({"FT", "AET", "PEN"})
@@ -168,8 +179,15 @@ def build_dataset(
         "no_identity": 0,
         "no_provenance": 0,
         "at_or_after_cutoff": 0,
+        "duplicate": 0,
+        "duplicate_fixture": 0,
     }
     seen = set()
+    # A match can be stored twice under different provider ids (the same fixture
+    # seen by two acquisition sources). Counting it twice would inflate every
+    # team's sample and let one result influence the fit more than once, so the
+    # same kickoff between the same two teams is kept exactly once.
+    seen_matches = set()
     for row in rows:
         kickoff = _kickoff(row, sport)
         if not kickoff:
@@ -190,6 +208,11 @@ def build_dataset(
         if not home or not away or home == away:
             rejected["no_identity"] += 1
             continue
+        match_key = (kickoff, home, away)
+        if match_key in seen_matches:
+            rejected["duplicate_fixture"] += 1
+            continue
+        seen_matches.add(match_key)
         key = (
             row.get("fixture_id") or row.get("game_id"),
             row.get("source"),
@@ -198,7 +221,6 @@ def build_dataset(
             kickoff,
         )
         if key in seen:
-            rejected.setdefault("duplicate", 0)
             rejected["duplicate"] += 1
             continue
         seen.add(key)
@@ -351,8 +373,36 @@ def fit_football_model(
         # Per-team completed-match counts let the production path feed a real
         # sample size to the uncertainty model instead of inventing one.
         "team_matches": {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams},
+        "competitions": competition_coverage(rows),
     }
     return params
+
+
+def competition_coverage(rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Per-competition sample profile, and whether the artefact may score it.
+
+    Reported with every fitted football artefact so a competition with too few
+    repeated meetings is visibly abstained from rather than quietly overfitted.
+    """
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(str(row.get("league_id")), []).append(row)
+    coverage: Dict[str, Dict[str, Any]] = {}
+    for league, subset in grouped.items():
+        counts: Dict[str, int] = {}
+        for row in subset:
+            counts[row["home"]] = counts.get(row["home"], 0) + 1
+            counts[row["away"]] = counts.get(row["away"], 0) + 1
+        values = sorted(counts.values())
+        median = values[len(values) // 2] if values else 0
+        coverage[league] = {
+            "rows": len(subset),
+            "teams": len(counts),
+            "median_matches_per_team": median,
+            "eligible": len(subset) >= COMPETITION_MIN_ROWS
+            and median >= COMPETITION_MIN_MEDIAN_MATCHES,
+        }
+    return coverage
 
 
 def _normalise(strengths: Dict[str, float]) -> None:
@@ -951,7 +1001,8 @@ def train_candidate(
     decision = compare_candidate(validation, incumbent_metrics, settings)
 
     version = (
-        f"{sport}-{str(dataset['cutoff'])[:10]}-{dataset['fingerprint'][:10]}"
+        f"{sport}-{str(dataset['cutoff'])[:10]}-{TRAINING_RULES_VERSION}"
+        f"-{dataset['fingerprint'][:10]}"
     )
     artifact = {
         "version": version,

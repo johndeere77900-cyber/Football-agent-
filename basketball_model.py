@@ -939,7 +939,13 @@ def predict_game(
 
     active_moneyline = calibrated_markets.get("moneyline") or raw_markets.get("moneyline", {})
     conf = confidence.confidence_flag(active_moneyline, calibration_status=calib_meta.get("calibration_status", "UNAVAILABLE"))
-    safest = confidence.safest_pick(build_basketball_safest_candidates(calibrated_markets if calibrated_markets else raw_markets))
+    # A calibrator may map only some markets (the moneyline calibrator leaves
+    # total_points untouched), so calibrated markets are overlaid on the raw
+    # ones instead of replacing them. Replacing them removed total_points and
+    # made the safest-pick builder raise on every calibrated prediction.
+    candidate_markets = dict(raw_markets)
+    candidate_markets.update(calibrated_markets or {})
+    safest = confidence.safest_pick(build_basketball_safest_candidates(candidate_markets))
 
     # 7. STANDARDIZED CONTRACT OUTPUT
     contract = prediction_contract.build_prediction_contract(

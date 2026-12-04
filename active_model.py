@@ -104,18 +104,29 @@ def football_features(
     artifact: Optional[Dict[str, Any]],
     home_candidates: Iterable[Any],
     away_candidates: Iterable[Any],
+    league_id: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Convert a football artefact into engine features, or ``None``.
 
     The engine keeps its multiplicative Poisson form, so the per-team attack and
     defence factors are passed through unchanged; the separately learned home and
     away base goal rates are supplied per side instead of one league average.
+
+    ``None`` means "do not score this fixture with the artefact": an unseen team,
+    or a competition the artefact itself declares ineligible because its teams
+    have too few repeated meetings for a strength estimate to be trustworthy. The
+    caller then keeps its existing feature path, so a weak competition is never
+    forced through a model that has no evidence for it.
     """
     if not artifact:
         return None
     params = artifact.get("params") or {}
     if params.get("kind") != "football_poisson_strengths":
         return None
+    if league_id is not None:
+        competition = (params.get("competitions") or {}).get(str(league_id))
+        if competition is not None and not competition.get("eligible"):
+            return None
     attack = params.get("attack") or {}
     defence = params.get("defence") or {}
     home = _resolve(attack, home_candidates)

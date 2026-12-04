@@ -106,3 +106,80 @@ def test_walk_forward_reports_insufficient_data_instead_of_a_metric(monkeypatch)
     )
     assert report["status"] == "INSUFFICIENT_DATA"
     assert "accuracy" not in report
+
+
+def test_build_dataset_drops_duplicate_fixture_from_another_source():
+    """The same match stored by two providers must train as one example."""
+    import model_training as mt
+
+    rows = [
+        {
+            "fixture_id": 1,
+            "league_id": 39,
+            "season": 2024,
+            "kickoff_at": "2024-01-01T15:00:00+00:00",
+            "status_short": "FT",
+            "home_team": "Alpha",
+            "away_team": "Bravo",
+            "home_goals": 2,
+            "away_goals": 1,
+            "canonical_home_id": "alpha",
+            "canonical_away_id": "bravo",
+            "source": "football_data_csv",
+        },
+        {
+            "fixture_id": 99,
+            "league_id": 39,
+            "season": 2024,
+            "kickoff_at": "2024-01-01T15:00:00+00:00",
+            "status_short": "FT",
+            "home_team": "Alpha",
+            "away_team": "Bravo",
+            "home_goals": 2,
+            "away_goals": 1,
+            "canonical_home_id": "alpha",
+            "canonical_away_id": "bravo",
+            "source": "espn_scoreboard",
+        },
+    ]
+    dataset = mt.build_dataset("football", rows, "2030-01-01T00:00:00+00:00")
+    assert dataset["row_count"] == 1
+    assert dataset["rejected"]["duplicate_fixture"] == 1
+
+
+def test_build_dataset_keeps_two_legs_on_different_kickoffs():
+    import model_training as mt
+
+    rows = [
+        {
+            "fixture_id": 1,
+            "league_id": 39,
+            "season": 2024,
+            "kickoff_at": "2024-01-01T15:00:00+00:00",
+            "status_short": "FT",
+            "home_team": "Alpha",
+            "away_team": "Bravo",
+            "home_goals": 2,
+            "away_goals": 1,
+            "canonical_home_id": "alpha",
+            "canonical_away_id": "bravo",
+            "source": "test",
+        },
+        {
+            "fixture_id": 2,
+            "league_id": 39,
+            "season": 2024,
+            "kickoff_at": "2024-01-08T15:00:00+00:00",
+            "status_short": "FT",
+            "home_team": "Bravo",
+            "away_team": "Alpha",
+            "home_goals": 1,
+            "away_goals": 1,
+            "canonical_home_id": "bravo",
+            "canonical_away_id": "alpha",
+            "source": "test",
+        },
+    ]
+    dataset = mt.build_dataset("football", rows, "2030-01-01T00:00:00+00:00")
+    assert dataset["row_count"] == 2
+    assert dataset["rejected"]["duplicate_fixture"] == 0
