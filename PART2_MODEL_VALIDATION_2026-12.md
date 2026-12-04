@@ -512,3 +512,112 @@ coverage, paired delta sign/significance, identical-fixture pairing, chronologic
 split honesty, insufficient-sample refusal, fitted calibrator before/after metrics,
 temperature scaling, per-outcome normalisation, duplicate-fixture dedupe (and the
 two-leg case), and the competition eligibility gate.
+
+---
+
+## 15. PR description (paste-ready)
+
+The GitHub credentials needed to edit PR #62 were not available in this
+environment (`gh` absent, no `GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_PAT`, no GitHub
+integration connected), so the description below has to be pasted by hand. The
+report above is the full record; this is the summary for the PR page.
+
+```markdown
+## What this does
+
+Trains and registers genuine candidate models for football and basketball, shows
+how they perform against what production actually runs (not against a baseline),
+fits real probability calibrators, and makes the candidates usable through the
+real prediction path — without promoting anything.
+
+Production currently has **0 active model artefacts and 0 fitted calibrators**, so
+every prediction comes from the hand-specified feature pipeline (football) and the
+average-plus-constant path (basketball). This PR measures the candidates against
+exactly those paths on identical fixtures.
+
+## Candidates (registered, `status = candidate`)
+
+| | Football | Basketball |
+| --- | --- | --- |
+| Version | `football-2026-12-04-r2-7fd5ebc482` | `basketball-2026-12-04-r2-7a1fbbc605` |
+| Training rows | 24,953 | 9,603 |
+| Validation log loss | 1.0438 | 0.6689 |
+| Holdout log loss (untouched) | 1.0698 | 0.7141 |
+
+## Candidate vs the existing implementation (identical fixtures, same timestamps)
+
+| | Football (518) | Basketball (420) |
+| --- | --- | --- |
+| Accuracy cand / inc | **0.5367** / 0.4865 | 0.6310 / **0.6595** |
+| Log loss cand / inc | **1.0071** / 1.0372 | 0.6443 / **0.6357** |
+| Brier cand / inc | **0.5979** / 0.6243 | 0.4518 / **0.4442** |
+| ECE cand / inc | **0.0506** / 0.0831 | **0.0184** / 0.0408 |
+| Paired log-loss delta (95% CI) | −0.0301 (−0.0675 … +0.0088) | +0.0085 (−0.0091 … +0.0273) |
+
+Football improves every pooled point estimate but the paired interval crosses
+zero. Basketball does not beat the incumbent at all (it is only better calibrated).
+**Neither candidate is promoted.**
+
+Walk-forward (6 folds, expanding window): football BSS **+0.088**, basketball BSS
+**+0.0682**, every fold above the equal-strength baseline.
+
+## Calibration
+
+Multiclass Platt and temperature scaling were fitted on out-of-sample predictions
+(fit / selection / test split per competition), then tested on an untouched final
+block:
+
+* football: 0.9725 → 0.9910 log loss (worse) — **rejected**
+* basketball: 0.6721 → 0.6903 log loss (worse), ECE 0.1001 → 0.0983 — **rejected**
+
+Both are persisted in `model_calibration_versions` as `candidate` with their
+parameters and evidence. Activation is additionally blocked by the graded-PRE_MATCH
+cohort: 10 football / 19 basketball verified samples against a 20-sample minimum.
+
+## Weak competitions
+
+Competitions 3 (Europa League, 463 teams / 2,088 matches, median 5 matches per
+team) and 5 (Nations League) are the weak slices (walk-forward log loss 1.341 and
+1.415). The artefact now records a per-competition profile and declines
+competitions it cannot support: `active_model.football_features(..., league_id=…)`
+returns `None` for competitions 1, 2 and 3, so production keeps the historical
+feature path instead of scoring them from noise.
+
+## Fixes found while verifying
+
+* duplicate fixtures stored under two provider ids were double-counted in training
+  (110 football fixtures) — now deduplicated by `(kickoff, home, away)`, two legs
+  on different kickoffs preserved
+* the calibration layer stamped the static `config.CALIBRATION_VERSION` even when a
+  real calibrator was applied — it now records the calibrator's own version
+* `basketball_model.predict_game` raised `total_points market is missing` whenever
+  only the moneyline was calibrated — calibrated markets are now overlaid on the
+  raw ones
+
+## Verification
+
+`117 passed, 2 skipped` across `test_candidate_comparison`, `test_walk_forward_backtest`,
+`test_model_integration_and_performance`, `test_calibration_learning`,
+`test_model_training`, `test_phase3_basketball`, `test_basketball_backtest`,
+`test_prediction_engine`, `test_prediction_snapshots`,
+`test_backtest_prediction_engine_integration`.
+
+Runtime evidence (`candidate_integration_check.py`, read-only): the production
+prediction functions consume the candidate (`model_source = trained_artifact`,
+`model_version = candidate`), apply a fitted calibrator (`calibration_status =
+APPLIED`, calibrator version recorded), and a snapshot row written in an isolated
+SQLite database carries both versions.
+
+## Database changes
+
+Additive only: 2 `model_artifacts` rows and 2 `model_calibration_versions` rows,
+all `status = 'candidate'`. No schema migration, no update, no delete, no backfill,
+no re-grading.
+
+## Not done
+
+No promotion, no calibration activation, no schedule change. LIVE modelling is
+untouched (no in-play observations exist). Cards/corners/spreads/player props are
+still not claimed. Full details and the rollback procedure are in
+`PART2_MODEL_VALIDATION_2026-12.md`.
+```
