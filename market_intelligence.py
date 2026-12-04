@@ -71,7 +71,7 @@ MARKET_INVENTORY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "graded": True,
             "eligible": True,
             "line_aware": True,
-            "restriction": "Lines 1.5–5.5; settled on match goals (incl. extra time, excl. penalties).",
+            "restriction": "Lines 0.5–5.5; settled on match goals (incl. extra time, excl. penalties).",
         },
         "btts": {
             "label": "Both Teams to Score",
@@ -136,7 +136,7 @@ MARKET_INVENTORY: Dict[str, Dict[str, Dict[str, Any]]] = {
 
 _FOOTBALL_RESULT_KEYS = ("home_win", "draw", "away_win")
 _DOUBLE_CHANCE_KEYS = ("home_or_draw", "away_or_draw", "home_or_away")
-_FOOTBALL_LINES = (1.5, 2.5, 3.5, 4.5, 5.5)
+_FOOTBALL_LINES = (0.5, 1.5, 2.5, 3.5, 4.5, 5.5)
 _TEAM_GOAL_LINES = (0.5, 1.5, 2.5)
 
 
@@ -433,7 +433,9 @@ def _metrics(
         probability = row.get("probability")
         if probability is None:
             continue
-        p = min(max(float(probability), 1e-12), 1.0)
+        # A model may round a selection to exactly 1.0 and still lose; without
+        # the upper clip the log loss would raise and hide the real evidence.
+        p = min(max(float(probability), 1e-12), 1.0 - 1e-12)
         won = row["settlement_status"] == "WON"
         wins += 1 if won else 0
         log_loss += -math.log(p) if won else -math.log(1.0 - p)
@@ -746,6 +748,53 @@ def extract_candidates(
 # Selector
 # ---------------------------------------------------------------------------
 
+_EXPECTED_DISTRIBUTIONS: Dict[str, Tuple[str, ...]] = {
+    "football": ("match_result", "double_chance", "btts", "over_under", "team_goals"),
+    "basketball": ("moneyline", "total_points"),
+}
+
+
+def data_completeness(sport: str, markets: Dict[str, Any]) -> Dict[str, Any]:
+    """Which model distributions the prediction actually carried.
+
+    A selection is only comparable with another when the prediction that
+    produced it had the same inputs. The caller can therefore see whether a
+    higher-confidence pick came from a complete prediction or from a payload
+    that was missing a market's distribution entirely.
+    """
+    expected = _EXPECTED_DISTRIBUTIONS.get(str(sport).lower(), ())
+    present = [
+        name
+        for name in expected
+        if isinstance(markets, dict) and isinstance(markets.get(name), dict) and markets.get(name)
+    ]
+    missing = [name for name in expected if name not in present]
+    return {
+        "distributions_expected": list(expected),
+        "distributions_present": present,
+        "missing": missing,
+        "ratio": (len(present) / len(expected)) if expected else 0.0,
+    }
+
+
+def _rationale(item: Dict[str, Any]) -> str:
+    """One evidence-based sentence, from measured numbers only."""
+    evidence = item.get("evidence") or {}
+    parts = [f"{item.get('market_label')} — {item.get('label')}"]
+    accuracy = evidence.get("accuracy")
+    samples = evidence.get("samples") or 0
+    if accuracy is not None:
+        parts.append(f"{accuracy:.1%} on {samples} settled examples")
+    if evidence.get("baseline_win_rate") is not None and evidence.get("lift") is not None:
+        parts.append(
+            f"{evidence['lift']:+.1%} vs {evidence['baseline_win_rate']:.1%} own base rate"
+        )
+    if evidence.get("expected_calibration_error") is not None:
+        parts.append(f"ECE {evidence['expected_calibration_error']:.3f}")
+    parts.append(f"{evidence.get('confidence')} evidence ({evidence.get('scope')} scope)")
+    return "; ".join(parts)
+
+
 def _value_block(market_analysis: Optional[Dict[str, Any]], market: str, selection: str) -> Optional[Dict[str, Any]]:
     """EV/edge only when the caller supplies fresh, correctly mapped odds."""
     if not isinstance(market_analysis, dict):
@@ -777,6 +826,7 @@ def select_best_market(
     market_analysis: Optional[Dict[str, Any]] = None,
     min_samples: Optional[int] = None,
     rows: Optional[Sequence[Dict[str, Any]]] = None,
+    model_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Evaluate every valid market and return at most one recommendation."""
     sport = str(sport).lower()
@@ -786,6 +836,7 @@ def select_best_market(
     threshold = int(min_samples if min_samples is not None else MIN_SAMPLES)
     cutoff = evidence_cutoff
     inventory = MARKET_INVENTORY.get(sport, {})
+    completeness = data_completeness(sport, markets)
 
     # A decision without a decision timestamp cannot prove that its evidence is
     # point-in-time, so it is refused rather than graded against all history.
@@ -797,6 +848,9 @@ def select_best_market(
             "prediction_context": context,
             "fixture_id": fixture_id,
             "league_id": league_id,
+            "competition": league_id,
+            "model_version": model_version,
+            "data_completeness": completeness,
             "market": None,
             "market_label": None,
             "selection": None,
@@ -806,6 +860,8 @@ def select_best_market(
             "confidence": "INSUFFICIENT_DATA",
             "evidence": None,
             "reason": "missing_decision_timestamp",
+            "abstention_reason": "missing_decision_timestamp",
+            "rationale": "No decision timestamp: point-in-time evidence cannot be proven, so no market is selected.",
             "evidence_cutoff": None,
             "value": None,
             "evaluated": [],
@@ -860,6 +916,11 @@ def select_best_market(
             item.get("confidence") == "INSUFFICIENT_DATA" for item in evaluated
         )
         status = "INSUFFICIENT_DATA" if any_insufficient and not saw_sufficient_evidence else "NO_STRONG_MARKET"
+        rejection_counts: Dict[str, int] = {}
+        for item in evaluated:
+            reason = item.get("reason")
+            if reason:
+                rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
         return {
             "selector_version": SELECTOR_VERSION,
             "status": status,
@@ -867,6 +928,9 @@ def select_best_market(
             "prediction_context": context,
             "fixture_id": fixture_id,
             "league_id": league_id,
+            "competition": league_id,
+            "model_version": model_version,
+            "data_completeness": completeness,
             "model_probability": None,
             "confidence": "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO_STRONG_MARKET",
             "market": None,
@@ -876,6 +940,12 @@ def select_best_market(
             "line": None,
             "evidence": None,
             "reason": "no_market_meets_evidence_gate",
+            "abstention_reason": "no_market_meets_evidence_gate",
+            "abstention_detail": rejection_counts,
+            "rationale": (
+                "No market cleared the evidence gate; abstaining rather than "
+                f"forcing a pick (rejections: {rejection_counts})."
+            ),
             "evidence_cutoff": cutoff,
             "value": None,
             "evaluated": evaluated,
@@ -901,6 +971,9 @@ def select_best_market(
         "prediction_context": context,
         "fixture_id": fixture_id,
         "league_id": league_id,
+        "competition": league_id,
+        "model_version": model_version,
+        "data_completeness": completeness,
         "market": best["market"],
         "market_label": best["market_label"],
         "selection": best["selection"],
@@ -910,6 +983,8 @@ def select_best_market(
         "confidence": evidence["confidence"],
         "evidence": evidence,
         "reason": "selected_on_historical_evidence",
+        "abstention_reason": None,
+        "rationale": _rationale({**best, "market_label": best["market_label"]}),
         "evidence_cutoff": cutoff,
         "value": value,
         "evaluated": evaluated,
@@ -960,6 +1035,7 @@ def attach_market_selection(
             market_analysis=market_analysis if market_analysis is not None else record.get("market_analysis"),
             min_samples=min_samples,
             rows=rows,
+            model_version=record.get("model_version") or prediction.get("model_version"),
         )
     except Exception as exc:  # never fail a prediction because evidence is unreadable
         selection = {
@@ -969,6 +1045,9 @@ def attach_market_selection(
             "prediction_context": str(prediction_context or "PRE_MATCH").upper(),
             "fixture_id": fixture_id,
             "league_id": league_id,
+            "competition": league_id,
+            "model_version": prediction.get("model_version"),
+            "data_completeness": data_completeness(sport, source_markets),
             "market": None,
             "selection": None,
             "selection_label": None,
@@ -976,6 +1055,8 @@ def attach_market_selection(
             "confidence": "INSUFFICIENT_DATA",
             "evidence": None,
             "reason": f"evidence_unavailable: {type(exc).__name__}",
+            "abstention_reason": f"evidence_unavailable: {type(exc).__name__}",
+            "rationale": "Settled evidence could not be read, so no market is selected.",
             "evidence_cutoff": evidence_cutoff,
             "value": None,
             "evaluated": [],
@@ -1024,12 +1105,18 @@ def chronological_evaluation(
     primary_correct = 0
     primary_total = 0
     skipped_no_evidence_time = 0
+    evaluated_fixtures = 0
+    selector_pairs: List[Tuple[float, bool]] = []
+    selector_log_loss = 0.0
+    selector_brier = 0.0
+    by_competition: Dict[str, Dict[str, int]] = {}
 
     for row in ordered:
         cutoff = row.get("prediction_timestamp")
         if parse_utc_datetime(cutoff) is None:
             skipped_no_evidence_time += 1
             continue
+        evaluated_fixtures += 1
         market_rows = all_rows
         if not strict_settlement:
             market_rows = _as_of_rows(all_rows, before=cutoff, exclude_fixture=row["fixture_id"])
@@ -1063,16 +1150,46 @@ def chronological_evaluation(
         selector_correct += 1 if won else 0
         entry["selected"] += 1
         entry["correct"] += 1 if won else 0
+        probability = result.get("model_probability")
+        if probability is not None:
+            p = min(max(float(probability), 1e-12), 1.0)
+            selector_pairs.append((p, bool(won)))
+            selector_log_loss += -math.log(p) if won else -math.log(1.0 - p)
+            selector_brier += (p - 1.0) ** 2 if won else p ** 2
+        competition = str(row.get("league_id"))
+        block = by_competition.setdefault(competition, {"selected": 0, "correct": 0})
+        block["selected"] += 1
+        block["correct"] += 1 if won else 0
+
+    calibration, ece = _calibration(selector_pairs)
+    selector_low, selector_high = wilson_interval(selector_correct, selector_selected)
+    coverage = (selector_selected / evaluated_fixtures) if evaluated_fixtures else 0.0
 
     return {
         "fixtures": len(ordered),
+        "evaluated_fixtures": evaluated_fixtures,
         "skipped_missing_timestamp": skipped_no_evidence_time,
         "strict_settlement_cutoff": strict_settlement,
         "min_samples": int(min_samples if min_samples is not None else MIN_SAMPLES),
+        "coverage": coverage,
+        "abstention_rate": 1.0 - coverage,
         "selector": {
             "selected": selector_selected,
             "correct": selector_correct,
             "accuracy": (selector_correct / selector_selected) if selector_selected else None,
+            "accuracy_ci95": [selector_low, selector_high],
+            "log_loss": (selector_log_loss / selector_selected) if selector_selected else None,
+            "brier": (selector_brier / selector_selected) if selector_selected else None,
+            "expected_calibration_error": ece,
+            "calibration": calibration,
+        },
+        "by_competition": {
+            competition: {
+                "selected": values["selected"],
+                "correct": values["correct"],
+                "accuracy": values["correct"] / values["selected"],
+            }
+            for competition, values in sorted(by_competition.items())
         },
         "primary_market_approach": {
             "selected": primary_total,

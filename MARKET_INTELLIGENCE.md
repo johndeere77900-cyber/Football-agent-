@@ -19,7 +19,7 @@ won. "Eligible" means the selector may recommend it.
 |---|---|---|---|---|
 | `match_result` (1X2) | yes | yes | yes | Settled on regulation goals (90 min). |
 | `double_chance` | yes | yes | yes | Derived from the same regulation 1X2 distribution. |
-| `over_under` (1.5–5.5) | yes | yes | yes | Settled on match goals (incl. extra time, excl. penalties). |
+| `over_under` (0.5–5.5) | yes | yes | yes | Settled on match goals (incl. extra time, excl. penalties). |
 | `btts` | yes | yes | yes | Settled on match goals. |
 | `team_goals` (0.5–2.5) | yes | yes | yes | Home/away lines settled on match goals. |
 | `scoreline` (correct score) | yes | no | **no** | Exact-score markets are not picks; excluded by design. |

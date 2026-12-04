@@ -415,3 +415,21 @@ def test_grading_summary_counts_settled_markets():
             }
         )
     assert lstore.grading_summary(row["lifecycle_id"]) == {"WON": 2, "LOST": 1}
+
+
+def test_a_scheduled_fixture_is_not_an_interruption():
+    """Waiting for kick-off must never be recorded as an interrupted match."""
+    import live_lifecycle
+
+    scheduled = {"fixture": {"status": {"short": "NS", "long": "Not Started"}}}
+    assert live_lifecycle.classify_non_play(scheduled, "football") == "scheduled"
+
+    for status in ("PST", "CANC", "ABD", "AWD", "WO", "SUSP", "INT"):
+        payload = {"fixture": {"status": {"short": status, "long": status}}}
+        assert live_lifecycle.classify_non_play(payload, "football") == "interrupted", status
+
+    finished = {"fixture": {"status": {"short": "FT", "long": "Full Time"}}}
+    assert live_lifecycle.classify_non_play(finished, "football") == "finished"
+
+    live = {"fixture": {"status": {"short": "2H", "long": "Second Half", "elapsed": 60}}}
+    assert live_lifecycle.classify_non_play(live, "football") == "scheduled"

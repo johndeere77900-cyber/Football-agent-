@@ -125,10 +125,14 @@ def validate_market_combinations(markets: Dict[str, Any], sport: str = "football
         # Over/Under monotonicity check
         ou = markets.get("over_under")
         if isinstance(ou, dict):
+            o05 = ou.get("over_0_5")
             o15 = ou.get("over_1_5")
             o25 = ou.get("over_2_5")
             o35 = ou.get("over_3_5")
             o45 = ou.get("over_4_5")
+
+            if o05 is not None and o15 is not None and o05 < o15 - 1e-6:
+                raise ProbabilityValidationError(f"Impossible Totals monotonicity: Over 0.5 ({o05}) < Over 1.5 ({o15}).")
 
             if o15 is not None and o25 is not None and o15 < o25 - 1e-6:
                 raise ProbabilityValidationError(f"Impossible Totals monotonicity: Over 1.5 ({o15}) < Over 2.5 ({o25}).")
@@ -186,7 +190,7 @@ def validate_all_probabilities(markets: Dict[str, Any], sport: str = "football")
 
         if "over_under" in validated_markets and isinstance(validated_markets["over_under"], dict):
             ou_dict = validated_markets["over_under"]
-            for pair in (("over_1_5", "under_1_5"), ("over_2_5", "under_2_5"), ("over_3_5", "under_3_5"), ("over_4_5", "under_4_5")):
+            for pair in (("over_0_5", "under_0_5"), ("over_1_5", "under_1_5"), ("over_2_5", "under_2_5"), ("over_3_5", "under_3_5"), ("over_4_5", "under_4_5"), ("over_5_5", "under_5_5")):
                 if pair[0] in ou_dict and pair[1] in ou_dict:
                     sub_dist = {pair[0]: ou_dict[pair[0]], pair[1]: ou_dict[pair[1]]}
                     norm_sub = validate_and_normalize_distribution(sub_dist)

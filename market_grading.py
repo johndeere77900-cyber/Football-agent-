@@ -88,7 +88,7 @@ def grade_double_chance(
 def grade_over_under(
     home_goals: Any,
     away_goals: Any,
-    lines=(1.5, 2.5, 3.5, 4.5, 5.5),
+    lines=(0.5, 1.5, 2.5, 3.5, 4.5, 5.5),
 ) -> Optional[Dict[str, Dict[str, Any]]]:
     if not _valid_goal(home_goals) or not _valid_goal(away_goals):
         return None

@@ -229,7 +229,10 @@ def market_probabilities(home_xg, away_xg):
 
     over_under = {}
 
-    for line in (1.5, 2.5, 3.5, 4.5, 5.5):
+    # The 0.5 line is the "at least one goal" market. It is derived from the
+    # same normalized scoreline grid as every other total, so it can never
+    # disagree with the 1.5 line or with the 1X2 distribution.
+    for line in (0.5, 1.5, 2.5, 3.5, 4.5, 5.5):
         over_key = f"over_{str(line).replace('.', '_')}"
         under_key = f"under_{str(line).replace('.', '_')}"
 

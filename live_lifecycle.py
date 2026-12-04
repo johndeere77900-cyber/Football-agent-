@@ -2084,7 +2084,8 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
 
         if payload is not None and not is_live_match(payload, sport=sport):
             status = get_status_short(payload, sport=sport)
-            if is_finished_match(payload, sport=sport):
+            classification = classify_non_play(payload, sport=sport)
+            if classification == "finished":
                 # A terminal status observed directly is routed to result
                 # verification now instead of waiting for the post-kickoff
                 # timeout below.
@@ -2102,7 +2103,7 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
                     )
                 except LifecycleTransitionError:
                     pass
-            elif status:
+            elif classification == "interrupted":
                 # Postponed, abandoned, cancelled or suspended: preserve the
                 # observed status, never classify it as a completed match.
                 interrupted += 1
@@ -2215,6 +2216,28 @@ def live_stage(limit: Optional[int] = None) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Final-result verification
 # ---------------------------------------------------------------------------
+
+# Suspensions are not "postponed or cancelled" in the shared policy, but they
+# are interruptions: open play has stopped and the result is unresolved.
+LIVE_INTERRUPTED_EXTRAS = frozenset({"SUSP", "INT"})
+
+
+def classify_non_play(payload: Dict[str, Any], sport: str = "football") -> str:
+    """Classify a payload that the provider is not reporting as in play.
+
+    ``finished``   - a terminal status with a result: verify it now.
+    ``interrupted`` - postponed, cancelled, abandoned, awarded, suspended or
+                      interrupted: preserve the status, never settle it.
+    ``scheduled``  - not started yet (NS/TBD). Waiting for kick-off is *not* an
+                      interruption and must not be recorded as one.
+    """
+    if is_finished_match(payload, sport=sport):
+        return "finished"
+    status = str(get_status_short(payload, sport=sport) or "").upper()
+    if is_postponed_or_cancelled(payload, sport=sport) or status in LIVE_INTERRUPTED_EXTRAS:
+        return "interrupted"
+    return "scheduled"
+
 
 def _verify_football(row: Dict[str, Any], payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     status = get_status_short(payload, sport="football")
