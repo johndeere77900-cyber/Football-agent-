@@ -1282,6 +1282,7 @@ VALID_OPERATIONS = {
     "coverage",
     "predictions",
     "accuracy",
+    "live",
     "test",
     "logs",
     "errors",
@@ -1329,6 +1330,22 @@ def resolve_operation(text):
 
     if any(k in normalized for k in ("coverage", "supported leagues", "supported competitions")):
         return "coverage", {}
+
+    if any(
+        k in normalized
+        for k in (
+            "live score",
+            "live scores",
+            "live match",
+            "live status",
+            "in play",
+            "in-play",
+            "current score",
+            "final results",
+            "grading",
+        )
+    ) or normalized in ("live", "scores", "results"):
+        return "live", {}
 
     if any(k in normalized for k in ("predictions", "recent predictions", "prediction history")):
         return "predictions", {}
@@ -2629,6 +2646,165 @@ def handle_predictions_op():
     return "\n".join(lines)
 
 
+def _lifecycle_context_snapshot(row, context):
+    """Latest stored snapshot of one context (PRE_MATCH or LIVE) for a row."""
+    try:
+        fixture_id = int(row.get("provider_fixture_id"))
+    except (TypeError, ValueError):
+        return None
+    try:
+        snapshots = storage.get_prediction_snapshots(
+            fixture_id=fixture_id, sport=row.get("sport"), limit=50
+        )
+    except Exception:
+        return None
+    for snapshot in snapshots:
+        if str(snapshot.get("prediction_context") or "PRE_MATCH").upper() == context:
+            return snapshot
+    return None
+
+
+def _latest_live_observation(row):
+    """Most recent persisted in-play observation, or None."""
+    try:
+        import lifecycle_storage as lstore
+
+        observations = lstore.get_observations(row["lifecycle_id"], limit=20)
+    except Exception:
+        return None
+    for observation in observations:
+        if str(observation.get("lifecycle_context") or "").lower() == "live":
+            return observation
+    return None
+
+
+def _live_state_line(row):
+    """Current score, status and clock from the newest in-play observation."""
+    observation = _latest_live_observation(row)
+    fields = (observation or {}).get("observed_fields") or {}
+    status = fields.get("status") or row.get("provider_status") or "UNKNOWN"
+    score = fields.get("score") or {}
+    home, away = score.get("home"), score.get("away")
+    clock = fields.get("clock")
+    pieces = [f"{status}"]
+    if isinstance(home, int) and isinstance(away, int):
+        pieces.append(f"{home}-{away}")
+    if clock not in (None, ""):
+        pieces.append(f"clock {clock}")
+    if observation:
+        pieces.append(f"observed {str(observation.get('observation_timestamp'))[:16]}")
+    return " · ".join(pieces)
+
+
+def _live_prediction_line(row):
+    """Best LIVE market and probability, or the refusal reason."""
+    snapshot = _lifecycle_context_snapshot(row, "LIVE")
+    if not snapshot:
+        return "LIVE prediction: none stored"
+    record = snapshot.get("markets") or {}
+    # Prefer the recorded market selection; otherwise read the primary market.
+    best = None
+    for market, label in (("match_result", "Match result"), ("moneyline", "Moneyline")):
+        values = record.get(market) if isinstance(record, dict) else None
+        if isinstance(values, dict):
+            numeric = {
+                k: float(v)
+                for k, v in values.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            if numeric:
+                pick = max(numeric, key=numeric.get)
+                best = (f"{label}: {pick} {numeric[pick]:.0%}", pick)
+                break
+    model_version = snapshot.get("model_version")
+    if not best:
+        return f"LIVE prediction: stored ({model_version})"
+    return f"LIVE {best[0]} [{model_version}]"
+
+
+def handle_live_op():
+    """In-play fixtures, their LIVE prediction and recent verified grading.
+
+    Everything shown is read from persisted lifecycle state and immutable
+    snapshots. No provider is contacted, so a fixture with no stored in-play
+    observation is reported as not observed rather than given a guessed score.
+    """
+    import live_lifecycle
+    import lifecycle_storage as lstore
+
+    lines = ["🟢 *LIVE MATCH STATUS*"]
+    in_play_found = False
+    for sport, icon in (("football", "⚽"), ("basketball", "🏀")):
+        try:
+            rows = live_lifecycle.list_tracked(sport, limit=200)
+        except Exception as exc:
+            lines.append(f"\n{icon} *{sport.title()}:* status unavailable ({_redact(str(exc))[:80]})")
+            continue
+        active = [
+            row
+            for row in rows
+            if row.get("stage") in ("LIVE", "INPLAY_OBSERVATION_RECORDED")
+        ]
+        lines.append(f"\n{icon} *{sport.title()} in play:* {len(active)}")
+        for row in active[:10]:
+            home, away = _lifecycle_team_names(row)
+            lines.append(f"• {home} vs {away} — {_live_state_line(row)}")
+            lines.append(f"  {_live_prediction_line(row)}")
+            in_play_found = True
+    if not in_play_found:
+        lines.append("\nNo fixture is currently tracked as in play.")
+
+    lines.append("\n🏁 *Recent verified results and grading:*")
+    graded_found = False
+    for sport, icon in (("football", "⚽"), ("basketball", "🏀")):
+        try:
+            rows = lstore.list_lifecycles(
+                stages=["FINAL_RESULT_VERIFIED", "PREDICTION_GRADED", "HISTORICAL_RECORD_UPDATED"],
+                limit=10,
+                sport=sport,
+            )
+        except Exception:
+            rows = []
+        for row in rows[:3]:
+            home, away = _lifecycle_team_names(row)
+            observation = None
+            try:
+                observation = lstore.get_latest_final_observation(row["lifecycle_id"])
+            except Exception:
+                observation = None
+            fields = (observation or {}).get("observed_fields") or {}
+            status = fields.get("status") or row.get("provider_status") or "VERIFIED"
+            score = fields.get("goals") or fields.get("score") or fields.get("scores") or {}
+            home_score = score.get("home") if isinstance(score, dict) else None
+            away_score = score.get("away") if isinstance(score, dict) else None
+            if isinstance(home_score, dict):
+                home_score = home_score.get("total")
+            if isinstance(away_score, dict):
+                away_score = away_score.get("total")
+            score_text = (
+                f"{home_score}-{away_score}"
+                if isinstance(home_score, int) and isinstance(away_score, int)
+                else "score unavailable"
+            )
+            try:
+                summary = lstore.grading_summary(row["lifecycle_id"])
+            except Exception:
+                summary = {}
+            tally = ", ".join(
+                f"{value} {key}" for key, value in sorted(summary.items()) if value
+            ) or "no graded markets"
+            lines.append(f"{icon} {home} vs {away} — {status} {score_text} — {tally}")
+            graded_found = True
+    if not graded_found:
+        lines.append("No verified result has been graded yet.")
+
+    lines.append(
+        "\nIn-play data comes only from persisted provider observations; "
+        "no score is inferred when an observation is missing."
+    )
+    return "\n".join(lines)
+
+
 def handle_accuracy_op():
     """Execute /accuracy operation displaying prediction track record."""
     fb_summary = storage.accuracy_summary()
@@ -3389,6 +3565,8 @@ def process_telegram_update(
             response_text = handle_api_usage_op()
         elif operation == "coverage":
             response_text = handle_coverage_op()
+        elif operation == "live":
+            response_text = handle_live_op()
         elif operation == "predictions":
             response_text = handle_predictions_op()
         elif operation == "accuracy":

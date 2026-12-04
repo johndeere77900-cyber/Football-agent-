@@ -685,6 +685,7 @@ def record_observation(
     provenance_json = _json(provenance or {"provider": provider})
 
     conn, db_type = storage._connect()
+    recorded = False
     try:
         values = (
             lifecycle_id,
@@ -713,9 +714,10 @@ def record_observation(
                     """,
                     values,
                 )
+                recorded = cur.rowcount == 1
             conn.commit()
         else:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT OR IGNORE INTO live_match_observations (
                     lifecycle_id, provider, provider_fixture_id, observation_timestamp,
@@ -725,6 +727,7 @@ def record_observation(
                 """,
                 values,
             )
+            recorded = cursor.rowcount == 1
             conn.commit()
     finally:
         conn.close()
@@ -735,6 +738,9 @@ def record_observation(
         "provider_status": provider_status,
         "observed_fields": observed_fields or {},
         "observation_key": key,
+        # False when an identical observation was already stored: a duplicate
+        # poll must never be counted or logged as a new observation.
+        "recorded": recorded,
     }
 
 
@@ -770,6 +776,57 @@ def get_observations(lifecycle_id: str, limit: int = 50) -> List[Dict[str, Any]]
                 "created_at": r[10],
             }
             for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def find_final_result_conflicts(
+    sport: str,
+    home_team_id: Optional[str],
+    away_team_id: Optional[str],
+    kickoff_at: Any,
+    exclude_provider: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Final results recorded by a DIFFERENT provider for the same fixture.
+
+    Provider-native ids are namespaced and never portable, so an independent
+    source is matched on the fixture's canonical identity (both canonical team
+    ids and the kickoff instant) rather than on a borrowed provider id. An
+    unmatched or unsafely-matching fixture therefore yields no candidates
+    instead of a false agreement.
+    """
+    ensure_schema()
+    kickoff = _normalize_kickoff(kickoff_at)
+    if not sport or not home_team_id or not away_team_id or kickoff is None:
+        return []
+    conn, db_type = storage._connect()
+    ph = "%s" if db_type == "postgres" else "?"
+    sql = (
+        "SELECT l.provider, o.provider_status, o.observed_fields_json, "
+        "o.observation_timestamp FROM live_match_lifecycle l "
+        "JOIN live_match_observations o ON o.lifecycle_id = l.lifecycle_id "
+        f"WHERE l.sport = {ph} AND l.home_team_id = {ph} AND l.away_team_id = {ph} "
+        f"AND l.kickoff_at = {ph} AND l.provider <> {ph} "
+        "AND o.lifecycle_context = 'final_result' "
+        "ORDER BY o.observation_timestamp DESC"
+    )
+    params = [str(sport), str(home_team_id), str(away_team_id), kickoff, str(exclude_provider or "")]
+    try:
+        if db_type == "postgres":
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                rows = cur.fetchall()
+        else:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "provider": row[0],
+                "provider_status": row[1],
+                "observed_fields": _loads(row[2]) or {},
+                "observation_timestamp": row[3],
+            }
+            for row in rows
         ]
     finally:
         conn.close()
@@ -865,6 +922,27 @@ def get_grading(grading_key: str) -> Optional[Dict[str, Any]]:
             "graded_at": row[9],
             "grading_key": row[10],
         }
+    finally:
+        conn.close()
+
+
+def grading_summary(lifecycle_id: str) -> Dict[str, int]:
+    """Settlement tallies for one lifecycle's grading ledger."""
+    ensure_schema()
+    conn, db_type = storage._connect()
+    ph = "%s" if db_type == "postgres" else "?"
+    sql = (
+        "SELECT settlement_status, COUNT(*) FROM prediction_grading_ledger "
+        f"WHERE lifecycle_id = {ph} GROUP BY settlement_status"
+    )
+    try:
+        if db_type == "postgres":
+            with conn.cursor() as cur:
+                cur.execute(sql, (lifecycle_id,))
+                rows = cur.fetchall()
+        else:
+            rows = conn.execute(sql, (lifecycle_id,)).fetchall()
+        return {str(status): int(count) for status, count in rows}
     finally:
         conn.close()
 

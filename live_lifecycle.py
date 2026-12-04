@@ -27,6 +27,8 @@ Guarantees implemented here:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
@@ -1657,6 +1659,98 @@ def _observation_fields(sport: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     return fields
 
 
+def _observation_state_key(sport: str, fields: Dict[str, Any]) -> str:
+    """Content key for one observed fixture state.
+
+    Repeated polling of an unchanged fixture must not accumulate duplicate
+    observations, while any real change (status, score, clock or period) is new
+    information and is recorded. The clock is part of the key: a new minute is
+    genuine in-play evidence, not a duplicate poll of the same state.
+    """
+    state = {
+        "sport": sport,
+        "status": fields.get("status"),
+        "score": fields.get("score"),
+        "clock": fields.get("clock"),
+        "period": fields.get("period"),
+    }
+    encoded = json.dumps(state, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:20]
+
+
+def _live_capability_state(row: Dict[str, Any]) -> Optional[str]:
+    entry = provider_registry.get_provider(_row_provider(row)) or {}
+    return (entry.get("capabilities") or {}).get("live")
+
+
+def _promote_verified_live_capability(
+    row: Dict[str, Any], payload: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Open live routing only from a genuine, fresh, in-play provider payload.
+
+    A provider declared ``PARTIALLY_VERIFIED`` has an adapter that was never
+    exercised against a real in-play response. Polling it is what produces that
+    evidence: when the provider answers with an in-play state for the tracked
+    fixture id, the fields actually present in the payload are promoted and the
+    decision is written to the capability audit. Nothing is promoted from a
+    scoreboard that is not in play, from a stale response, or for a field the
+    payload does not carry, and a permanently unavailable provider (FotMob) is
+    never probed here.
+    """
+    provider = _row_provider(row)
+    if _live_capability_state(row) != provider_registry.PARTIALLY_VERIFIED:
+        return None
+    sport = row["sport"]
+    if not is_live_match(payload, sport=sport):
+        return None
+    if _is_stale(payload.get("retrieved_at"), "live", "score"):
+        return None
+
+    fields = _observation_fields(sport, payload)
+    declared = set(provider_registry.context_fields(provider, "live"))
+    verified: List[str] = []
+    if "status" in declared and fields.get("status"):
+        verified.append("status")
+    score = fields.get("score") or {}
+    if "score" in declared and all(
+        isinstance(score.get(side), int)
+        and not isinstance(score.get(side), bool)
+        and score.get(side) >= 0
+        for side in ("home", "away")
+    ):
+        verified.append("score")
+    if "clock" in declared and fields.get("clock") is not None:
+        verified.append("clock")
+    if not verified:
+        return None
+
+    provenance = payload.get("provider_provenance") or {}
+    reference = (
+        f"{provider} in-play payload "
+        f"{provenance.get('provider_fixture_id') or row['provider_fixture_id']}"
+        f" status={fields.get('status')}"
+        f" score={score.get('home')}-{score.get('away')}"
+        f" clock={fields.get('clock')} period={fields.get('period')}"
+        f" retrieved_at={payload.get('retrieved_at')}"
+    )
+    entry = provider_registry.record_capability_verification(
+        provider,
+        "live",
+        ok=True,
+        verified_fields=sorted(set(verified)),
+        observed_at=payload.get("retrieved_at") or _now(),
+        evidence={"provider": provider, "context": "live", "ref": reference},
+        evidence_source="live_lifecycle.monitor",
+        actor="live_monitor",
+    )
+    return {
+        "provider": provider,
+        "verified_fields": sorted(set(verified)),
+        "audit_event_id": (entry or {}).get("verification_audit_event_id"),
+        "evidence": reference,
+    }
+
+
 def _basketball_live_state(payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Extract a validated basketball in-play state from a provider payload.
 
@@ -1936,7 +2030,7 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
         stages=["PREMATCH_SNAPSHOT_SAVED", "LIVE", "INPLAY_OBSERVATION_RECORDED"],
         limit=limit or 500,
     )
-    observed = inplay_snapshots = 0
+    observed = inplay_snapshots = finished = promoted = interrupted = 0
     now = dt.datetime.now(dt.timezone.utc)
 
     for row in rows:
@@ -1960,7 +2054,68 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
                 row.get("league_id"),
                 row.get("kickoff_at"),
             )
+        elif _live_capability_state(row) == provider_registry.PARTIALLY_VERIFIED:
+            # The adapter exists but its live route is closed because no real
+            # in-play response was ever observed. Poll the tracked fixture; a
+            # genuine in-play payload promotes exactly the fields it proves and
+            # the fixture continues through this same cycle.
+            payload = _fetch_result(
+                sport,
+                _row_provider(row),
+                int(row["provider_fixture_id"]),
+                row.get("league_id"),
+                row.get("kickoff_at"),
+            )
+            if payload is not None:
+                promoted_row = _promote_verified_live_capability(row, payload)
+                if promoted_row:
+                    live_provider = _row_provider(row)
+                    promoted += 1
+                    lstore.record_event(
+                        "live_capability_verified",
+                        sport=sport,
+                        lifecycle_id=row["lifecycle_id"],
+                        provider=live_provider,
+                        stage=row.get("stage"),
+                        outcome="verified",
+                        detail=promoted_row,
+                        event_key=f"live-capability|{live_provider}|{promoted_row['verified_fields']}",
+                    )
+
         if payload is not None and not is_live_match(payload, sport=sport):
+            status = get_status_short(payload, sport=sport)
+            if is_finished_match(payload, sport=sport):
+                # A terminal status observed directly is routed to result
+                # verification now instead of waiting for the post-kickoff
+                # timeout below.
+                try:
+                    row = _advance(row, "FINAL_RESULT_PENDING", provider_status=status)
+                    finished += 1
+                    lstore.record_event(
+                        "live_monitoring_completed",
+                        sport=sport,
+                        lifecycle_id=row["lifecycle_id"],
+                        provider=row.get("provider") or live_provider,
+                        stage="FINAL_RESULT_PENDING",
+                        outcome=status,
+                        event_key=f"live-finished|{row['lifecycle_id']}|{status}",
+                    )
+                except LifecycleTransitionError:
+                    pass
+            elif status:
+                # Postponed, abandoned, cancelled or suspended: preserve the
+                # observed status, never classify it as a completed match.
+                interrupted += 1
+                lstore.record_event(
+                    "live_monitoring_interrupted",
+                    sport=sport,
+                    lifecycle_id=row["lifecycle_id"],
+                    provider=row.get("provider") or live_provider,
+                    stage=row.get("stage"),
+                    outcome=status,
+                    detail={"retrieved_at": payload.get("retrieved_at")},
+                    event_key=f"live-interrupted|{row['lifecycle_id']}|{status}",
+                )
             payload = None
 
         if payload is not None:
@@ -1969,7 +2124,8 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
                 continue
             fields = _observation_fields(sport, payload)
             stamp = _now()
-            lstore.record_observation(
+            state_key = _observation_state_key(sport, fields)
+            recorded = lstore.record_observation(
                 lifecycle_id=row["lifecycle_id"],
                 provider=row.get("provider") or live_provider,
                 context="live",
@@ -1980,19 +2136,22 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
                 parser_version=(provider_registry.get_provider(row.get("provider") or "") or {}).get("parser_version"),
                 provenance={"provider": row.get("provider"), "retrieved_at": stamp, "lifecycle_context": "live"},
                 provider_fixture_id=row["provider_fixture_id"],
-                observation_key=f"{row['lifecycle_id']}|live|{stamp[:16]}",
+                observation_key=f"{row['lifecycle_id']}|live|{state_key}",
             )
-            observed += 1
-            lstore.record_event(
-                "live_observation_received",
-                sport=sport,
-                lifecycle_id=row["lifecycle_id"],
-                provider=row.get("provider") or live_provider,
-                stage=row.get("stage"),
-                outcome=status,
-                detail={"fields": sorted(fields.keys()), "observation_timestamp": stamp, "retrieved_at": payload.get("retrieved_at")},
-                event_key=f"live|{row['lifecycle_id']}|{stamp[:16]}",
-            )
+            if recorded.get("recorded"):
+                # Repeated polling of an unchanged fixture is not a new
+                # observation, so only a real state change is counted/logged.
+                observed += 1
+                lstore.record_event(
+                    "live_observation_received",
+                    sport=sport,
+                    lifecycle_id=row["lifecycle_id"],
+                    provider=row.get("provider") or live_provider,
+                    stage=row.get("stage"),
+                    outcome=status,
+                    detail={"fields": sorted(fields.keys()), "observation_timestamp": stamp, "retrieved_at": payload.get("retrieved_at"), "state_key": state_key},
+                    event_key=f"live|{row['lifecycle_id']}|{state_key}",
+                )
             if row.get("stage") == "PREMATCH_SNAPSHOT_SAVED":
                 row = _advance(row, "LIVE", provider_status=status)
                 lstore.record_event(
@@ -2030,7 +2189,15 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
             except LifecycleTransitionError:
                 pass
 
-    return {"stage": "live", "considered": len(rows), "live_observations": observed, "inplay_snapshots": inplay_snapshots}
+    return {
+        "stage": "live",
+        "considered": len(rows),
+        "live_observations": observed,
+        "inplay_snapshots": inplay_snapshots,
+        "finished_detected": finished,
+        "interrupted_detected": interrupted,
+        "live_capabilities_promoted": promoted,
+    }
 
 
 def live_stage(limit: Optional[int] = None) -> Dict[str, Any]:
@@ -2113,7 +2280,107 @@ def _verify_basketball(row: Dict[str, Any], payload: Dict[str, Any]) -> Tuple[bo
     return True, evidence
 
 
+def _observed_final_score(sport: str, fields: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+    """A final score as recorded in an observation, or None when absent."""
+    if not isinstance(fields, dict):
+        return None
+    if sport == "football":
+        goals = fields.get("goals")
+        if not isinstance(goals, dict):
+            return None
+        home, away = goals.get("home"), goals.get("away")
+    else:
+        scores = fields.get("score")
+        if not isinstance(scores, dict):
+            scores = fields.get("scores")
+        if not isinstance(scores, dict):
+            return None
+        home, away = scores.get("home"), scores.get("away")
+        if isinstance(home, dict):
+            home = home.get("total")
+        if isinstance(away, dict):
+            away = away.get("total")
+    for value in (home, away):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+    return home, away
+
+
+def _result_confirmation(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
+    """Which independent sources exist that could confirm this result.
+
+    Exactly one provider is routable per sport today, so every verification is
+    recorded as single-source instead of implying a cross-check that never
+    happened.
+    """
+    others: List[str] = []
+    try:
+        for entry in provider_registry.route_field(
+            row["sport"], "score", "final_result", row.get("league_id"), avoid=[provider]
+        ):
+            name = entry.get("provider")
+            if name in ESPN_LIVE_PROVIDERS or name == "fotmob":
+                others.append(name)
+    except Exception:
+        others = []
+    return {
+        "confirmation": "single_source" if not others else "independent_source_available",
+        "primary_provider": provider,
+        "independent_providers": others,
+        "reason": (
+            "no_second_provider_is_routable_for_this_fixture"
+            if not others
+            else "independent_provider_needs_a_fixture_identity_mapping"
+        ),
+    }
+
+
+def _result_conflict(row: Dict[str, Any], evidence: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Preserve an independent provider's disagreement instead of picking one.
+
+    Providers are matched on canonical fixture identity and kickoff only, never
+    by a shared provider id. A score that another provider recorded differently
+    is a conflict: the result stays unresolved and is never graded.
+    """
+    try:
+        others = lstore.find_final_result_conflicts(
+            row["sport"],
+            row.get("home_team_id"),
+            row.get("away_team_id"),
+            row.get("kickoff_at"),
+            exclude_provider=_row_provider(row),
+        )
+    except Exception:
+        return None
+    if not others:
+        return None
+    ours = _observed_final_score(row["sport"], evidence)
+    disagreements = []
+    for other in others:
+        theirs = _observed_final_score(row["sport"], other.get("observed_fields") or {})
+        if ours is None or theirs is None or theirs == ours:
+            continue
+        disagreements.append(
+            {
+                "provider": other.get("provider"),
+                "status": other.get("provider_status"),
+                "score": {"home": theirs[0], "away": theirs[1]},
+                "observed_at": other.get("observation_timestamp"),
+            }
+        )
+    if not disagreements:
+        return None
+    return {
+        "primary_provider": _row_provider(row),
+        "primary_score": {"home": (ours or (None, None))[0], "away": (ours or (None, None))[1]},
+        "disagreements": disagreements,
+    }
+
+
 def _record_verification(row: Dict[str, Any], payload: Dict[str, Any], evidence: Dict[str, Any]) -> Dict[str, Any]:
+    evidence["result_confirmation"] = _result_confirmation(
+        row, evidence.get("provider") or _row_provider(row)
+    )
     lstore.record_observation(
         lifecycle_id=row["lifecycle_id"],
         provider=evidence["provider"],
@@ -2505,6 +2772,29 @@ def verify_results(limit: Optional[int] = None, sport: Optional[str] = None) -> 
                         outcome=str(evidence.get("reason")),
                         detail=evidence,
                         event_key=f"result-unverified|{row['lifecycle_id']}|{evidence.get('status')}|{evidence.get('reason')}",
+                    )
+                    retrying += 1
+                    continue
+                conflict = _result_conflict(row, evidence)
+                if conflict is not None:
+                    # An independent provider recorded a different final score.
+                    # The disagreement is preserved and the result stays
+                    # unresolved, so it can never be graded.
+                    lstore.update_lifecycle(
+                        row["lifecycle_id"],
+                        provider_status=evidence.get("status"),
+                        error_state="result_conflict",
+                        error_class="conflicting_results",
+                    )
+                    lstore.record_event(
+                        "result_conflict_preserved",
+                        sport=row["sport"],
+                        lifecycle_id=row["lifecycle_id"],
+                        provider=provider,
+                        stage=row.get("stage"),
+                        outcome="unresolved_conflict",
+                        detail=conflict,
+                        event_key=f"result-conflict|{row['lifecycle_id']}|{evidence.get('status')}",
                     )
                     retrying += 1
                     continue
