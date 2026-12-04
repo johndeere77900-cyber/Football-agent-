@@ -81,6 +81,14 @@ disagree with the 1.5 line or with 1X2. The line flows through:
 * `live_lifecycle._predicted_selection()` / `_settle_football()` — already
   line-aware, so no change was needed there.
 
+One consequence to state plainly: the ledger grades the *strongest* selection of a
+market, so for total goals it will now usually grade `over_0_5` (the highest
+probability line). That is consistent with "strongest selection", but it is not
+informative — 0.5 is close to its own base rate. The selector therefore never
+recommends it (§5.2), and the per-line evidence in `market_intelligence` still
+evaluates every line, so the 0.5 line does not crowd out the informative lines
+from the evidence report. LIVE totals are unchanged (1.5–3.5).
+
 ### 3.2 Selector output completeness
 
 Every `select_best_market()` result now carries, in addition to the existing
