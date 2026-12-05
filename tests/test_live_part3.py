@@ -135,6 +135,32 @@ def test_repeated_monitor_polls_of_an_unchanged_fixture_record_one_observation(m
     assert len(observations) == 1
 
 
+def test_unchanged_poll_still_refreshes_last_processed_at(monkeypatch):
+    """A quiet poll must prove monitoring is alive.
+
+    ``last_processed_at`` is the only record of when a tracked fixture was last
+    polled. Refreshing it only on a stage change left a continuously polled
+    fixture looking abandoned: production showed 2026-12-05T00:14:57 while the
+    same row was polled at 02:36.
+    """
+    stale = "2026-01-01T00:00:00+00:00"
+    row = _seed(
+        stage="INPLAY_OBSERVATION_RECORDED",
+        provider_status="1H",
+        last_processed_at=stale,
+    )
+    payload = _live_payload()
+    monkeypatch.setattr(live_lifecycle, "_fetch_result", lambda *a, **k: payload)
+    monkeypatch.setattr(live_lifecycle, "_inplay_snapshot", lambda *a, **k: None)
+
+    live_lifecycle.monitor()
+
+    stored = lstore.get_lifecycle(row["lifecycle_id"])
+    assert stored["stage"] == "INPLAY_OBSERVATION_RECORDED"
+    assert stored["last_processed_at"] != stale
+    assert stored["last_processed_at"] > stale
+
+
 # ---------------------------------------------------------------------------
 # Terminal and interrupted statuses
 # ---------------------------------------------------------------------------
