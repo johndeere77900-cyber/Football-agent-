@@ -65,6 +65,54 @@ _FIELDS = {
 }
 
 
+_RAW_SQL = {
+    "football": (
+        "SELECT source, fixture_id, raw_json FROM historical_fixtures"
+        " WHERE kickoff_at < %s ORDER BY kickoff_at"
+    ),
+    "basketball": (
+        "SELECT source, game_id, raw_json FROM historical_basketball_games"
+        " WHERE game_date < %s ORDER BY game_date"
+    ),
+}
+
+
+def load_raw_rows(sport: str, cutoff: str) -> Dict[Any, Dict[str, Any]]:
+    """Read the stored provider payload per fixture, keyed by ``(source, id)``.
+
+    The frozen training dataset keeps only a final score. Some markets need the
+    provider's score breakdown (regulation versus extra time), which lives in
+    the original payload, so this read is kept separate and read-only.
+    """
+    import json
+
+    conn, db_type = mt._connect()
+    try:
+        if db_type == "postgres":
+            with contextlib.closing(conn.cursor()) as cur:
+                conn.read_only = True
+                cur.execute(_RAW_SQL[sport], (str(cutoff),))
+                rows = cur.fetchall()
+        else:
+            with contextlib.closing(conn.cursor()) as cur:
+                cur.execute(_RAW_SQL[sport].replace("%s", "?"), (str(cutoff),))
+                rows = cur.fetchall()
+    finally:
+        conn.close()
+    payloads: Dict[Any, Dict[str, Any]] = {}
+    for source, fixture_id, raw in rows:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "replace")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raw = None
+        if isinstance(raw, dict):
+            payloads[(str(source or ""), str(fixture_id))] = raw
+    return payloads
+
+
 def load_rows(sport: str, cutoff: str) -> List[Dict[str, Any]]:
     """Read completed historical rows strictly before ``cutoff`` (read-only)."""
     conn, db_type = mt._connect()
