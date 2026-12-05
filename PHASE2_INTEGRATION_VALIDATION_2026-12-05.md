@@ -409,3 +409,56 @@ data was deleted, rebuilt or bulk-regraded.
 Not run: any production write, any PR merge, any schedule dispatch, any model
 promotion, and any report-affecting change to application logic. This PR adds
 this document only.
+
+## 15. Re-verification at 08:36Z (continuation of the same run)
+
+The sandbox was re-created and every checkpoint above was re-checked before
+anything else was done, so none of the earlier evidence is being carried on
+trust.
+
+| Checkpoint | 08:36Z result |
+| --- | --- |
+| Remote `main` | `20c56b6882722915627bb1dd035cce93326731e9` — unchanged |
+| `feat/phase2-integration-validation` | `135c6d68b4a235025841ef050c1d283ea57a1097` — the commit holding this document |
+| PR #63 | open, unmerged, `mergeable_state: clean`, head `84029a1cacc854c729d3ac4a63e3682fecaee8d5`, base `20c56b6` — unchanged |
+| PR for this branch | none (`GET /pulls?head=…feat/phase2-integration-validation` returns `[]`) |
+| GitHub Actions for this branch | `total_count: 0` — no run exists for `135c6d6` |
+| Fixture `401879213` (Chelsea–Liverpool) | `STATUS_SCHEDULED`, kickoff 7:30 AM EST (12:30Z); in-play events in the league-39 scoreboard: 0 |
+
+### Production re-query (read-only, no writes)
+
+| Table | Count at 08:10Z (§3) | Count at 08:36Z |
+| --- | --- | --- |
+| `prediction_snapshots` | 225 | 225 |
+| `live_match_observations` | 44 | 44 |
+| `live_match_lifecycle` | 300 | 300 |
+| `prediction_grading_ledger` | 115 | 115 |
+| `historical_basketball_games` | 9,607 | 9,607 |
+| `historical_fixtures` | 25,128 | 25,128 |
+| `model_artifacts` | 6 | 6 |
+| `model_calibration_versions` | 8 | 8 |
+| promoted calibrators (`promoted_at IS NOT NULL`) | 0 | 0 |
+
+Football snapshots are still 148 PRE_MATCH and 0 LIVE; live observations are
+still 4 `lifecycle_context = 'live'` (the NBA fixture) and 40 `final_result`.
+The identical counts are the evidence that this assignment performed **no**
+production write: the only production interaction was `SELECT`.
+
+### Why CI has not run for this commit
+
+`.github/workflows/test.yml` at `20c56b6` triggers on `pull_request` and on
+`push` to `jules-*` branches only. A push to `feat/*` therefore creates no run;
+a run appears only once a pull request is opened for the branch. The earlier
+successful run (47470462722, 2026-12-05T02:56:55Z) belongs to PR #63's head
+`84029a1`, not to this commit, and is reported as such.
+
+### Remaining blockers, restated
+
+1. **PR creation** — no GitHub write credential is available in this sandbox
+   (`gh` is absent, no `GH_TOKEN`/`GITHUB_TOKEN`, unauthenticated
+   `POST /pulls` returns 401). The branch is pushed and the compare URL is in
+   the handoff; opening the PR then triggers CI on `135c6d6`.
+2. **Football LIVE** — the tracked fixture is still pre-kickoff at this
+   timestamp. The command sequence in §12 is unchanged and needs no setup.
+3. **Telegram** — `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are still absent;
+   delivery remains CREDENTIAL_BLOCKED, not failed.
