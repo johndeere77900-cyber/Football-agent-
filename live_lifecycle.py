@@ -2164,7 +2164,15 @@ def monitor(limit: Optional[int] = None) -> Dict[str, Any]:
                     outcome=status,
                     event_key=f"live-start|{row['lifecycle_id']}",
                 )
-            row = _advance(row, "INPLAY_OBSERVATION_RECORDED", provider_status=status)
+            # A poll is processing activity even when the fixture state has not
+            # changed, so refresh the health timestamp on every successful
+            # poll instead of only when the stage transitions.
+            row = _advance(
+                row,
+                "INPLAY_OBSERVATION_RECORDED",
+                provider_status=status,
+                last_processed_at=stamp,
+            )
             try:
                 if _inplay_snapshot(row, payload) is not None:
                     inplay_snapshots += 1
