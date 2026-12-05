@@ -1,10 +1,14 @@
 name: PR Test Suite CI
 
+# A commit can reach main without a pull request (a direct push, or a
+# post-merge fix). Without a push trigger on main, those commits never ran this
+# suite: 20c56b6 landed on main with no PR Test Suite CI run at all. Every
+# commit on main is now tested by the same suite a PR would run.
 on:
   pull_request:
     branches: [ main, "jules-*" ]
   push:
-    branches: [ "jules-*" ]
+    branches: [ main, "jules-*" ]
 
 jobs:
   test:
