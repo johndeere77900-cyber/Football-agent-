@@ -256,6 +256,11 @@ FOOTBALL_CANONICAL_TEAM_ALIASES = {
     ("southampton", 39): "southampton",
     ("leicester city", 39): "leicester",
     ("leicester", 39): "leicester",
+    # Hull City carries two canonical IDs in team_identities (football-data
+    # imports and an api-football seed), which makes the normalized-name lookup
+    # ambiguous and fails closed. Pin the football-data canonical explicitly.
+    ("hull city", 39): "hull",
+    ("hull", 39): "hull",
     ("sheffield united", 39): "sheffield united",
     ("tottenham hotspur", 39): "tottenham",
     ("tottenham", 39): "tottenham",
@@ -599,6 +604,8 @@ FOOTBALL_CANONICAL_TEAM_ALIASES = {
     ("maritimo", 94): "maritimo",
     ("moreirense", 94): "moreirense",
     ("nacional", 94): "nacional",
+    ("cd nacional", 94): "nacional",
+    ("c.d. nacional", 94): "nacional",
     ("pacos ferreira", 94): "pacos ferreira",
     ("portimonense", 94): "portimonense",
     ("rio ave", 94): "rio ave",
