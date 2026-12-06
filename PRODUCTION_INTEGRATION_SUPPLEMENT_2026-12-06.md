@@ -42,7 +42,10 @@ HEAD by this session's push, which is the only correct way to reconcile that
 state. If a GitHub-side audit shows a different remote value, the remote ref was
 changed outside this worktree; nothing here force-pushed.
 
-Commits added this session are listed in section 24.
+Commits added this session: `265df79` (Telegram wiring for every runtime, the
+`--notify-event` primitive, delivery-provenance fix and its tests) and
+`d222181` (this report). Final branch HEAD after those commits: see
+`git log -1` on the branch.
 
 ## 2. Pull request
 
