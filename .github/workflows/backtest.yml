@@ -40,6 +40,19 @@ jobs:
 
       - run: pip install -r requirements.txt pytest
 
+      - name: Announce the run to the Command Center
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          REQUIRE_NEON: "true"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          python3 main.py --notify-event "workflow:backtest" \
+            --notify-status started \
+            --notify-correlation "${GITHUB_RUN_ID}-backtest" \
+            --notify-summary "Backtest/suite run started in mode '${{ github.event.inputs.mode }}'."
+
       - name: Run tests
         if: github.event.inputs.mode == 'tests'
         env:
@@ -55,6 +68,8 @@ jobs:
           INPUT_LEAGUE_NAME: ${{ github.event.inputs.league_name }}
           INPUT_SEASON: ${{ github.event.inputs.season }}
           INPUT_SAMPLE: ${{ github.event.inputs.sample }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set -euo pipefail
           if ! [[ "$INPUT_SEASON" =~ ^[1-9][0-9]*$ ]]; then
@@ -66,4 +81,23 @@ jobs:
             exit 1
           fi
           python3 main.py --backtest --league-name "$INPUT_LEAGUE_NAME" --season "$INPUT_SEASON" --sample "$INPUT_SAMPLE"
+
+      - name: Report the run to the Command Center
+        if: always()
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          REQUIRE_NEON: "true"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          STATUS="failed"
+          if [ "$JOB_STATUS" = "success" ]; then
+            STATUS="success"
+          fi
+          python3 main.py --notify-event "workflow:backtest" \
+            --notify-status "$STATUS" \
+            --notify-correlation "${GITHUB_RUN_ID}-backtest" \
+            --notify-summary "Backtest run finished with status ${JOB_STATUS}."
 

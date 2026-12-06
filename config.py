@@ -256,6 +256,11 @@ FOOTBALL_CANONICAL_TEAM_ALIASES = {
     ("southampton", 39): "southampton",
     ("leicester city", 39): "leicester",
     ("leicester", 39): "leicester",
+    # Hull City carries two canonical IDs in team_identities (football-data
+    # imports and an api-football seed), which makes the normalized-name lookup
+    # ambiguous and fails closed. Pin the football-data canonical explicitly.
+    ("hull city", 39): "hull",
+    ("hull", 39): "hull",
     ("sheffield united", 39): "sheffield united",
     ("tottenham hotspur", 39): "tottenham",
     ("tottenham", 39): "tottenham",
@@ -405,6 +410,9 @@ FOOTBALL_CANONICAL_TEAM_ALIASES = {
     # Eredivisie (88) & Primeira Liga (94)
     ("afc ajax", 88): "ajax",
     ("ajax", 88): "ajax",
+    # ESPN Soccer calls the club "Ajax Amsterdam"; without this the fixture is
+    # dropped as an unresolved identity instead of being predicted.
+    ("ajax amsterdam", 88): "ajax",
     ("psv eindhoven", 88): "psv",
     ("psv", 88): "psv",
     ("feyenoord rotterdam", 88): "feyenoord",
@@ -599,6 +607,11 @@ FOOTBALL_CANONICAL_TEAM_ALIASES = {
     ("maritimo", 94): "maritimo",
     ("moreirense", 94): "moreirense",
     ("nacional", 94): "nacional",
+    ("cd nacional", 94): "nacional",
+    ("c.d. nacional", 94): "nacional",
+    # ESPN Soccer's "Académico de Viseu" normalises to "academico de viseu",
+    # which matched no stored canonical and dropped the fixture.
+    ("academico de viseu", 94): "academico_viseu",
     ("pacos ferreira", 94): "pacos ferreira",
     ("portimonense", 94): "portimonense",
     ("rio ave", 94): "rio ave",
@@ -711,6 +724,71 @@ BASKETBALL_CANONICAL_TEAM_ALIASES = {
     ("brooklyn", 12): "brooklyn nets",
     ("new york", 12): "new york knicks",
 }
+
+# Provider-supplied NBA abbreviations (tricodes) and stylised spellings.
+#
+# ESPN and other feeds emit the tricode instead of the full club name in
+# several payloads, and a name-only alias cannot live in `team_identities`
+# because that table is keyed by (provider, provider_team_id). Every entry maps
+# only to a canonical id that already exists in `team_identities`, so nothing
+# here creates or reassigns a team.
+BASKETBALL_CANONICAL_TEAM_ALIASES.update({
+    ("atl", 12): "atlanta hawks",
+    ("bos", 12): "boston celtics",
+    ("bkn", 12): "brooklyn nets",
+    ("cha", 12): "charlotte hornets",
+    ("chi", 12): "chicago bulls",
+    ("cle", 12): "cleveland cavaliers",
+    ("dal", 12): "dallas mavericks",
+    ("den", 12): "denver nuggets",
+    ("det", 12): "detroit pistons",
+    ("gsw", 12): "golden state warriors",
+    ("hou", 12): "houston rockets",
+    ("ind", 12): "indiana pacers",
+    ("lac", 12): "la clippers",
+    ("lal", 12): "la lakers",
+    ("l.a. lakers", 12): "la lakers",
+    ("l.a. clippers", 12): "la clippers",
+    ("mem", 12): "memphis grizzlies",
+    ("mia", 12): "miami heat",
+    ("mil", 12): "milwaukee bucks",
+    ("min", 12): "minnesota timberwolves",
+    ("nop", 12): "new orleans pelicans",
+    ("nwk", 12): "brooklyn nets",
+    ("nyk", 12): "new york knicks",
+    ("okc", 12): "oklahoma city thunder",
+    ("orl", 12): "orlando magic",
+    ("phi", 12): "philadelphia 76ers",
+    ("phx", 12): "phoenix suns",
+    ("pho", 12): "phoenix suns",
+    ("por", 12): "portland trail blazers",
+    ("sac", 12): "sacramento kings",
+    ("sas", 12): "san antonio spurs",
+    ("tor", 12): "toronto raptors",
+    ("uta", 12): "utah jazz",
+    ("was", 12): "washington wizards",
+    ("gs", 12): "golden state warriors",
+    ("no", 12): "new orleans pelicans",
+    ("ny", 12): "new york knicks",
+    ("sa", 12): "san antonio spurs",
+})
+
+# Provider shorthand and spellings observed in the historical catalogue that
+# must resolve to the existing unqualified canonical team, not to a new
+# league-qualified duplicate. Declaring the alias is additive: it states which
+# identity is canonical and never rewrites or deletes an existing mapping.
+FOOTBALL_CANONICAL_TEAM_ALIASES.update({
+    ("atleti", 140): "atletico madrid",
+    ("barca", 140): "barcelona",
+    ("bayern", 78): "bayern munich",
+    ("1. fc heidenheim", 78): "heidenheim",
+    ("b. dortmund", 2): "borussia dortmund",
+    ("ac milan", 2): "ac milan",
+    ("athletic club", 3): "athletic bilbao",
+    ("1899 hoffenheim", 3): "hoffenheim",
+    ("aek athens", 3): "aek athens",
+    ("ajax", 3): "ajax",
+})
 
 # Backwards compatibility reference
 CANONICAL_TEAM_ALIASES = FOOTBALL_CANONICAL_TEAM_ALIASES

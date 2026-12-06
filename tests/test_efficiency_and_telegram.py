@@ -385,12 +385,16 @@ def test_telegram_control_center_extended_operations():
     res_preds = telegram_bot.process_telegram_update("/predictions")
     assert "RECENT PREDICTION RECORDS" in res_preds
 
+    # Accuracy is measured on settled predictions read from the grading ledger,
+    # never from canned text: with no ledger rows it must say so honestly.
     res_acc = telegram_bot.process_telegram_update("/accuracy")
-    assert "ACCURACY REPORT" in res_acc
+    assert "SETTLED PERFORMANCE" in res_acc
+    assert ("No settled" in res_acc) or ("Graded:" in res_acc) or ("unavailable" in res_acc)
 
+    # /test reports observable facts; the suite's own result belongs to CI.
     res_test = telegram_bot.process_telegram_update("/test")
-    assert "SYSTEM VERIFICATION STATUS" in res_test
-    assert "ZERO real API calls made" in res_test
+    assert "SYSTEM VERIFICATION SNAPSHOT" in res_test
+    assert "Test-suite results are reported by CI" in res_test
 
 
 def test_prediction_provenance_attachment(monkeypatch):

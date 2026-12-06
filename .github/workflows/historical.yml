@@ -61,6 +61,19 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Announce the run to the Command Center
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          REQUIRE_NEON: "true"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          python3 main.py --notify-event "workflow:historical_acquisition" \
+            --notify-status started \
+            --notify-correlation "${GITHUB_RUN_ID}-historical" \
+            --notify-summary "Historical acquisition started for sport '${{ inputs.sport }}', league '${{ inputs.league_id }}'."
+
       - name: Parse and Validate Season Parameters
         id: parse_seasons
         env:
@@ -136,6 +149,8 @@ jobs:
           INPUT_SEASONS_ARG: ${{ steps.parse_seasons.outputs.seasons_arg }}
           INPUT_WITH_ENRICHMENT: ${{ inputs.with_enrichment }}
           INPUT_REFRESH: ${{ inputs.refresh }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set +e
           if [ "$INPUT_RUN_QUEUE" = "true" ]; then
@@ -174,6 +189,8 @@ jobs:
           INPUT_SPORT: ${{ inputs.sport }}
           INPUT_LEAGUE_ID: ${{ inputs.league_id }}
           INPUT_SEASONS_ARG: ${{ steps.parse_seasons.outputs.seasons_arg }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set +e
           if [ "$INPUT_RUN_QUEUE" = "true" ]; then
@@ -213,3 +230,22 @@ jobs:
           path: data/historical_runs/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Report the run to the Command Center
+        if: always()
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          REQUIRE_NEON: "true"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          STATUS="failed"
+          if [ "$JOB_STATUS" = "success" ]; then
+            STATUS="success"
+          fi
+          python3 main.py --notify-event "workflow:historical_acquisition" \
+            --notify-status "$STATUS" \
+            --notify-correlation "${GITHUB_RUN_ID}-historical" \
+            --notify-summary "Historical acquisition finished with status ${JOB_STATUS}."
