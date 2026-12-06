@@ -279,11 +279,16 @@ Basketball: 9,576 games with complete team+player+period statistics (99.7%).
 | `api_basketball` | **isolated** | 6 | never |
 | `fotmob` | **authentication_failure** | 3 | 2026-12-01T00:08:34Z |
 
-* `model_artifacts`: 8 rows, all `candidate`; **no** `active` football/basketball artifact
-  written by training. Production continues on model `v3.0.0`.
-* `model_calibration_versions`: 8 `candidate`, 2 `rejected`, **0 `promoted`**
+* `model_artifacts`: 10 rows, all `candidate` (2 added by this session's
+  `--autonomous learn` run); **no** `active` football/basketball artifact written by
+  training. Production continues on model `v3.0.0`.
+* `model_calibration_versions`: 8 `candidate`, 3 `rejected`, **0 `promoted`**
   (`promoted_at` NULL on every row). Calibration status as reported by the bot is
   therefore `UNAVAILABLE`, which is accurate.
+* This session's learning run trained `football-2026-12-06-r2-6a7158d8ae` (24,992 rows) and
+  `basketball-2026-12-06-r2-e27c561757` (9,610 rows) and rejected both on
+  `insufficient_total_samples` (49 and 26 eligible, 60/100 required), with
+  `promotion_applied: false`.
 * `elo_ratings` is empty: football Elo is not persisted in production.
 
 ---

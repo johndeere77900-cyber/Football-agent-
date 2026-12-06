@@ -196,16 +196,36 @@ Before → after:
 `{"considered": 0, "graded": 0, "missing_evidence": 0}`: re-running settles nothing new,
 and `grading_key` remains unique (0 duplicates).
 
-### 5.3 Learning and candidate safeguards
+### 5.3 Learning and candidate safeguards (executed this session)
 
-Existing `learning_evaluation_completed` = 41 and `learning_update_rejected` = 41: every
-evaluation so far has been refused, because the evidence floor is not met. Production
-model remains `v3.0.0`; `model_calibration_versions` holds 8 `candidate` and 2 `rejected`
-rows with `promoted_at` NULL on every row, and `model_artifacts` holds 8 `candidate`
-rows with no `active` artifact from training. Nothing was promoted to complete this
-assignment.
+`--autonomous learn` was run against production. Both sports trained a candidate and both
+were **rejected** on evidence, with the reason recorded:
 
-The 30-sample floor and every other promotion gate are untouched.
+| | Football | Basketball |
+|---|---|---|
+| Evaluation status | `rejected` | `rejected` |
+| Reason | `insufficient_total_samples` | `insufficient_total_samples` |
+| Eligible / usable samples | 49 | 26 |
+| Required (min_train / min_eval) | 60 / 100 | 60 / 100 |
+| Calibration version | `football-cal-all-v3.0.0-2026-12-06-rejected-820a9578` | `basketball-cal-all-v3.0.0-2026-12-06-rejected-efc48b19` |
+| Model artifact trained | `football-2026-12-06-r2-6a7158d8ae` | `basketball-2026-12-06-r2-e27c561757` |
+| Training rows | 24,992 | 9,610 |
+| Promotion applied | **false** | **false** |
+| Drift | `not_evaluated` | `not_evaluated` |
+
+`learning_completed: 0`, `stage_failures: []` — the stage ran cleanly and correctly
+refused to promote on 49 / 26 samples. Training used verified outcomes only
+(`verified_results_only: true`, `context: PRE_MATCH`, cut-off timestamp 2026-12-06T11:29:36Z),
+never predictions-as-results.
+
+Production model remains `v3.0.0`. `model_calibration_versions` now holds 8 `candidate`
+and 3 `rejected` rows with `promoted_at` NULL on every row, and `model_artifacts` holds 10
+`candidate` rows with no `active` artifact from training. Nothing was promoted to complete
+this assignment.
+
+The 30-sample **per-market-selection** floor and every other promotion gate are untouched.
+Football now has 49 settled fixtures per market (above 30), basketball has 26 (below), so
+the selector's own remaining constraint is honest rather than bypassed.
 
 ---
 
