@@ -3241,7 +3241,15 @@ def handle_accuracy_op():
     """Accuracy measured on predictions that actually settled."""
     import prediction_performance
 
-    report = prediction_performance.settled_prediction_report()
+    try:
+        report = prediction_performance.settled_prediction_report()
+    except Exception as exc:
+        # An uninitialised or unreachable ledger is reported as such, never as
+        # a zero-accuracy record.
+        return (
+            "📈 *SETTLED PERFORMANCE*\n"
+            f"• Prediction history is unavailable: {_redact(str(exc))[:120]}"
+        )
     lines = ["📈 *SETTLED PERFORMANCE*"]
     for sport, entry in report.get("by_sport", {}).items():
         icon = "⚽" if sport == "football" else "🏀"
@@ -3258,7 +3266,14 @@ def handle_results_op():
     """Verified results and settlement status, straight from the ledger."""
     import prediction_performance
 
-    totals = prediction_performance.settlement_totals()
+    try:
+        totals = prediction_performance.settlement_totals()
+        rows = prediction_performance.settled_rows()
+    except Exception as exc:
+        return (
+            "🏁 *RESULTS & SETTLEMENT*\n"
+            f"• The grading ledger is unavailable: {_redact(str(exc))[:120]}"
+        )
     lines = ["🏁 *RESULTS & SETTLEMENT*"]
     if totals:
         tally = ", ".join(f"{count} {status}" for status, count in sorted(totals.items()))
@@ -3266,7 +3281,6 @@ def handle_results_op():
     else:
         lines.append("• Ledger rows: none recorded yet")
 
-    rows = prediction_performance.settled_rows()
     rows.sort(key=lambda row: str(row.get("prediction_timestamp") or ""), reverse=True)
     if rows:
         lines.append("\n*Most recent settled predictions:*")
@@ -3288,10 +3302,14 @@ def handle_results_op():
     else:
         lines.append("\nNo prediction has been settled yet.")
 
-    report = prediction_performance.settled_prediction_report()
-    lines.append("\n*Settled accuracy:*")
-    for sport, entry in report.get("by_sport", {}).items():
-        lines.append(f"{sport.title()}: " + _settled_metrics_line(sport, entry).lstrip("• "))
+    try:
+        report = prediction_performance.settled_prediction_report()
+    except Exception:
+        report = {}
+    if report:
+        lines.append("\n*Settled accuracy:*")
+        for sport, entry in report.get("by_sport", {}).items():
+            lines.append(f"{sport.title()}: " + _settled_metrics_line(sport, entry).lstrip("• "))
 
     lines.append(
         "\nUnsettled rows are never graded here; a result is only counted after "

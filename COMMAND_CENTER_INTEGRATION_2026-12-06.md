@@ -209,13 +209,14 @@ Nothing was deleted or overwritten.
 ## 8. Tests
 
 ```
-python -m pytest tests/test_telegram_bot.py tests/test_market_intelligence.py \
-                 tests/test_live_pipeline_lifecycle.py
-112 passed
+python -m pytest tests -n 4 --dist loadfile -p no:seleniumbase --timeout=240
+1038 passed, 8 skipped in 130.06s
 ```
 
-Plus the full-suite run recorded on the preceding commit (1036 passed, 8 skipped).
-CI result for the final commit of this branch is reported in the hand-off below.
+The focused Command Center set (`test_telegram_bot.py`, `test_market_intelligence.py`,
+`test_live_pipeline_lifecycle.py`) is 112 of those. CI's result for the final commit is
+reported in the hand-off; a first CI attempt on `9165986` failed one test that pinned the
+old canned `/test` and `/accuracy` text, which was corrected along with the handlers.
 
 ## 9. Blocked and not claimed
 
