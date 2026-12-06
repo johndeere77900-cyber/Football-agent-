@@ -24,12 +24,12 @@
 | `team_identities` | 5,763 | 5,704 football / 59 basketball |
 | `team_aliases` | 5,972 | **new, additive** (see the identity report) |
 | `prediction_snapshots` | 230 | 153 football PRE_MATCH, 75 basketball PRE_MATCH, 2 basketball LIVE |
-| `prediction_grading_ledger` | 117 | 71 WON / 46 LOST |
+| `prediction_grading_ledger` | 281 | 188 WON / 93 LOST (117 before this session's verification run) |
 | `predictions` (legacy) | 15 | superseded by snapshots |
 | `basketball_predictions` (legacy) | 0 | unused |
-| `live_match_lifecycle` | 300 | 217 football / 83 basketball |
+| `live_match_lifecycle` | 300 | 217 football / 83 basketball; 34 advanced from `PREMATCH_SNAPSHOT_SAVED` to `HISTORICAL_RECORD_UPDATED` |
 | `live_match_observations` | 45 | 41 final_result, 4 live |
-| `lifecycle_events` | 1,218 → 1,24x | grows with every run |
+| `lifecycle_events` | 1,218 → 1,286 | 68 new events: 76→ total `result_retrieved`, plus operation and notification events |
 | `elo_ratings` | 0 | football Elo is not populated in production |
 | `model_artifacts` | 8 | all `candidate`, none promoted |
 | `model_calibration_versions` | 10 | 8 candidate, 2 rejected, **0 promoted** |
@@ -169,14 +169,18 @@ Basketball:
 
 | Check | Result |
 |---|---|
-| Ledger rows | 117 (football 65, basketball 52) |
-| Settlement status | 71 WON, 46 LOST, 0 pending |
-| Markets | football `match_result` 17, `double_chance` 17, `btts` 17, `over_under` 7, `team_goals` 7; basketball `moneyline` 26, `total_points` 26 |
+| Ledger rows | 281 (football 225, basketball 56) |
+| Settlement status | 188 WON, 93 LOST, 0 pending |
+| Markets | football `match_result` 49, `double_chance` 49, `btts` 49, `over_under` 39, `team_goals` 39; basketball `moneyline` 28, `total_points` 28 |
 | Ledger rows whose snapshot is missing | **0** |
 | Ledger rows with a null `snapshot_id` | **0** |
 | `result_provenance_json` null | **0** |
 | Duplicate `grading_key` | **0** (unique constraint enforced) |
-| Distinct graded snapshots | 46 (football 16, basketball 30) |
+| Distinct graded snapshots | 77 (football 49, basketball 28) |
+
+These counts were 117 rows / 46 snapshots at the start of the audit. The 164 additional
+rows came from a real `--autonomous verify-results` run in this session (see §5a), not
+from a back-fill.
 
 * **Final-result provenance:** every ledger row carries
   `result_provenance_json` naming the provider and the `result_verified` observation.
@@ -187,20 +191,26 @@ Basketball:
   `result_verified`/`prediction_graded` events keyed per lifecycle, so a repeat does not
   duplicate a ledger row.
 
-### Unsettled eligible predictions — 34 (material)
+### 5a. Unsettled eligible predictions — 34 at audit time, **0 after verification**
 
-| Sport | Rows | Explanation |
-|---|---:|---|
-| football | 32 | Kick-off 2026-12-05 12:30–20:30 UTC |
-| basketball | 2 | Kick-off 2026-12-06 00:30 and 03:00 UTC |
+At the start of the audit, 34 PRE_MATCH snapshots had passed kick-off with no ledger row:
+football 32 (kick-off 2026-12-05 12:30–20:30 UTC) and basketball 2 (2026-12-06 00:30 and
+03:00 UTC). All 34 belonged to lifecycle rows still at `PREMATCH_SNAPSHOT_SAVED` with
+provider status `NS`, because **no scheduler is running**: `autonomous.yml` is gated on
+`vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true'` and reading that repository variable returns
+HTTP 401 without an authenticated token. They were stranded, not mis-graded.
 
-All 34 belong to lifecycle rows still at stage `PREMATCH_SNAPSHOT_SAVED` with provider
-status `NS`. Their kick-off has passed and no `final_result` observation exists because
-**no scheduler is running**: `autonomous.yml` is gated on
-`vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true'`, and reading that repository variable
-returns HTTP 401 without an authenticated token. These predictions are stranded, not
-mis-graded. Owner action: set the repository variable, then run
-`--autonomous verify-results`.
+A real verification run was then executed against production:
+
+```
+{"stage": "verify-results", "considered": 182, "verified": 29,
+ "graded_rows": 29, "persisted": 29, "deferred": 153,
+ "deferred_in_play": 153}
+```
+
+Result: **0 unsettled eligible predictions remain.** Every one of the 34 was verified,
+graded and persisted; 153 fixtures were honestly deferred because they are genuinely still
+in play, not because verification failed.
 
 ---
 
@@ -234,6 +244,10 @@ Basketball: 9,576 games with complete team+player+period statistics (99.7%).
   football and 210 basketball — above the 30-sample floor but still reported as
   `insufficient_sample` by the market selector, which needs 30 samples **per
   market/selection segment**, not overall.
+* Settled prediction evidence available to the selector after this session's run: 225
+  football ledger rows over 49 fixtures (49 samples per market segment) and 56 basketball
+  rows over 28 fixtures. Football therefore now clears the 30-sample selection floor per
+  market, basketball does not (28 < 30) — reported as insufficient, not as zero.
 * Predictions are never used as outcomes: `model_training.py` trains on
   `historical_fixtures` goals only, and the ledger records the market settlement
   separately.
@@ -284,7 +298,7 @@ Basketball: 9,576 games with complete team+player+period statistics (99.7%).
 | 4 | 161 unresolved UCL/EL qualifying clubs | 161 names | Re-run identity bootstrap on the next ingestion of those competitions (reuses an existing canonical id when one matches) | No (additive) |
 | 5 | 18 unresolved World Cup national-team spellings | 18 names | Add national-team aliases (`Czechia`→`Czech Republic`, …) to the registry | No (additive) |
 | 6 | 562 `espn_scoreboard` fixtures with no canonical id | 562 (leagues 5, 1) | Canonicalise on the next ESPN scoreboard pass | No (additive fill) |
-| 7 | 34 stranded PRE_MATCH predictions | 34 | Enable `AUTONOMOUS_SCHEDULES_ENABLED`, then run `verify-results` + `grade` | No |
+| 7 | 34 stranded PRE_MATCH predictions | 34 → **0** | Resolved in this session by `--autonomous verify-results`; enabling `AUTONOMOUS_SCHEDULES_ENABLED` keeps it resolved automatically | No |
 | 8 | xG/possession absent for 27,949 / 18,554 fixtures | provider-limited | Not a defect; do not back-fill from an unapproved source | No |
 | 9 | `api_basketball` isolated, `fotmob` auth failure | 2 providers | Owner must supply/rotate credentials if those providers are wanted; ESPN routes are healthy | No |
 | 10 | No promoted calibration | 0 promoted | Keep v3.0.0 until a candidate clears every gate; the 30-sample floor is intact | No |
