@@ -30,22 +30,24 @@ Status legend:
 | Branch | `feat/phase2-integration-validation` |
 | Starting HEAD (this session) | `028acd9b875195dc396c390bdcde8c0b4ae2d5fe` |
 | `origin/main` at refresh | `858bf04b2c36900933cb9ba11f2fe7d4a58aab0c` |
-| Remote branch ref at refresh | `dd98009f0e57c086f215ee5e0233b07cfabb30b6` |
+| Remote branch ref at refresh (local tracking ref) | `dd98009f0e57c086f215ee5e0233b07cfabb30b6` (stale, see below) |
 | Divergence vs main | 9 commits ahead, 0 behind |
 | Working tree at start | clean |
 
-The remote branch ref read `dd98009` while local `HEAD` was `028acd9`, i.e. the
-three previous commits (`13ac87b`, `fb92c19`, `028acd9`) were not on the remote
-ref at the start of this session even though they were local ancestors. No
-history was rewritten: the branch was fast-forwarded from `dd98009` to the new
-HEAD by this session's push, which is the only correct way to reconcile that
-state. If a GitHub-side audit shows a different remote value, the remote ref was
-changed outside this worktree; nothing here force-pushed.
+The local remote-tracking ref read `dd98009` while local `HEAD` was `028acd9`.
+That tracking ref was stale: the push at the end of this session reported
+`028acd9..fe8deee  HEAD -> feat/phase2-integration-validation`, a plain
+fast-forward, which proves the real remote head was `028acd9` and that the three
+previous commits (`13ac87b`, `fb92c19`, `028acd9`) were already published. The
+tracking ref was refreshed after the fact; the stale value is recorded here so
+the earlier reading is not mistaken for a divergence. No history was rewritten
+and nothing was force-pushed.
 
 Commits added this session: `265df79` (Telegram wiring for every runtime, the
 `--notify-event` primitive, delivery-provenance fix and its tests) and
-`d222181` (this report). Final branch HEAD after those commits: see
-`git log -1` on the branch.
+`d222181` (this report), followed by one correction commit that fixed this
+section after the stale-tracking-ref reading. Final branch HEAD: `fe8deee` or
+its successor; the push receipt records the exact range.
 
 ## 2. Pull request
 
