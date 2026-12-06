@@ -1419,6 +1419,9 @@ VALID_OPERATIONS = {
     "test",
     "logs",
     "errors",
+    "events",
+    "notifications",
+    "jobs",
     "retrain",
     "config",
     "details",
@@ -1527,6 +1530,44 @@ def resolve_operation(text):
 
     if any(k in normalized for k in ("errors", "show errors", "recent errors", "error log")):
         return "errors", {}
+
+    if any(
+        k in normalized
+        for k in (
+            "events",
+            "operational events",
+            "recent events",
+            "what happened",
+            "agent activity",
+        )
+    ):
+        return "events", {}
+
+    if any(
+        k in normalized
+        for k in (
+            "notifications",
+            "undelivered",
+            "delivery status",
+            "notification status",
+            "outbox",
+        )
+    ):
+        return "notifications", {}
+
+    if any(
+        k in normalized
+        for k in (
+            "jobs",
+            "running jobs",
+            "scheduled jobs",
+            "scheduler",
+            "scheduler status",
+            "last run",
+            "last failure",
+        )
+    ):
+        return "jobs", {}
 
     if any(k in normalized for k in ("retrain", "train model", "re-train")):
         return "retrain", {}
@@ -2688,6 +2729,108 @@ def handle_errors_op(chat_id=None):
         ts = (e["timestamp"] or "")[:19].replace("T", " ")
         lines.append(f"• `[{ts}]` *{e['operation'].upper()}* [{e['error_category']}]: {e['message'][:100]}")
 
+    return "\n".join(lines)
+
+
+def _operational_notifications():
+    """Import the notification layer lazily so a broken event store cannot
+    prevent the Command Center from answering anything else."""
+    import operational_notifications
+
+    return operational_notifications
+
+
+def handle_events_op():
+    """Recent operational events, including what the agent did on its own."""
+    module = _operational_notifications()
+    events = module.recent_events(limit=12)
+    if not events:
+        return (
+            "🗂 *OPERATIONAL EVENTS*\n"
+            "No operational events recorded yet."
+        )
+    lines = ["🗂 *RECENT OPERATIONAL EVENTS*"]
+    for event in events:
+        stamp = str(event.get("occurred_at") or "")[:19].replace("T", " ")
+        detail = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+        operation = detail.get("operation") or event.get("stage") or "—"
+        status = detail.get("status") or event.get("outcome") or ""
+        lines.append(
+            f"• `[{stamp}]` {event.get('event_type')} · {operation}"
+            + (f" · {status}" if status else "")
+        )
+    return "\n".join(lines)
+
+
+def handle_notifications_op():
+    """Notification delivery status, told apart from task status."""
+    module = _operational_notifications()
+    report = module.status()
+    lines = ["📬 *NOTIFICATION DELIVERY"]
+    lines.append(
+        f"Queued total: {report['total']} · by state: "
+        + (", ".join(f"{k}={v}" for k, v in report["counts"].items()) or "none")
+    )
+    lines.append(f"Undelivered: {report['undelivered_count']}")
+    if not report["telegram_configured"]:
+        lines.append(
+            "Transport: *not configured* — TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID "
+            "are absent, so queued messages stay durably queued and are never "
+            "reported as sent."
+        )
+    else:
+        lines.append("Transport: configured")
+    last_ok = report.get("last_delivered")
+    last_bad = report.get("last_failed")
+    lines.append(
+        "Last delivered: " + (str(last_ok.get("updated_at"))[:19] if last_ok else "none recorded")
+    )
+    if last_bad:
+        lines.append(
+            f"Last failure: {str(last_bad.get('updated_at'))[:19]} "
+            f"({str(last_bad.get('last_error') or 'delivery error')[:120]})"
+        )
+    elif last_ok:
+        lines.append("Last failure: none recorded")
+    for entry in report["undelivered"][:5]:
+        lines.append(
+            f"• pending `{entry['notification_id'][:8]}` {entry.get('operation') or ''} "
+            f"({entry['state']}, attempts {entry['attempts']}/{entry['attempts_allowed']})"
+        )
+    return "\n".join(lines)
+
+
+def handle_jobs_op():
+    """Job health: last start, last success, last failure, scheduler state."""
+    module = _operational_notifications()
+    summary = module.last_by_operation()
+    scheduler = module.scheduler_status()
+    lines = ["🗓 *JOB & SCHEDULER STATUS"]
+    lines.append(
+        "Scheduler: "
+        + (
+            f"{scheduler['state']}"
+            + (f" ({scheduler['reason']})" if scheduler.get("reason") else "")
+        )
+    )
+    if scheduler.get("owner_action"):
+        lines.append(f"Action: {scheduler['owner_action']}")
+    if not summary:
+        lines.append("No job has run in the recorded window.")
+        return "\n".join(lines)
+    for operation, entry in sorted(summary.items()):
+        if not entry.get("ever_ran"):
+            continue
+        success = entry.get("last_success") or {}
+        failure = entry.get("last_failure") or {}
+        started = entry.get("last_started") or {}
+        lines.append(f"• *{operation}*")
+        lines.append(f"  started: {str(started.get('at') or 'never')[:19]}")
+        lines.append(f"  success: {str(success.get('at') or 'none')[:19]}")
+        lines.append(
+            f"  failure: {str(failure.get('at') or 'none')[:19]}"
+            + (f" — {str(failure.get('error'))[:80]}" if failure.get("error") else "")
+        )
     return "\n".join(lines)
 
 
@@ -4090,6 +4233,12 @@ def process_telegram_update(
             response_text = handle_logs_op(current_chat)
         elif operation == "errors":
             response_text = handle_errors_op(current_chat)
+        elif operation == "events":
+            response_text = handle_events_op()
+        elif operation == "notifications":
+            response_text = handle_notifications_op()
+        elif operation == "jobs":
+            response_text = handle_jobs_op()
         elif operation == "details":
             response_text = handle_details_op(params)
         elif operation == "config":

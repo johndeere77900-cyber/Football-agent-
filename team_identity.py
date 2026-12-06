@@ -256,6 +256,23 @@ def resolve_canonical_team_id(
         if canonical_alias:
             target_canonical_id = f"{sport}_team_{sanitize_canonical_slug(canonical_alias)}"
 
+    # Step 3b: Durable alias registry (`team_aliases`).
+    #
+    # The registry holds aliases that are not a provider id/name pair -- operator
+    # spellings, abbreviations and transliterations -- with sport, competition,
+    # source and verification status. A name-only alias can therefore be audited
+    # in one place instead of living only in a hardcoded dictionary. An
+    # unavailable or ambiguous registry fails closed exactly like an unknown
+    # name, and a storage error never takes the resolver down.
+    if not target_canonical_id:
+        try:
+            import team_alias_knowledge
+
+            target_canonical_id = team_alias_knowledge.resolve_alias(sport, raw_str, league_id)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Alias registry lookup unavailable: %s", exc)
+            target_canonical_id = None
+
     # Step 4: National team suffix stripping check (e.g. 'Nigeria National Team' -> 'Nigeria')
     if not target_canonical_id:
         national_stripped = strip_national_team_words(raw_name)

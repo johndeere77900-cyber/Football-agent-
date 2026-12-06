@@ -2658,6 +2658,32 @@ def build_parser():
     )
 
     parser.add_argument(
+        "--team-identity-coverage",
+        action="store_true",
+        help="Report canonical team alias knowledge and per-competition coverage (read-only).",
+    )
+
+    parser.add_argument(
+        "--sync-team-aliases",
+        action="store_true",
+        help="Mirror identities, configured aliases and catalogue aliases into the alias registry.",
+    )
+
+    parser.add_argument(
+        "--dispatch-notifications",
+        nargs="?",
+        const=20,
+        type=int,
+        help="Deliver due Telegram notifications from the durable outbox (default 20).",
+    )
+
+    parser.add_argument(
+        "--notification-status",
+        action="store_true",
+        help="Print operational event, notification delivery and health status.",
+    )
+
+    parser.add_argument(
         "--backtest-history",
         action="store_true",
         help="Show past backtest runs.",
@@ -2755,40 +2781,152 @@ def _autonomous_stage_failures(result):
     return failures
 
 
+def _notification_detail(stage, result, failures, started_at, finished_at, duration):
+    """Summarize an autonomous stage for the Command Center notification.
+
+    Only counts the stage actually returned are included. A stage that reports
+    nothing contributes nothing, so an unreported number is never rendered as
+    a measured zero.
+    """
+    detail = {
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_seconds": round(float(duration), 2),
+        "succeeded": 0,
+        "failed": len(failures or []),
+    }
+    counters = {
+        "discovered": ("fixtures_processed", 1),
+        "snapshots_saved": ("snapshots_created", 1),
+        "predictions": ("predictions_created", 1),
+        "verified": ("results_verified", 1),
+        "graded": ("predictions_graded", 1),
+        "evaluated": ("records_processed", 1),
+    }
+    if isinstance(result, dict):
+        for source, (target, _scale) in counters.items():
+            value = result.get(source)
+            if isinstance(value, int) and not isinstance(value, bool):
+                detail[target] = value
+        stage_failures = result.get("stage_failures") or []
+        if stage_failures:
+            detail["failed"] = max(detail["failed"], len(stage_failures))
+        detail["succeeded"] = sum(
+            int(result[key])
+            for key in ("discovered", "snapshots_saved", "verified", "graded")
+            if isinstance(result.get(key), int) and not isinstance(result.get(key), bool)
+        )
+        if result.get("sport"):
+            detail["competition"] = result.get("sport")
+    if failures:
+        first = failures[0] if isinstance(failures[0], dict) else {"error": str(failures[0])}
+        detail["error"] = first.get("error") or first.get("stage") or "stage failure"
+        detail["owner_action"] = (
+            "inspect the autonomous workflow run log; the stage reported a "
+            "stage-level failure, which is separate from per-fixture ineligibility."
+        )
+    detail["stage"] = stage
+    return detail
+
+
 def main():
     parser = build_parser()
     args = parser.parse_args()
 
     if getattr(args, "autonomous", None):
         import json as _json
+        import time as _time
+        from datetime import datetime as _datetime, timezone as _timezone
+
         import live_lifecycle
+        import operational_notifications
 
         storage.init_db()
         stage = args.autonomous
         horizon = int(getattr(args, "horizon_days", 14) or 14)
-        if stage == "discover":
-            result = live_lifecycle.discover(horizon_days=horizon)
-        elif stage == "prematch":
-            result = live_lifecycle.prematch()
-        elif stage == "live":
-            result = live_lifecycle.live_stage()
-        elif stage == "verify-results":
-            result = live_lifecycle.verify_results()
-        elif stage == "grade":
-            result = live_lifecycle.grade()
-        elif stage == "learn":
-            result = live_lifecycle.learn()
-        else:
-            result = {
-                "discover": live_lifecycle.discover(horizon_days=horizon),
-                "prematch": live_lifecycle.prematch(),
-                "live": live_lifecycle.live_stage(),
-                "verify-results": live_lifecycle.verify_results(),
-                "grade": live_lifecycle.grade(),
-                "learn": live_lifecycle.learn(),
-            }
+        started_at = _datetime.now(_timezone.utc)
+        started_clock = _time.monotonic()
+        run_key = f"{stage}:{started_at.isoformat()}"
+
+        # Start event first: a Command Center that only hears about completions
+        # cannot distinguish a job that never ran from one that is still running.
+        operational_notifications.notify_operation(
+            f"autonomous:{stage}",
+            "started",
+            {"started_at": started_at.isoformat()},
+            dedupe_key=run_key,
+        )
+
+        try:
+            if stage == "discover":
+                result = live_lifecycle.discover(horizon_days=horizon)
+            elif stage == "prematch":
+                result = live_lifecycle.prematch()
+            elif stage == "live":
+                result = live_lifecycle.live_stage()
+            elif stage == "verify-results":
+                result = live_lifecycle.verify_results()
+            elif stage == "grade":
+                result = live_lifecycle.grade()
+            elif stage == "learn":
+                result = live_lifecycle.learn()
+            else:
+                result = {
+                    "discover": live_lifecycle.discover(horizon_days=horizon),
+                    "prematch": live_lifecycle.prematch(),
+                    "live": live_lifecycle.live_stage(),
+                    "verify-results": live_lifecycle.verify_results(),
+                    "grade": live_lifecycle.grade(),
+                    "learn": live_lifecycle.learn(),
+                }
+        except Exception as exc:
+            finished_at = _datetime.now(_timezone.utc)
+            operational_notifications.notify_operation(
+                f"autonomous:{stage}",
+                "failed",
+                {
+                    "started_at": started_at.isoformat(),
+                    "finished_at": finished_at.isoformat(),
+                    "duration_seconds": round(_time.monotonic() - started_clock, 2),
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+                dedupe_key=run_key,
+            )
+            operational_notifications.dispatch(limit=10)
+            raise
+
         print(_json.dumps(result, indent=2, default=str))
         failures = _autonomous_stage_failures(result)
+        finished_at = _datetime.now(_timezone.utc)
+        detail = _notification_detail(
+            stage,
+            result,
+            failures,
+            started_at.isoformat(),
+            finished_at.isoformat(),
+            _time.monotonic() - started_clock,
+        )
+        operational_notifications.notify_operation(
+            f"autonomous:{stage}",
+            "failed" if failures else "success",
+            detail,
+            dedupe_key=run_key,
+        )
+        delivery = operational_notifications.dispatch(limit=10)
+        print(
+            _json.dumps(
+                {
+                    "notifications": {
+                        "due": delivery["due"],
+                        "delivered": delivery["delivered"],
+                        "failed": delivery["failed"],
+                        "telegram_configured": delivery["telegram_configured"],
+                    }
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
         if failures:
             print(
                 f"::error::autonomous stage '{stage}' reported {len(failures)} "
@@ -2898,6 +3036,44 @@ def main():
             import team_identity
 
             team_identity.build_identity_conflict_report(sport=args.sport or "football")
+            return 0
+
+        if args.team_identity_coverage:
+            storage.init_db()
+            import team_alias_knowledge
+
+            team_alias_knowledge.print_report(sport=args.sport or "football")
+            return 0
+
+        if args.sync_team_aliases:
+            storage.init_db()
+            import json as _json
+            import team_alias_knowledge
+
+            sport = args.sport or "football"
+            result = {
+                "identities": team_alias_knowledge.sync_from_identities(sport),
+                "configured": team_alias_knowledge.sync_from_config(sport),
+                "schema": team_alias_knowledge.schema_status(refresh=True),
+            }
+            print(_json.dumps(result, indent=2, default=str))
+            return 0
+
+        if args.dispatch_notifications is not None:
+            storage.init_db()
+            import json as _json
+            import operational_notifications
+
+            result = operational_notifications.dispatch(limit=int(args.dispatch_notifications))
+            print(_json.dumps(result, indent=2, default=str))
+            return 0
+
+        if args.notification_status:
+            storage.init_db()
+            import json as _json
+            import operational_notifications
+
+            print(_json.dumps(operational_notifications.health_report(), indent=2, default=str))
             return 0
 
         if args.report_nba_phase_recovery:
