@@ -173,6 +173,9 @@ def format_operation_message(
     competition = payload.get("competition")
     if competition:
         lines.append(f"Competition: {competition}")
+    summary = payload.get("summary")
+    if summary:
+        lines.append(str(summary)[:400])
 
     for key, caption in (
         ("started_at", "Started"),
@@ -498,7 +501,11 @@ def dispatch(
                     "notification_id": state["notification_id"],
                     "attempt": attempt,
                     "telegram_message_id": message_id,
-                    "transport": "telegram",
+                    # Only the real transport reaches Telegram. An injected
+                    # transport is a controlled test and must never be
+                    # recorded in a way that reads as a delivered message.
+                    "transport": "telegram" if default_transport else "injected_test",
+                    "verified_receipt": bool(default_transport),
                 },
                 event_key=f"{DELIVERED}|{state['notification_id']}|{attempt}",
             )

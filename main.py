@@ -2670,6 +2670,37 @@ def build_parser():
     )
 
     parser.add_argument(
+        "--notify-event",
+        metavar="OPERATION",
+        help=(
+            "Record and deliver one manifest-level operational event "
+            "(workflow start/completion/failure) through the notification outbox."
+        ),
+    )
+
+    parser.add_argument(
+        "--notify-status",
+        default="success",
+        choices=["started", "success", "partial", "failed", "recovered"],
+        help="Status reported by --notify-event.",
+    )
+
+    parser.add_argument(
+        "--notify-correlation",
+        default=None,
+        help=(
+            "Stable correlation id for --notify-event. Reusing it makes a "
+            "retried report idempotent instead of duplicating the notification."
+        ),
+    )
+
+    parser.add_argument(
+        "--notify-summary",
+        default=None,
+        help="Short human-readable summary included in the --notify-event notification.",
+    )
+
+    parser.add_argument(
         "--dispatch-notifications",
         nargs="?",
         const=20,
@@ -3057,6 +3088,43 @@ def main():
                 "schema": team_alias_knowledge.schema_status(refresh=True),
             }
             print(_json.dumps(result, indent=2, default=str))
+            return 0
+
+        if args.notify_event:
+            storage.init_db()
+            import json as _json
+            from datetime import datetime as _datetime, timezone as _timezone
+
+            import operational_notifications
+
+            detail = {"finished_at": _datetime.now(_timezone.utc).isoformat()}
+            if args.notify_summary:
+                detail["summary"] = args.notify_summary
+            if args.notify_correlation:
+                detail["correlation_id"] = args.notify_correlation
+            event = operational_notifications.notify_operation(
+                args.notify_event,
+                args.notify_status,
+                detail,
+                dedupe_key=args.notify_correlation,
+            )
+            delivery = operational_notifications.dispatch(limit=20)
+            print(
+                _json.dumps(
+                    {
+                        "event": event,
+                        "delivery": {
+                            "due": delivery["due"],
+                            "delivered": delivery["delivered"],
+                            "failed": delivery["failed"],
+                            "held": delivery.get("held"),
+                            "telegram_configured": delivery["telegram_configured"],
+                        },
+                    },
+                    indent=2,
+                    default=str,
+                )
+            )
             return 0
 
         if args.dispatch_notifications is not None:

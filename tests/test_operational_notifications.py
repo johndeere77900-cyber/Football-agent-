@@ -58,6 +58,12 @@ def test_successful_delivery_is_only_recorded_after_transport_ok():
     assert report["counts"].get("delivered") == 1
     assert report["last_delivered"]["telegram_message_id"] == 4242
 
+    # An injected transport is a controlled test. It must never be recorded in
+    # a way that reads as a real Telegram receipt.
+    delivered = lifecycle_storage.get_events(event_type="notification_delivered", limit=10)
+    assert delivered[0]["detail"]["transport"] == "injected_test"
+    assert delivered[0]["detail"]["verified_receipt"] is False
+
 
 def test_failed_delivery_schedules_retry_and_keeps_task_status():
     storage.init_db()
