@@ -751,14 +751,33 @@ def _concise_prediction(**overrides):
 
 def test_default_prediction_reply_shows_market_probability_and_confidence():
     message = telegram_bot.format_prediction_concise(_concise_prediction())
-    assert message.splitlines() == [
+    lines = message.splitlines()
+    assert lines[:7] == [
         "Fixture: Arsenal vs Chelsea",
+        "Competition: Premier League · PRE_MATCH",
         "Best Market: 1X2 — Match Result",
         "Selection: Arsenal Win",
         "Probability: 72%",
         "Confidence: MODERATE",
         "Historical: 66.0% (n=40, 95% CI 50%–80%)",
     ]
+    # The calculated distributions are always shown, selected market or not.
+    assert "Calculated probabilities:" in lines
+    assert (
+        "• 1X2 — Match Result: Home win 72%, Draw 18%, Away win 10%" in lines
+    )
+
+
+def test_default_prediction_reply_shows_probabilities_when_no_market_qualifies():
+    """A no-selection result still carries the model's real probabilities."""
+    message = telegram_bot.format_prediction_concise(
+        _concise_prediction(market_selection={"status": "NO_STRONG_MARKET"})
+    )
+    assert "Best Market: NO STRONG MARKET" in message
+    assert "no market passed the selection threshold" in message
+    assert "Calculated probabilities:" in message
+    assert "Home win 72%" in message
+    assert "Probability: —" in message
 
 
 def test_default_prediction_reply_hides_the_full_contract():
@@ -782,18 +801,27 @@ def test_default_prediction_reply_shows_the_selected_market_probability():
             "evidence": {"accuracy": 0.55, "samples": 40, "accuracy_ci95": [0.40, 0.69]},
         }
     )
-    assert telegram_bot.format_prediction_concise(selected).splitlines()[3] == "Probability: 60%"
+    assert "Probability: 60%" in telegram_bot.format_prediction_concise(selected).splitlines()
 
 
 def test_default_prediction_reply_reports_no_strong_market_without_inventing_a_pick():
     no_selection = _concise_prediction(market_selection={})
-    assert telegram_bot.format_prediction_concise(no_selection) == (
-        "Fixture: Arsenal vs Chelsea\n"
-        "Best Market: NO STRONG MARKET\n"
-        "Selection: —\n"
-        "Probability: —\n"
-        "Confidence: NO STRONG MARKET"
-    )
+    lines = telegram_bot.format_prediction_concise(no_selection).splitlines()
+    assert lines[:2] == [
+        "Fixture: Arsenal vs Chelsea",
+        "Competition: Premier League · PRE_MATCH",
+    ]
+    assert lines[2:6] == [
+        "Best Market: NO STRONG MARKET",
+        "Selection: —",
+        "Probability: —",
+        "Confidence: NO STRONG MARKET",
+    ]
+    # No market is recommended, and no pick is invented, but the model's own
+    # probabilities are still reported.
+    assert "Reason: prediction available, but no market passed the selection threshold" in lines
+    assert "Calculated probabilities:" in lines
+    assert "• 1X2 — Match Result: Home win 72%, Draw 18%, Away win 10%" in lines
 
     insufficient = _concise_prediction(insufficient_data=True, reason="model_error")
     assert telegram_bot.format_prediction_concise(insufficient) == (

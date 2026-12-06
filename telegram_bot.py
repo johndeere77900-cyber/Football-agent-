@@ -478,6 +478,70 @@ def week_requested_in(text):
     return bool(_WEEK_PATTERN.search(normalize_text(text)))
 
 
+_REQUEST_NOISE = {
+    "predict",
+    "prediction",
+    "predictions",
+    "forecast",
+    "analyze",
+    "analyse",
+    "research",
+    "show",
+    "give",
+    "get",
+    "find",
+    "me",
+    "please",
+    "for",
+    "the",
+    "a",
+    "an",
+    "match",
+    "game",
+    "fixture",
+    "today",
+    "tonight",
+    "tomorrow",
+    "odds",
+    "tip",
+    "pick",
+    "details",
+    "vs",
+    "v",
+    "versus",
+}
+
+
+def _strip_request_words(part):
+    tokens = [token for token in normalize_text(part).split() if token not in _REQUEST_NOISE]
+    return " ".join(tokens).strip()
+
+
+def _named_fixture_from(text):
+    """The two team names in an 'X vs Y' request, or None.
+
+    A request that names a fixture must be answered for that fixture, never for
+    whatever tracked match happens to sort first.
+    """
+    normalized = normalize_text(text)
+    match = re.search(r"(.+?)\s+(?:vs\.?|versus|v)\s+(.+)$", normalized)
+    if not match:
+        return None
+    home = _strip_request_words(match.group(1))
+    away = _strip_request_words(match.group(2))
+    if home and away and home != away:
+        return home, away
+    return None
+
+
+def _row_matches_teams(row, team_filter):
+    home_name, away_name = _lifecycle_team_names(row)
+    home = normalize_text(home_name)
+    away = normalize_text(away_name)
+    first, second = team_filter
+    return (first in home and second in away) or (first in away and second in home)
+
+
 def requests_fixture_list(text):
     """True when the message asks which games/matches are on, not for a forecast.
 
@@ -882,7 +946,27 @@ def _fixture_diagnostics_text(sport, date_str, league_id=None, horizon_days=None
     return "\n".join(lines)
 
 
-def _prediction_diagnostics_text(lifecycle_diag, discovery, prematch):
+def _discovery_summary_text(discovery):
+    """What the just-run discovery stage actually did, never a guess."""
+    if not isinstance(discovery, dict) or not discovery:
+        return ""
+    lines = [
+        "",
+        "🔎 *Discovery stage just run:*",
+        f"• Discovered: {discovery.get('discovered', 0)}",
+        f"• Tracked: {discovery.get('tracked', 0)}",
+        f"• Unresolved identity: {discovery.get('unresolved', 0)}",
+    ]
+    if discovery.get("identity_failures"):
+        lines.append(f"• Identity failures: {discovery['identity_failures']}")
+    if discovery.get("error"):
+        lines.append(f"• Discovery error: {discovery['error']}")
+    for error in (discovery.get("errors") or [])[:3]:
+        lines.append(f"• Discovery error: {_redact(str(error))}")
+    return "\n".join(lines)
+
+
+def _prediction_diagnostics_text(lifecycle_diag, discovery, prematch, unsnapshotted=None):
     lines = [
         "🔍 *Diagnostic Breakdown:*",
         f"• Fixtures Discovered: {discovery.get('discovered', 0)}",
@@ -897,6 +981,10 @@ def _prediction_diagnostics_text(lifecycle_diag, discovery, prematch):
         f"• Retry Exhausted: {prematch.get('retry_exhausted', 0)}",
         f"• Persisted For Date: {lifecycle_diag.get('on_date', 0)}",
     ]
+    if unsnapshotted:
+        lines.append(
+            f"• Tracked Without A PRE_MATCH Snapshot: {', '.join(unsnapshotted[:5])}"
+        )
     if lifecycle_diag.get("schema_error"):
         lines.append(f"• Lifecycle storage error: {_redact(lifecycle_diag['schema_error'])}")
     for error in (discovery.get("errors") or [])[:3]:
@@ -909,7 +997,7 @@ def _prediction_diagnostics_text(lifecycle_diag, discovery, prematch):
     return "\n".join(lines)
 
 
-def _lifecycle_predictions(sport, date_str, quantity, league_id):
+def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=None):
     """Discover, persist and predict through the live lifecycle for one date."""
     import live_lifecycle
 
@@ -921,12 +1009,42 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id):
     )
     lifecycle_diag = live_lifecycle.diagnostics(sport, date_str=date_str, league_id=league_id)
 
+    rows = live_lifecycle.list_tracked(sport, date_str=date_str, league_id=league_id, limit=200)
+    tracked_names = []
+    for row in rows:
+        home_name, away_name = _lifecycle_team_names(row)
+        tracked_names.append(f"{home_name} vs {away_name}")
+    if team_filter:
+        # Only the fixture the user actually named is in scope.
+        rows = [row for row in rows if _row_matches_teams(row, team_filter)]
+
     results = []
-    for row in live_lifecycle.list_tracked(sport, date_str=date_str, league_id=league_id, limit=200):
+    unsnapshotted = []
+    for row in rows:
         snapshot = _lifecycle_snapshot(row)
         if not snapshot:
+            # A tracked fixture with no PRE_MATCH snapshot is reported as a
+            # missing prediction, never given an invented one.
+            unsnapshotted.append(str(row.get("provider_fixture_id")))
             continue
         home_name, away_name = _lifecycle_team_names(row)
+        markets = snapshot.get("markets") if isinstance(snapshot.get("markets"), dict) else {}
+        confidence = snapshot.get("confidence") if isinstance(snapshot.get("confidence"), dict) else {}
+        # The selector result is persisted inside the confidence payload of a
+        # stored snapshot. It must be lifted onto the prediction: otherwise a
+        # snapshot that DID carry an evidence-backed market renders as
+        # "NO STRONG MARKET", which is exactly the reported defect.
+        market_selection = None
+        for candidate in (
+            snapshot.get("market_selection"),
+            confidence.get("market_selection"),
+        ):
+            if isinstance(candidate, dict) and candidate:
+                market_selection = candidate
+                break
+        calibrated = snapshot.get("calibrated_probabilities")
+        if not isinstance(calibrated, dict):
+            calibrated = confidence.get("calibrated_probabilities")
         prediction = {
             "fixture_id": snapshot.get("fixture_id"),
             "home_team": home_name,
@@ -934,9 +1052,15 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id):
             "league": _league_name(row.get("league_id")),
             "league_name": _league_name(row.get("league_id")),
             "date": snapshot.get("kickoff_at"),
+            "kickoff_at": snapshot.get("kickoff_at"),
+            "prediction_context": snapshot.get("prediction_context") or "PRE_MATCH",
+            "is_live": str(snapshot.get("prediction_context") or "PRE_MATCH").upper() == "LIVE",
             "data_cutoff_timestamp": snapshot.get("data_cutoff_timestamp"),
-            "markets": snapshot.get("markets") or {},
-            "confidence": snapshot.get("confidence") or {},
+            "markets": markets,
+            "raw_probabilities": markets,
+            "calibrated_probabilities": calibrated if isinstance(calibrated, dict) else {},
+            "market_selection": market_selection or {},
+            "confidence": confidence,
             "quality_gate": snapshot.get("quality_gate") or "PASS",
             "reason_codes": snapshot.get("reason_codes") or [],
             "model_version": snapshot.get("model_version"),
@@ -946,13 +1070,21 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id):
             "edge": snapshot.get("edge"),
             "ev": snapshot.get("ev"),
             "odds_comparison": snapshot.get("odds_comparison") or {},
+            "snapshot_id": snapshot.get("id"),
             "insufficient_data": False,
         }
         results.append({"lifecycle": row, "fixture": _fixture_from_lifecycle(row), "prediction": prediction})
         if len(results) >= quantity:
             break
 
-    return results, {"discovery": discovery, "prematch": prematch, "lifecycle": lifecycle_diag}
+    return results, {
+        "discovery": discovery,
+        "prematch": prematch,
+        "lifecycle": lifecycle_diag,
+        "unsnapshotted": unsnapshotted,
+        "team_filter": team_filter,
+        "tracked_names": tracked_names,
+    }
 
 
 def handle_count_question(text):
@@ -1283,6 +1415,7 @@ VALID_OPERATIONS = {
     "predictions",
     "accuracy",
     "live",
+    "results",
     "test",
     "logs",
     "errors",
@@ -1334,6 +1467,19 @@ def resolve_operation(text):
     if any(
         k in normalized
         for k in (
+            "final result",
+            "final results",
+            "results",
+            "grading",
+            "graded",
+            "settlement",
+        )
+    ):
+        return "results", {}
+
+    if any(
+        k in normalized
+        for k in (
             "live score",
             "live scores",
             "live match",
@@ -1341,17 +1487,21 @@ def resolve_operation(text):
             "in play",
             "in-play",
             "current score",
-            "final results",
-            "grading",
         )
-    ) or normalized in ("live", "scores", "results"):
+    ) or normalized in ("live", "scores"):
         return "live", {}
 
     if any(k in normalized for k in ("predictions", "recent predictions", "prediction history")):
         return "predictions", {}
 
-    if any(k in normalized for k in ("accuracy", "track record", "win rate", "hit rate")):
+    if any(
+        k in normalized
+        for k in ("accuracy", "track record", "win rate", "hit rate", "performance")
+    ):
         return "accuracy", {}
+
+    if any(k in normalized for k in ("learning", "learning history", "candidate status")):
+        return "evaluate", parse_operation_parameters("evaluate", raw_text)
 
     if any(k in normalized for k in ("run tests", "test suite", "system test", "/test")) or normalized == "test":
         return "test", {}
@@ -1464,6 +1614,8 @@ def parse_operation_parameters(operation, text):
         ),
     }
 
+    params["team_filter"] = _named_fixture_from(text)
+
     if operation == "knowledge":
         params["knowledge_season"] = _knowledge_season_from_text(normalized)
         params["competition_name"] = league_name
@@ -1527,6 +1679,134 @@ def _market_selection_for(prediction, rec):
     return {}
 
 
+_MARKET_LABELS = {
+    "match_result": "1X2 — Match Result",
+    "double_chance": "Double Chance",
+    "over_under": "Total Goals Over/Under",
+    "btts": "Both Teams to Score",
+    "team_goals": "Team Goals Over/Under",
+    "moneyline": "Moneyline",
+    "total_points": "Total Points Over/Under",
+}
+
+_MARKET_ORDER = {
+    "football": ("match_result", "double_chance", "btts", "over_under", "team_goals"),
+    "basketball": ("moneyline", "total_points"),
+}
+
+_OUTCOME_ORDER = {
+    "match_result": ("home_win", "draw", "away_win"),
+    "double_chance": ("home_or_draw", "draw_or_away", "home_or_away"),
+    "btts": ("yes", "no"),
+    "moneyline": ("home_win", "draw", "away_win", "home", "away"),
+}
+
+_OUTCOME_LABELS = {
+    "home_win": "Home win",
+    "draw": "Draw",
+    "away_win": "Away win",
+    "home_or_draw": "Home or draw",
+    "draw_or_away": "Draw or away",
+    "home_or_away": "Home or away",
+}
+
+
+def _outcome_label(key, market, home, away):
+    if market == "moneyline":
+        if key == "home":
+            return home
+        if key == "away":
+            return away
+    if key in _OUTCOME_LABELS:
+        return _OUTCOME_LABELS[key]
+    text = str(key).replace("_", " ").strip()
+    # Line keys arrive as ``over_2_5`` / ``home_over_0_5``; a line is a number,
+    # never "Over 2 5".
+    line_match = re.search(r"(home|away)?\s*(over|under)\s+(\d+)\s+(\d+)$", text)
+    if line_match:
+        side = f"{line_match.group(1).title()} " if line_match.group(1) else ""
+        return f"{side}{line_match.group(2).title()} {line_match.group(3)}.{line_match.group(4)}"
+    return text.title()
+
+
+def _probabilities_source(rec, sport):
+    """The probability distribution actually used by the prediction."""
+    market = _PRIMARY_MARKET.get(sport, "match_result")
+    calibration = rec.get("calibration_metadata") if isinstance(rec.get("calibration_metadata"), dict) else {}
+    sources = []
+    if calibration.get("calibration_status") == "APPLIED":
+        sources.append(rec.get("calibrated_probabilities"))
+    sources.append(rec.get("raw_probabilities"))
+    sources.append(rec.get("markets"))
+    for source in sources:
+        if isinstance(source, dict) and _outcome_market(source, market):
+            return source
+    return {}
+
+
+def _probability_block_lines(rec, sport, home, away):
+    """Every calculated market distribution, whether or not a market was selected.
+
+    A selector that finds no qualifying market must never hide the model's
+    probabilities: the prediction exists, and the reader is owed the numbers
+    plus the reason nothing cleared the threshold.
+    """
+    markets = _probabilities_source(rec, sport)
+    if not isinstance(markets, dict) or not markets:
+        return []
+    order = _MARKET_ORDER.get(sport, _MARKET_ORDER["football"])
+    names = [name for name in order if isinstance(markets.get(name), dict) and markets.get(name)]
+    names += [
+        name
+        for name in markets
+        if name not in names and isinstance(markets.get(name), dict) and markets.get(name)
+    ]
+    lines = []
+    for name in names[:5]:
+        raw_values = markets[name]
+        # Only numbers in [0, 1] are probabilities. A line (2.5 goals, 224.5
+        # points) or an expected-points estimate is shown as a number, never
+        # formatted as a percentage it is not.
+        values = {
+            key: float(value)
+            for key, value in raw_values.items()
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            and 0.0 <= float(value) <= 1.0
+        }
+        if not values:
+            continue
+        preferred = _OUTCOME_ORDER.get(name, ())
+        keys = [key for key in preferred if key in values]
+        keys += [key for key in values if key not in keys]
+        prefix = ""
+        line = raw_values.get("line")
+        if isinstance(line, (int, float)) and not isinstance(line, bool) and line > 1:
+            prefix = f"line {float(line):g} — "
+        parts = ", ".join(
+            f"{_outcome_label(key, name, home, away)} {values[key]:.0%}" for key in keys[:8]
+        )
+        lines.append(
+            f"• {_MARKET_LABELS.get(name, str(name).replace('_', ' ').title())}: {prefix}{parts}"
+        )
+    if not lines:
+        return []
+    return ["Calculated probabilities:"] + lines
+
+
+def _kickoff_display(value):
+    """Kickoff in the reader's timezone; the stored UTC instant is untouched."""
+    parsed = _parse_kickoff(value)
+    if parsed is None:
+        return ""
+    try:
+        local = parsed.astimezone(time_utils.prediction_timezone())
+    except ValueError:
+        local = parsed.astimezone(timezone.utc)
+    return local.strftime("%Y-%m-%d %H:%M %Z")
+
+
 def format_prediction_concise(prediction, sport="football"):
     """The default prediction reply: fixture, best market and its evidence.
 
@@ -1556,21 +1836,35 @@ def format_prediction_concise(prediction, sport="football"):
 
     selection = _market_selection_for(prediction, rec)
     probability = selection.get("model_probability")
-    if (
+    is_selected = (
         selection.get("status") == "SELECTED"
         and selection.get("market_label")
         and selection.get("selection_label")
         and isinstance(probability, (int, float))
         and not isinstance(probability, bool)
         and math.isfinite(float(probability))
-    ):
-        lines = [
-            f"Fixture: {match}",
-            f"Best Market: {selection['market_label']}",
-            f"Selection: {selection['selection_label']}",
-            f"Probability: {float(probability):.0%}",
-            f"Confidence: {selection.get('confidence') or 'INSUFFICIENT_DATA'}",
-        ]
+    )
+    context = str(
+        rec.get("prediction_context") or ("LIVE" if rec.get("is_live") else "PRE_MATCH")
+    ).upper()
+
+    lines = [f"Fixture: {match}"]
+    competition = rec.get("league_name") or rec.get("league")
+    if competition:
+        lines.append(f"Competition: {competition} · {context}")
+    kickoff_text = _kickoff_display(rec.get("kickoff_at") or rec.get("date"))
+    if kickoff_text:
+        lines.append(f"Kickoff: {kickoff_text}")
+
+    if is_selected:
+        lines.extend(
+            [
+                f"Best Market: {selection['market_label']}",
+                f"Selection: {selection['selection_label']}",
+                f"Probability: {float(probability):.0%}",
+                f"Confidence: {selection.get('confidence') or 'INSUFFICIENT_DATA'}",
+            ]
+        )
         evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
         accuracy = evidence.get("accuracy")
         samples = evidence.get("samples")
@@ -1579,19 +1873,45 @@ def format_prediction_concise(prediction, sport="football"):
             lines.append(
                 f"Historical: {float(accuracy):.1%} (n={int(samples)}, 95% CI {float(low):.0%}–{float(high):.0%})"
             )
-        return "\n".join(lines)
+    else:
+        status = selection.get("status")
+        confidence = "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO STRONG MARKET"
+        reason = selection.get("reason")
+        if not reason:
+            reason = (
+                "historical evidence for every market is below the selection threshold"
+                if status == "INSUFFICIENT_DATA"
+                else "prediction available, but no market passed the selection threshold"
+            )
+        lines.extend(
+            [
+                "Best Market: NO STRONG MARKET",
+                "Selection: —",
+                "Probability: —",
+                f"Confidence: {confidence}",
+                f"Reason: {reason}",
+            ]
+        )
 
-    status = selection.get("status")
-    confidence = "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO STRONG MARKET"
-    lines = [
-        f"Fixture: {match}",
-        "Best Market: NO STRONG MARKET",
-        "Selection: —",
-        "Probability: —",
-        f"Confidence: {confidence}",
-    ]
-    if selection.get("reason"):
-        lines.append(f"Reason: {selection['reason']}")
+    probability_lines = _probability_block_lines(rec, sport, home, away)
+    if probability_lines:
+        lines.append("")
+        lines.extend(probability_lines)
+
+    versions = []
+    if rec.get("model_version"):
+        versions.append(f"model {rec['model_version']}")
+    if rec.get("feature_version"):
+        versions.append(f"features {rec['feature_version']}")
+    if rec.get("quality_gate"):
+        versions.append(f"quality gate {rec['quality_gate']}")
+    if versions:
+        lines.append(f"Model: {' · '.join(versions)}")
+    cutoff = str(rec.get("data_cutoff_timestamp") or "")[:19]
+    if cutoff:
+        lines.append(f"Data cutoff: {cutoff}Z")
+    if rec.get("snapshot_id") is not None:
+        lines.append(f"Snapshot: #{rec['snapshot_id']}")
     return "\n".join(lines)
 
 
@@ -1798,24 +2118,30 @@ def get_suggested_action_buttons(operation):
 # OPERATION HANDLERS
 # ============================================================================
 
-def handle_predict_op(params):
-    """Generate predictions through the same lifecycle pipeline the schedulers use."""
-    sport = "basketball" if params.get("sport") == "basketball" else "football"
-    date_str = params.get("date") or time_utils.local_today().isoformat()
-    date_label = params.get("date_label", "today")
+def _predict_reply(sport, date_str, date_label, quantity, league_id, show_details, team_filter=None):
+    """One sport's prediction reply, assembled only from the lifecycle pipeline."""
     try:
-        quantity = max(1, int(params.get("quantity") or 1))
-    except (TypeError, ValueError):
-        quantity = 1
-    league_id = params.get("league_id")
-
-    try:
-        results, diagnostics = _lifecycle_predictions(sport, date_str, quantity, league_id)
+        results, diagnostics = _lifecycle_predictions(
+            sport, date_str, quantity, league_id, team_filter=team_filter
+        )
     except Exception as exc:
         return (
             f"📊 No {sport} predictions could be produced for {date_label} ({date_str}).\n\n"
             f"🔍 *Diagnostic Breakdown:*\n"
             f"• Lifecycle error: {_redact(f'{type(exc).__name__}: {exc}')}"
+        )
+
+    if not results and team_filter:
+        wanted = f"{team_filter[0].title()} vs {team_filter[1].title()}"
+        names = diagnostics.get("tracked_names") or []
+        alternatives = (
+            "Tracked fixtures that day: " + "; ".join(names[:10])
+            if names
+            else f"No {sport} fixture was tracked for that day."
+        )
+        return (
+            f"📊 No stored {sport} prediction for *{wanted}* on {date_label} ({date_str}).\n"
+            f"{alternatives}"
         )
 
     if not results:
@@ -1825,12 +2151,12 @@ def handle_predict_op(params):
                 diagnostics.get("lifecycle") or {},
                 diagnostics.get("discovery") or {},
                 diagnostics.get("prematch") or {},
+                diagnostics.get("unsnapshotted") or [],
             )
         )
 
     # Default reply is the final prediction only; the full contract is shown
     # when the request asked for details.
-    show_details = bool(params.get("details"))
     outputs = [
         (
             format_prediction_contract_telegram(item.get("prediction", {}), sport=sport)
@@ -1842,6 +2168,42 @@ def handle_predict_op(params):
     return "\n\n---\n\n".join(outputs)
 
 
+def handle_predict_op(params):
+    """Generate predictions through the same lifecycle pipeline the schedulers use."""
+    sport = "basketball" if params.get("sport") == "basketball" else "football"
+    date_str = params.get("date") or time_utils.local_today().isoformat()
+    date_label = params.get("date_label", "today")
+    try:
+        quantity = max(1, int(params.get("quantity") or 1))
+    except (TypeError, ValueError):
+        quantity = 1
+    league_id = params.get("league_id")
+    show_details = bool(params.get("details"))
+    team_filter = params.get("team_filter")
+    if not (isinstance(team_filter, (tuple, list)) and len(team_filter) == 2):
+        team_filter = None
+
+    # "prediction today football and basketball" names both sports and must not
+    # be answered for only the first one the router happens to match, unless a
+    # single competition was requested.
+    sports = [sport]
+    if not league_id:
+        named = [
+            name
+            for name in (params.get("sports") or [])
+            if name in ("football", "basketball")
+        ]
+        if len(named) > 1:
+            sports = named
+
+    return "\n\n---\n\n".join(
+        _predict_reply(
+            sport_name, date_str, date_label, quantity, league_id, show_details, team_filter
+        )
+        for sport_name in sports
+    )
+
+
 def handle_fixtures_op(params):
     """Execute fixtures/games list operation for Football and/or Basketball.
 
@@ -1850,6 +2212,22 @@ def handle_fixtures_op(params):
     """
     sports = params.get("sports") or [params.get("sport", "football")]
     return "\n\n".join(_fixtures_reply(params, sport) for sport in sports)
+
+
+def _discover_for_listing(sport, date_str, league_id=None):
+    """Run the real discovery stage so a listing can show that day's fixtures.
+
+    The list itself is still read from persisted lifecycle records; discovery is
+    only the acquisition step that resolves provider identities and persists
+    them, exactly as the schedulers do.
+    """
+    import live_lifecycle
+
+    try:
+        summary = live_lifecycle.discover(sport, horizon_days=0, start_date=date_str)
+    except Exception as exc:
+        return {"error": _redact(f"{type(exc).__name__}: {exc}")}
+    return summary if isinstance(summary, dict) else {}
 
 
 def _fixtures_reply(params, sport):
@@ -1873,7 +2251,17 @@ def _fixtures_reply(params, sport):
             horizon_exhausted = False
             header_label = f"Basketball Games for {date_label} ({date_str})"
 
-        if not games:
+        if not games and not is_next:
+            discovery = _discover_for_listing("basketball", date_str, league_id)
+            games = get_tracked_basketball_games_for_date(date_str, league_id=league_id)[:quantity]
+            if not games:
+                title_lg = " NBA" if not league_name else f" {league_name.upper()}"
+                return (
+                    f"🏀 No tracked basketball games found for{title_lg}.\n\n"
+                    + _fixture_diagnostics_text("basketball", date_str, league_id, horizon_days)
+                    + _discovery_summary_text(discovery)
+                )
+        elif not games:
             title_lg = f" {league_name.upper()}" if league_name else " NBA"
             horizon_msg = f" within {days_ahead}-day horizon" if is_next else ""
             return (
@@ -1911,7 +2299,17 @@ def _fixtures_reply(params, sport):
             horizon_exhausted = False
             header_label = f"Football Fixtures for {date_label} ({date_str})"
 
-        if not fixtures:
+        if not fixtures and not is_next:
+            discovery = _discover_for_listing("football", date_str, league_id)
+            fixtures = get_tracked_fixtures_for_date(date_str, league_id=league_id)[:quantity]
+            if not fixtures:
+                title_lg = f" {league_name.title()}" if league_name else " tracked"
+                return (
+                    f"📅 No{title_lg} football fixtures found.\n\n"
+                    + _fixture_diagnostics_text("football", date_str, league_id, horizon_days)
+                    + _discovery_summary_text(discovery)
+                )
+        elif not fixtures:
             title_lg = f" {league_name.title()}" if league_name else " tracked"
             horizon_msg = f" within {days_ahead}-day horizon" if is_next else ""
             return (
@@ -2796,7 +3194,17 @@ def handle_live_op():
             lines.append(f"{icon} {home} vs {away} — {status} {score_text} — {tally}")
             graded_found = True
     if not graded_found:
-        lines.append("No verified result has been graded yet.")
+        lines.append("No lifecycle record has reached a verified-and-graded stage.")
+
+    try:
+        import prediction_performance
+
+        totals = prediction_performance.settlement_totals()
+    except Exception:
+        totals = {}
+    if totals:
+        tally = ", ".join(f"{count} {status}" for status, count in sorted(totals.items()))
+        lines.append(f"\n🏁 *Grading ledger:* {tally} — ask for /results for the settled list.")
 
     lines.append(
         "\nIn-play data comes only from persisted provider observations; "
@@ -2805,33 +3213,118 @@ def handle_live_op():
     return "\n".join(lines)
 
 
+def _settled_metrics_line(sport, entry):
+    """One sport's real settled accuracy, from ledger WON/LOST rows only."""
+    combined = entry.get("all_contexts") or {}
+    samples = combined.get("samples") or 0
+    if not samples:
+        return f"• No settled {sport} prediction has been graded yet."
+    accuracy = combined.get("accuracy")
+    low, high = combined.get("accuracy_ci95") or [0.0, 1.0]
+    text = (
+        f"• Graded: {samples} ({combined.get('correct')}W/{combined.get('incorrect')}L) "
+        f"· accuracy {float(accuracy):.1%} (95% CI {float(low):.0%}–{float(high):.0%})"
+    )
+    contexts = entry.get("by_context") or {}
+    for context in sorted(contexts):
+        metrics = contexts[context]
+        if not metrics.get("samples"):
+            continue
+        text += (
+            f"\n  – {context}: {metrics['samples']} settled at "
+            f"{float(metrics['accuracy']):.1%} ({metrics.get('status')})"
+        )
+    return text
+
+
 def handle_accuracy_op():
-    """Execute /accuracy operation displaying prediction track record."""
-    fb_summary = storage.accuracy_summary()
-    bb_summary = storage.basketball_accuracy_summary()
+    """Accuracy measured on predictions that actually settled."""
+    import prediction_performance
 
-    lines = ["📈 *ACCURACY REPORT*"]
+    report = prediction_performance.settled_prediction_report()
+    lines = ["📈 *SETTLED PERFORMANCE*"]
+    for sport, entry in report.get("by_sport", {}).items():
+        icon = "⚽" if sport == "football" else "🏀"
+        lines.append(f"\n{icon} *{sport.title()}:*")
+        lines.append(_settled_metrics_line(sport, entry))
+    lines.append(
+        "\nMeasured from prediction_grading_ledger WON/LOST rows joined to "
+        "prediction_snapshots, one settled snapshot per fixture and context."
+    )
+    return "\n".join(lines)
 
-    fb_total = fb_summary.get("total_graded", 0)
-    fb_acc = fb_summary.get("overall_accuracy", 0.0)
-    lines.append(f"\n⚽ *Football Track Record:*\n• Graded: {fb_total}\n• Measured Accuracy: {fb_acc:.1%}")
 
-    bb_total = bb_summary.get("total_graded", 0)
-    bb_acc = bb_summary.get("overall_accuracy", 0.0)
-    lines.append(f"\n🏀 *Basketball Track Record:*\n• Graded: {bb_total}\n• Measured Accuracy: {bb_acc:.1%}")
+def handle_results_op():
+    """Verified results and settlement status, straight from the ledger."""
+    import prediction_performance
 
+    totals = prediction_performance.settlement_totals()
+    lines = ["🏁 *RESULTS & SETTLEMENT*"]
+    if totals:
+        tally = ", ".join(f"{count} {status}" for status, count in sorted(totals.items()))
+        lines.append(f"• Ledger rows: {tally}")
+    else:
+        lines.append("• Ledger rows: none recorded yet")
+
+    rows = prediction_performance.settled_rows()
+    rows.sort(key=lambda row: str(row.get("prediction_timestamp") or ""), reverse=True)
+    if rows:
+        lines.append("\n*Most recent settled predictions:*")
+        for row in rows[:10]:
+            predicted = row.get("predicted_output") or {}
+            selection = predicted.get("selection") or predicted.get("label") or "—"
+            probability = predicted.get("probability")
+            probability_text = (
+                f" at {float(probability):.0%}"
+                if isinstance(probability, (int, float)) and not isinstance(probability, bool)
+                else ""
+            )
+            lines.append(
+                f"• {row.get('prediction_timestamp') or 'time n/a'} · "
+                f"{row.get('sport')} fixture {row.get('fixture_id')} · "
+                f"{row.get('market')} · {selection}{probability_text} · "
+                f"{row.get('settlement_status')} · {row.get('prediction_context')}"
+            )
+    else:
+        lines.append("\nNo prediction has been settled yet.")
+
+    report = prediction_performance.settled_prediction_report()
+    lines.append("\n*Settled accuracy:*")
+    for sport, entry in report.get("by_sport", {}).items():
+        lines.append(f"{sport.title()}: " + _settled_metrics_line(sport, entry).lstrip("• "))
+
+    lines.append(
+        "\nUnsettled rows are never graded here; a result is only counted after "
+        "provider verification."
+    )
     return "\n".join(lines)
 
 
 def handle_test_op():
-    """Execute /test operation reporting system verification status."""
-    return (
-        "🧪 *SYSTEM VERIFICATION STATUS*\n"
-        "• Test Suite: 470 unit and integration tests\n"
-        "• Test Execution: ZERO real API calls made\n"
-        "• Provider Fallback Tests: PASSED\n"
-        "• Schedule Safety Tests: PASSED (Non-autonomous)\n"
-        "• System Health: VERIFIED"
+    """Execute /test operation reporting what the running system can observe.
+
+    Never returns canned test counts: the repository's CI run is the authority on
+    test results, so this reports the live database and model path instead of
+    asserting a suite outcome it did not execute.
+    """
+    try:
+        football_graded = storage.accuracy_summary().get("total_graded", 0)
+    except Exception as exc:
+        football_graded = f"unavailable ({_redact(str(exc))[:60]})"
+    try:
+        basketball_graded = storage.basketball_accuracy_summary().get("total_graded", 0)
+    except Exception as exc:
+        basketball_graded = f"unavailable ({_redact(str(exc))[:60]})"
+
+    return "\n".join(
+        [
+            "🧪 *SYSTEM VERIFICATION SNAPSHOT*",
+            f"• Database: {'Neon PostgreSQL' if storage.is_neon() else 'Local SQLite'}",
+            f"• Production model path: {config.MODEL_VERSION}",
+            f"• Graded football predictions: {football_graded}",
+            f"• Graded basketball predictions: {basketball_graded}",
+            "• Test-suite results are reported by CI, not asserted here.",
+        ]
     )
 
 
@@ -3567,6 +4060,8 @@ def process_telegram_update(
             response_text = handle_coverage_op()
         elif operation == "live":
             response_text = handle_live_op()
+        elif operation == "results":
+            response_text = handle_results_op()
         elif operation == "predictions":
             response_text = handle_predictions_op()
         elif operation == "accuracy":

@@ -410,6 +410,9 @@ FOOTBALL_CANONICAL_TEAM_ALIASES = {
     # Eredivisie (88) & Primeira Liga (94)
     ("afc ajax", 88): "ajax",
     ("ajax", 88): "ajax",
+    # ESPN Soccer calls the club "Ajax Amsterdam"; without this the fixture is
+    # dropped as an unresolved identity instead of being predicted.
+    ("ajax amsterdam", 88): "ajax",
     ("psv eindhoven", 88): "psv",
     ("psv", 88): "psv",
     ("feyenoord rotterdam", 88): "feyenoord",
@@ -606,6 +609,9 @@ FOOTBALL_CANONICAL_TEAM_ALIASES = {
     ("nacional", 94): "nacional",
     ("cd nacional", 94): "nacional",
     ("c.d. nacional", 94): "nacional",
+    # ESPN Soccer's "Académico de Viseu" normalises to "academico de viseu",
+    # which matched no stored canonical and dropped the fixture.
+    ("academico de viseu", 94): "academico_viseu",
     ("pacos ferreira", 94): "pacos ferreira",
     ("portimonense", 94): "portimonense",
     ("rio ave", 94): "rio ave",

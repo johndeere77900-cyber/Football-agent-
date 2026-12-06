@@ -228,4 +228,28 @@ def settled_prediction_report(
     return report
 
 
-__all__ = ["settled_prediction_report", "PRIMARY_MARKETS"]
+def settled_rows() -> List[Dict[str, Any]]:
+    """The settled ledger rows behind the report (WON/LOST only)."""
+    return _load_rows()
+
+
+def settlement_totals() -> Dict[str, int]:
+    """Every ledger row counted by settlement status, including unsettled ones."""
+    import storage
+
+    conn, _db_type = storage._connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            cur.execute(f"SELECT settlement_status, count(*) FROM {TABLE_LEDGER} GROUP BY 1")
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    return {str(status or "UNKNOWN"): int(count) for status, count in rows}
+
+
+__all__ = [
+    "settled_prediction_report",
+    "settled_rows",
+    "settlement_totals",
+    "PRIMARY_MARKETS",
+]
