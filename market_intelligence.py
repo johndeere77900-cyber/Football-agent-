@@ -937,7 +937,9 @@ def select_best_market(
     if not isinstance(cutoff, str) or not cutoff.strip():
         return {
             "selector_version": SELECTOR_VERSION,
-            "status": "INSUFFICIENT_DATA",
+            # A missing decision timestamp is an absent record, not evidence
+            # that the market was evaluated and rejected.
+            "status": "METADATA_MISSING",
             "sport": sport,
             "prediction_context": context,
             "fixture_id": fixture_id,
@@ -951,7 +953,7 @@ def select_best_market(
             "selection_label": None,
             "line": None,
             "model_probability": None,
-            "confidence": "INSUFFICIENT_DATA",
+            "confidence": "METADATA_MISSING",
             "evidence": None,
             "reason": "missing_decision_timestamp",
             "abstention_reason": "missing_decision_timestamp",
@@ -1116,7 +1118,9 @@ def attach_market_selection(
     except Exception as exc:  # never fail a prediction because evidence is unreadable
         selection = {
             "selector_version": SELECTOR_VERSION,
-            "status": "INSUFFICIENT_DATA",
+            # An unreadable evidence store is an error, never a genuine
+            # abstention; the renderer must be able to tell them apart.
+            "status": "EVIDENCE_ERROR",
             "sport": str(sport).lower(),
             "prediction_context": str(prediction_context or "PRE_MATCH").upper(),
             "fixture_id": fixture_id,
@@ -1128,7 +1132,7 @@ def attach_market_selection(
             "selection": None,
             "selection_label": None,
             "model_probability": None,
-            "confidence": "INSUFFICIENT_DATA",
+            "confidence": "EVIDENCE_ERROR",
             "evidence": None,
             "reason": f"evidence_unavailable: {type(exc).__name__}",
             "abstention_reason": f"evidence_unavailable: {type(exc).__name__}",

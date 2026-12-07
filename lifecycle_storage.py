@@ -491,6 +491,45 @@ def update_lifecycle(lifecycle_id: str, expected_stage: Optional[str] = None, **
     return get_lifecycle(lifecycle_id)
 
 
+def claim_prediction_cycle(
+    lifecycle_id: str, cycle_key: str, expected_stage: Optional[str] = None
+) -> bool:
+    """Atomically claim one prediction refresh generation.
+
+    The update succeeds only when the stored cycle key is absent or different
+    from ``cycle_key``, so two overlapping webhook/autonomous workers cannot
+    both create the same generation. A retry after a crash still finds the key
+    it owns (the insert path is independently idempotent on the same key), so a
+    lost snapshot is recoverable without a second generation.
+    """
+    ensure_schema()
+    conn, db_type = storage._connect()
+    try:
+        ph = "%s" if db_type == "postgres" else "?"
+        conditions = (
+            f"lifecycle_id = {ph} AND (prediction_cycle_key IS NULL OR prediction_cycle_key <> {ph})"
+        )
+        params = [cycle_key, _now(), lifecycle_id, cycle_key]
+        if expected_stage is not None:
+            conditions += f" AND stage = {ph}"
+            params.append(expected_stage)
+        sql = (
+            "UPDATE live_match_lifecycle SET prediction_cycle_key = {0}, updated_at = {0} "
+            "WHERE {1}"
+        ).format(ph, conditions)
+        if db_type == "postgres":
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                changed = cur.rowcount
+            conn.commit()
+        else:
+            changed = conn.execute(sql, params).rowcount
+            conn.commit()
+        return changed == 1
+    finally:
+        conn.close()
+
+
 def transition_lifecycle(lifecycle_id: str, to_stage: str, from_stages=None, **fields):
     """Move a lifecycle to ``to_stage`` only from an allowed current stage."""
     row = get_lifecycle(lifecycle_id)
