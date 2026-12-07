@@ -163,6 +163,25 @@ MIN_EVALUATION_SAMPLE_THRESHOLD = 30
 # interval before it reaches SQL (see time_utils.local_date_bounds_utc).
 PREDICTION_TIMEZONE = os.environ.get("PREDICTION_TIMEZONE", "Africa/Lagos")
 
+# --- Pre-match snapshot freshness -------------------------------------------
+# How old a stored PRE_MATCH snapshot may be and still be presented as a current
+# pre-match prediction. Until now no rule existed, so a snapshot survived
+# indefinitely and was offered as current for a fixture that had already kicked
+# off (Heerenveen vs SC Cambuur, snapshot 74). Two independent rules apply:
+#
+# 1. Kickoff and status are absolute. A snapshot for a fixture that has started,
+#    finished, or been postponed is never presented as a current prediction; it
+#    is routed to LIVE monitoring or result verification and reported as the
+#    original, timestamped record.
+# 2. Age is a horizon. The discovery horizon is 14 days, so a snapshot older than
+#    the near half of it (7 days) is reported as STALE_SNAPSHOT and labelled with
+#    its age instead of being silently offered as fresh. The threshold is
+#    deliberately wider than one matchweek: it flags predictions built before the
+#    current week's information, not every prediction older than a few hours.
+PREMATCH_SNAPSHOT_MAX_AGE_HOURS = float(
+    os.environ.get("PREMATCH_SNAPSHOT_MAX_AGE_HOURS", "168")
+)
+
 # --- Storage ------------------------------------------------------------
 DB_PATH = os.environ.get("FOOTBALL_AGENT_DB", "predictions.db")
 NEON_DATABASE_URL = os.environ.get("NEON_DATABASE_URL")
@@ -788,6 +807,17 @@ FOOTBALL_CANONICAL_TEAM_ALIASES.update({
     ("1899 hoffenheim", 3): "hoffenheim",
     ("aek athens", 3): "aek athens",
     ("ajax", 3): "ajax",
+    # ESPN Europa League spellings observed unresolved in the production
+    # discovery log. Each target is an identity this club already has, so the
+    # alias adds a competitor-scoped spelling to an existing canonical team
+    # instead of minting a duplicate:
+    #   RB Salzburg    -> football_team_rb_salzburg   (openfootball_json/txt)
+    #   Sparta Prague  -> football_team_sparta_praha  (uefa_match_v5, league 3)
+    # RB Salzburg already carries three pre-existing canonical ids across
+    # providers; choosing one here does NOT merge the others (that is still a
+    # reported, unmerged identity split).
+    ("rb salzburg", 3): "rb salzburg",
+    ("sparta prague", 3): "sparta praha",
 })
 
 # Backwards compatibility reference

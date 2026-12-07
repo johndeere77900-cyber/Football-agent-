@@ -4,6 +4,24 @@ name: Autonomous Match Lifecycle
 # They stay disabled until ChatGPT has applied the reviewed production
 # migrations and the user authorises activation. Manual dispatch is always
 # available for each stage.
+#
+# Lifecycle order that must be preserved:
+#
+#   discovery -> pre-match prediction   (same job, in that order)
+#   result verification -> grading       (one stage)
+#   learning                             (only after grading has run)
+#   live monitoring                      (independent of all of the above)
+#
+# ``cycle`` runs every stage, so ``results`` depends on ``prematch`` and
+# ``learning`` depends on ``results``: a cycle can no longer start learning
+# against stale grading, or grade before discovery/pre-match has finished.
+# ``live`` stays independent because it acts only on in-play fixtures.
+#
+# Outcome reporting is a *separate dependent job* with ``always()``. A step
+# inside a job cannot report anything once that job hits its timeout or is
+# cancelled - which is exactly what happened when "Discovery and pre-match
+# snapshots" was cancelled at 25 minutes. The ``notify`` job runs after the
+# stage jobs finish and reports every stage's result, including a timeout.
 
 on:
   schedule:
@@ -68,20 +86,6 @@ jobs:
           set -euo pipefail
           python3 main.py --autonomous live
 
-      - name: Report a run failure to the Command Center
-        if: failure()
-        env:
-          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          REQUIRE_NEON: "true"
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          set -euo pipefail
-          python3 main.py --notify-event "autonomous:live" \
-            --notify-status failed \
-            --notify-correlation "${GITHUB_RUN_ID}-live-run" \
-            --notify-summary "The live job failed before the stage reported a result."
-
   prematch:
     name: Discovery and pre-match snapshots
     if: >-
@@ -122,25 +126,16 @@ jobs:
           set -euo pipefail
           python3 main.py --autonomous prematch
 
-      - name: Report a run failure to the Command Center
-        if: failure()
-        env:
-          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          REQUIRE_NEON: "true"
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          set -euo pipefail
-          python3 main.py --notify-event "autonomous:prematch" \
-            --notify-status failed \
-            --notify-correlation "${GITHUB_RUN_ID}-prematch-run" \
-            --notify-summary "Discovery or pre-match prediction failed before the stage reported a result."
-
   results:
     name: Result verification and grading
+    needs: [prematch]
+    # Grading may proceed after a failed or skipped discovery pass: it settles
+    # fixtures that were already tracked, which is independent of this cycle.
     if: >-
-      (github.event_name == 'schedule' && github.event.schedule == '*/20 * * * *' && vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true')
-      || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'verify-results' || inputs.stage == 'grade' || inputs.stage == 'cycle'))
+      always() && (
+        (github.event_name == 'schedule' && github.event.schedule == '*/20 * * * *' && vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true')
+        || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'verify-results' || inputs.stage == 'grade' || inputs.stage == 'cycle'))
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
@@ -166,25 +161,17 @@ jobs:
           set -euo pipefail
           python3 main.py --autonomous verify-results
 
-      - name: Report a run failure to the Command Center
-        if: failure()
-        env:
-          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          REQUIRE_NEON: "true"
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          set -euo pipefail
-          python3 main.py --notify-event "autonomous:verify-results" \
-            --notify-status failed \
-            --notify-correlation "${GITHUB_RUN_ID}-results-run" \
-            --notify-summary "Result verification or grading failed before the stage reported a result."
-
   learning:
     name: Controlled learning evaluation
+    needs: [results]
+    # Learning must never evaluate against grading from an earlier cycle, so it
+    # waits for the results job. A failed grading run still allows a review of
+    # the already-verified outcomes that exist.
     if: >-
-      (github.event_name == 'schedule' && github.event.schedule == '17 3 * * *' && vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true')
-      || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'learn' || inputs.stage == 'cycle'))
+      always() && (
+        (github.event_name == 'schedule' && github.event.schedule == '17 3 * * *' && vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true')
+        || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'learn' || inputs.stage == 'cycle'))
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
@@ -210,17 +197,96 @@ jobs:
           set -euo pipefail
           python3 main.py --autonomous learn
 
-      - name: Report a run failure to the Command Center
-        if: failure()
+  notify:
+    name: Report the run to the Command Center
+    # A step inside a stage job cannot report a job timeout or a cancellation,
+    # because the runner is gone before it runs. This job is separate, depends on
+    # every stage and always runs, so a timed-out discovery still reaches the
+    # durable outbox. It reports outcomes only; it never turns a missing stage
+    # into a reported success.
+    needs: [live, prematch, results, learning]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+      - name: Record the stage outcomes in the notification outbox
         env:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           REQUIRE_NEON: "true"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LIVE_RESULT: ${{ needs.live.result }}
+          PREMATCH_RESULT: ${{ needs.prematch.result }}
+          RESULTS_RESULT: ${{ needs.results.result }}
+          LEARNING_RESULT: ${{ needs.learning.result }}
+          STAGE: ${{ inputs.stage }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
-          python3 main.py --notify-event "autonomous:learn" \
-            --notify-status failed \
-            --notify-correlation "${GITHUB_RUN_ID}-learn-run" \
-            --notify-summary "Candidate evaluation failed before the stage reported a result."
+          # success | failure | cancelled | skipped, exactly as GitHub reports it.
+          stage_summary="live=${LIVE_RESULT}; prematch=${PREMATCH_RESULT}; results=${RESULTS_RESULT}; learning=${LEARNING_RESULT}"
 
+          # Only the stages this invocation actually asked for decide the
+          # outcome. A single-stage dispatch leaves the other three ``skipped``
+          # because they were never requested; treating that as "partial" made
+          # every successful one-stage run report itself as an incomplete run.
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            case "${STAGE:-cycle}" in
+              live) requested="live" ;;
+              discover|prematch) requested="prematch" ;;
+              verify-results|grade|results) requested="results" ;;
+              learn) requested="learning" ;;
+              *) requested="live prematch results learning" ;;
+            esac
+          else
+            case "${SCHEDULE}" in
+              "*/5 * * * *") requested="live" ;;
+              "*/20 * * * *") requested="prematch results" ;;
+              "17 3 * * *") requested="learning" ;;
+              *) requested="live prematch results learning" ;;
+            esac
+          fi
+
+          failed_stages=""
+          skipped_stages=""
+          for stage in ${requested}; do
+            case "${stage}" in
+              live) result="${LIVE_RESULT}" ;;
+              prematch) result="${PREMATCH_RESULT}" ;;
+              results) result="${RESULTS_RESULT}" ;;
+              learning) result="${LEARNING_RESULT}" ;;
+            esac
+            case "${result}" in
+              success) ;;
+              skipped) skipped_stages="${skipped_stages} ${stage}" ;;
+              # failure | cancelled | timed_out, plus anything new GitHub adds.
+              *) failed_stages="${failed_stages} ${stage}" ;;
+            esac
+          done
+
+          # --notify-status accepts started|success|partial|failed|recovered.
+          # A cancelled or timed-out stage is reported as failed, never as
+          # success; the per-stage detail stays in the summary line.
+          if [ -n "${failed_stages}" ]; then
+            status="failed"
+          elif [ -n "${skipped_stages}" ]; then
+            status="partial"
+          else
+            status="success"
+          fi
+
+          echo "Requested stages: ${requested}"
+          echo "Stage outcomes: ${stage_summary}"
+          python3 main.py --notify-event "autonomous:run" \
+            --notify-status "${status}" \
+            --notify-correlation "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-run-outcome" \
+            --notify-summary "Workflow run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT} (${GITHUB_EVENT_NAME}, requested: ${requested}) finished with ${status}: ${stage_summary}; skipped:${skipped_stages:-none}; failed:${failed_stages:-none}"

@@ -332,6 +332,114 @@ ACTIVE_TRACKED_STAGES = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Placeholder participants
+# ---------------------------------------------------------------------------
+#
+# A provider sometimes publishes a fixture before it publishes the participants:
+# ESPN NBA emits ``raw_name='TBD'`` with provider team ids ``-1``/``-2``. Those
+# are placeholders, not teams. Resolving them would either invent a canonical
+# team or retry the same impossible lookup on every cycle, so they are deferred
+# explicitly instead: the fixture is retained with its provider-native identity,
+# carries an accurate reason, and is revisited on a later cycle once the
+# provider publishes real participants.
+PLACEHOLDER_TEAM_NAMES = frozenset(
+    {"tbd", "tba", "tbc", "unknown", "n a", "n a", "none", "?"}
+)
+
+
+def _participant_is_placeholder(name: Any, provider_team_id: Any) -> bool:
+    """True only for a provider placeholder participant, never for a real team."""
+    text = str(name or "").strip().lower()
+    if text in PLACEHOLDER_TEAM_NAMES:
+        return True
+    # A negative provider team id is a provider sentinel (-1/-2 in ESPN NBA),
+    # never a real team namespace id.
+    try:
+        if provider_team_id is not None and int(str(provider_team_id).strip()) < 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _fixture_has_placeholder(fixture: Dict[str, Any], sport: str) -> bool:
+    teams = fixture.get("teams") or {}
+    home = teams.get("home") or {}
+    away = teams.get("away") or {}
+    return _participant_is_placeholder(home.get("name"), home.get("id")) or _participant_is_placeholder(
+        away.get("name"), away.get("id")
+    )
+
+
+def _persist_deferred_placeholder(
+    identity: Dict[str, Any], sport: str, day: str
+) -> Dict[str, Any]:
+    """Retain a placeholder fixture without inventing any team identity.
+
+    The row keeps the provider namespace and native id so a later cycle can
+    update it in place, stays ``DISCOVERED`` (which never reaches prediction),
+    and records the deferral reason once per fixture.
+    """
+    scoped_key = f"{identity['provider']}:{identity['provider_fixture_id']}"
+    existing = lstore.get_lifecycle_by_fixture(sport, scoped_key)
+    if existing is not None and existing.get("home_team_id") and existing.get("away_team_id"):
+        # A placeholder must never erase an identity that was already resolved
+        # for this fixture: the row keeps its stage and only the observation is
+        # recorded, so a provider glitch cannot un-track a real match.
+        lstore.record_event(
+            "identity_deferred",
+            sport=sport,
+            lifecycle_id=existing.get("lifecycle_id"),
+            provider=identity.get("provider"),
+            stage=existing.get("stage"),
+            outcome="placeholder_after_resolution_ignored",
+            detail={"provider_fixture_id": identity.get("provider_fixture_id"), "date": day},
+            event_key=f"deferred|{existing.get('lifecycle_id')}|placeholder-ignored",
+        )
+        return existing
+    record = {
+        "lifecycle_id": f"{sport}:{scoped_key}",
+        "sport": sport,
+        "canonical_fixture_key": scoped_key,
+        "provider": identity["provider"],
+        "provider_fixture_id": identity["provider_fixture_id"],
+        "league_id": identity.get("league_id"),
+        "season": identity.get("season"),
+        "home_team_id": None,
+        "away_team_id": None,
+        "kickoff_at": identity.get("kickoff_at"),
+        "stage": "DISCOVERED",
+        "provider_status": identity.get("status"),
+    }
+    row = lstore.upsert_lifecycle(record)
+    row = (
+        lstore.update_lifecycle(
+            row["lifecycle_id"],
+            error_state="participants not yet published by the provider",
+            error_class="deferred_placeholder_participant",
+            next_retry_at=None,
+        )
+        or row
+    )
+    lstore.record_event(
+        "identity_deferred",
+        sport=sport,
+        lifecycle_id=row.get("lifecycle_id"),
+        provider=identity.get("provider"),
+        stage=row.get("stage"),
+        outcome="deferred_placeholder_participant",
+        detail={
+            "provider_fixture_id": identity.get("provider_fixture_id"),
+            "home_name": identity.get("home_name"),
+            "away_name": identity.get("away_name"),
+            "date": day,
+        },
+        event_key=f"deferred|{row.get('lifecycle_id')}|placeholder",
+    )
+    return row
+
+
 def _row_provider(row: Dict[str, Any]) -> str:
     provider = row.get("provider") or DEFAULT_PROVIDER.get(str(row.get("sport")), "")
     return str(provider).strip().lower()
@@ -769,16 +877,86 @@ def discover(
     sports = [sport] if sport in ("football", "basketball") else ["football", "basketball"]
     rows: List[Dict[str, Any]] = []
     identity_failures = 0
+    identity_resolved = 0
+    deferred_placeholders = 0
+    persisted = 0
     merged_fixtures = 0
     unmatched_fixtures = 0
     provider_conflicts = 0
     provider_attempts: List[Dict[str, Any]] = []
     errors: List[str] = []
     provider_counts: Dict[str, int] = {}
+    timings_ms: Dict[str, float] = {"provider_acquisition": 0.0, "identity_and_persistence": 0.0}
+
+    def _elapsed(started: float) -> float:
+        return (dt.datetime.now(dt.timezone.utc) - started).total_seconds() * 1000.0
+
+    # One bounded identity scope per discovery run: repeated clubs across the
+    # 14-day horizon and across providers are resolved once, and a long-running
+    # process never answers from a mapping changed since the previous run.
+    try:
+        import team_identity
+
+        team_identity.begin_resolution_scope()
+    except Exception:  # pragma: no cover - identity layer is optional at runtime
+        team_identity = None
+
+    try:
+        return _discover_days(
+            sports,
+            horizon_days=horizon_days,
+            start_date=start_date,
+            rows=rows,
+            counters={
+                "identity_failures": identity_failures,
+                "identity_resolved": identity_resolved,
+                "deferred_placeholders": deferred_placeholders,
+                "persisted": persisted,
+                "merged_fixtures": merged_fixtures,
+                "unmatched_fixtures": unmatched_fixtures,
+                "provider_conflicts": provider_conflicts,
+            },
+            provider_attempts=provider_attempts,
+            errors=errors,
+            provider_counts=provider_counts,
+            timings_ms=timings_ms,
+            elapsed=_elapsed,
+        )
+    finally:
+        if team_identity is not None:
+            try:
+                team_identity.end_resolution_scope()
+            except Exception:  # pragma: no cover - defensive
+                pass
+
+
+def _discover_days(
+    sports: List[str],
+    *,
+    horizon_days: int,
+    start_date: Optional[str],
+    rows: List[Dict[str, Any]],
+    counters: Dict[str, int],
+    provider_attempts: List[Dict[str, Any]],
+    errors: List[str],
+    provider_counts: Dict[str, int],
+    timings_ms: Dict[str, float],
+    elapsed,
+) -> Dict[str, Any]:
+    """The bounded per-day discovery loop, instrumented per stage."""
+    identity_failures = counters["identity_failures"]
+    identity_resolved = counters["identity_resolved"]
+    deferred_placeholders = counters["deferred_placeholders"]
+    persisted = counters["persisted"]
+    merged_fixtures = counters["merged_fixtures"]
+    unmatched_fixtures = counters["unmatched_fixtures"]
+    provider_conflicts = counters["provider_conflicts"]
 
     for day in calendar_days(horizon_days, start_date=start_date):
         if "football" in sports:
+            acquisition_started = dt.datetime.now(dt.timezone.utc)
             football = _football_fixtures_for_date(day)
+            timings_ms["provider_acquisition"] += elapsed(acquisition_started)
             errors.extend(football["errors"])
             for attempt in football.get("attempts") or []:
                 provider_attempts.append({**attempt, "sport": "football", "date": day})
@@ -799,11 +977,22 @@ def discover(
                         event_key=f"identity-unresolved|football|{day}|{_fixture_native_key(fixture, 'football')}",
                     )
                     continue
+                if _fixture_has_placeholder(fixture, "football"):
+                    deferred_placeholders += 1
+                    _persist_deferred_placeholder(identity, "football", day)
+                    continue
+                identity_started = dt.datetime.now(dt.timezone.utc)
                 row = _persist_identity(identity)
                 _record_identity_event(row, "football", identity)
+                timings_ms["identity_and_persistence"] += elapsed(identity_started)
+                if row and row.get("home_team_id") and row.get("away_team_id"):
+                    identity_resolved += 1
+                persisted += 1
                 rows.append(row)
         if "basketball" in sports:
+            acquisition_started = dt.datetime.now(dt.timezone.utc)
             basketball = _basketball_games_for_date(day)
+            timings_ms["provider_acquisition"] += elapsed(acquisition_started)
             errors.extend(basketball["errors"])
             for attempt in basketball.get("attempts") or []:
                 provider_attempts.append({**attempt, "sport": "basketball", "date": day})
@@ -824,8 +1013,17 @@ def discover(
                         event_key=f"identity-unresolved|basketball|{day}|{_fixture_native_key(game, 'basketball')}",
                     )
                     continue
+                if _fixture_has_placeholder(game, "basketball"):
+                    deferred_placeholders += 1
+                    _persist_deferred_placeholder(identity, "basketball", day)
+                    continue
+                identity_started = dt.datetime.now(dt.timezone.utc)
                 row = _persist_identity(identity)
                 _record_identity_event(row, "basketball", identity)
+                timings_ms["identity_and_persistence"] += elapsed(identity_started)
+                if row and row.get("home_team_id") and row.get("away_team_id"):
+                    identity_resolved += 1
+                persisted += 1
                 rows.append(row)
 
     unique = {row["lifecycle_id"]: row for row in rows if row}
@@ -849,13 +1047,22 @@ def discover(
         "competitions": {"football": FOOTBALL_COMPETITIONS, "basketball": BASKETBALL_COMPETITIONS},
         "discovered": len(unique),
         "tracked": sum(1 for row in unique.values() if row.get("stage") == "TRACKED"),
-        "unresolved": sum(1 for row in unique.values() if row.get("stage") == "DISCOVERED"),
+        "unresolved": sum(
+            1
+            for row in unique.values()
+            if row.get("stage") == "DISCOVERED"
+            and row.get("error_class") != "deferred_placeholder_participant"
+        ),
         "identity_failures": identity_failures,
+        "identity_resolved": identity_resolved,
+        "deferred_placeholders": deferred_placeholders,
+        "persisted": persisted,
         "merged_fixtures": merged_fixtures,
         "unmatched_fixtures": unmatched_fixtures,
         "provider_conflicts": provider_conflicts,
         "provider_attempts": provider_attempts,
         "provider_counts": provider_counts,
+        "timings_ms": {name: round(value, 1) for name, value in timings_ms.items()},
         "errors": errors[:10],
     }
 

@@ -273,15 +273,6 @@ def evidence_from_block(block: Dict[str, Any], min_samples: int) -> Dict[str, An
     }
 
 
-def _rank_key(item: Dict[str, Any]) -> Tuple[float, float, float]:
-    evidence = item["evidence"]
-    return (
-        evidence.get("lift_wilson_low") or 0.0,
-        evidence.get("accuracy_ci95", [0.0, 0.0])[0],
-        item["probability"],
-    )
-
-
 def select(
     candidates: Sequence[Dict[str, Any]],
     pool: Dict[Tuple[str, Any, Optional[float]], Dict[str, Any]],
@@ -289,36 +280,39 @@ def select(
     min_samples: int,
     probability_floor: float,
 ) -> Dict[str, Any]:
-    """Apply the production gate to a candidate list using pooled evidence."""
-    eligible: List[Dict[str, Any]] = []
-    rejected: Dict[str, int] = {}
+    """Apply the production gate to a candidate list using pooled evidence.
+
+    The gate, the probability floor, the ranking key and the abstention policy are
+    *not* reimplemented here: they come from ``market_intelligence``'s
+    ``evaluate_candidate_set``, which is the same function the live selector runs
+    over ledger evidence. A backtest therefore cannot silently score a different
+    selector than the one the bot uses.
+    """
+    with_evidence: List[Dict[str, Any]] = []
     for candidate in candidates:
         key = (candidate["market"], candidate["selection"], candidate["line"])
         block = pool.get(key)
-        evidence = evidence_from_block(block, min_samples) if block else evidence_from_block(_empty_block(), min_samples)
-        reason = None
-        if evidence["samples"] < min_samples:
-            reason = "insufficient_evidence"
-        elif evidence["confidence"] not in mi.ELIGIBLE_GRADES:
-            reason = "evidence_lift_below_threshold"
-        elif candidate["probability"] < probability_floor:
-            reason = "probability_below_floor"
-        if reason is not None:
-            rejected[reason] = rejected.get(reason, 0) + 1
-            continue
-        eligible.append({**candidate, "evidence": evidence})
-    if not eligible:
+        evidence = (
+            evidence_from_block(block, min_samples)
+            if block
+            else evidence_from_block(_empty_block(), min_samples)
+        )
+        with_evidence.append({**candidate, "evidence": evidence})
+
+    decision = mi.evaluate_candidate_set(
+        with_evidence, min_samples=min_samples, probability_floor=probability_floor
+    )
+    if decision["best"] is None:
         return {
             "status": "ABSTAINED",
-            "rejected": rejected,
+            "rejected": decision["rejected"],
             "selection": None,
         }
-    best = max(eligible, key=_rank_key)
     return {
         "status": "SELECTED",
-        "rejected": rejected,
-        "selection": best,
-        "eligible_count": len(eligible),
+        "rejected": decision["rejected"],
+        "selection": decision["best"],
+        "eligible_count": len(decision["eligible"]),
     }
 
 

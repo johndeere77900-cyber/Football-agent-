@@ -1,5 +1,14 @@
-# Telegram transport is owned by the Val Town webhook.
-# This workflow processes exactly one Telegram message per run.
+# Inbound Telegram transport is the Cloudflare Worker gateway
+# ``football-bot`` (https://football-bot.johndeere77900.workers.dev/), which
+# validates the update, dispatches this workflow with ``workflow_dispatch`` and
+# answers Telegram from the worker log. The Val Town webhook is the previous
+# transport; it is not the gateway this workflow is dispatched by.
+#
+# This workflow processes exactly one Telegram message per run. Every input the
+# gateway may send (message, request_id, telegram_update_id, chat_id, operation,
+# parameters) is declared here as an optional string, so a dispatch that omits
+# one still runs and a dispatch that sends an extra one is rejected by GitHub
+# rather than silently dropped.
 
 name: Telegram webhook
 
