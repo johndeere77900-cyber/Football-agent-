@@ -4552,10 +4552,17 @@ if __name__ == "__main__":
     ).strip()
 
     callback_data = os.environ.get("TELEGRAM_CALLBACK_DATA")
+    operation_input = (os.environ.get("OPERATION") or "").strip().lower()
+
+    # A gateway dispatch may carry only the structured operation. The operation
+    # is then the request, so run the equivalent /command instead of failing the
+    # whole worker with a generic "message required" error.
+    if not message and not callback_data and operation_input:
+        message = f"/{operation_input}"
 
     if not message and not callback_data:
         raise RuntimeError(
-            "TELEGRAM_MESSAGE or TELEGRAM_CALLBACK_DATA is required."
+            "TELEGRAM_MESSAGE, TELEGRAM_CALLBACK_DATA or OPERATION is required."
         )
 
     storage.init_db()
