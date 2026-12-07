@@ -83,6 +83,98 @@ def safe_stripped_team_name(name: str) -> str:
 
 INVALID_IDENTITY_PROVIDERS = {"mixed", "reconciled", "unknown"}
 
+# A discovery pass resolves both participants of every fixture, and the same
+# club appears in several fixtures and on several days. Rebuilding the alias map
+# and re-querying the database for a name that was already resolved is pure
+# repeated work, so both are memoised for the duration of one resolution scope.
+_ALIAS_MAP_CACHE: dict = {}
+_RESOLUTION_CACHE: dict = {}
+
+# Every storage helper opens its own database connection (measured at ~660 ms
+# against production Neon from the CI runner), so resolving two names per fixture
+# one query at a time is what turned a 277-fixture discovery pass into a
+# 24-minute job. Inside a resolution scope the whole identity table for a sport
+# is therefore read once and indexed in memory; each team then costs zero round
+# trips. Outside a scope nothing is cached and the original per-call reads are
+# used unchanged.
+_IDENTITY_INDEX: dict = {}
+_SCOPE_ACTIVE = False
+
+
+def begin_resolution_scope() -> None:
+    """Start a bounded resolution scope (one discovery run, one request).
+
+    Clears memoised resolutions so a long-lived process never answers from a
+    mapping that was changed in the database since the previous scope.
+    """
+    global _SCOPE_ACTIVE
+    _SCOPE_ACTIVE = True
+    _RESOLUTION_CACHE.clear()
+    _ALIAS_MAP_CACHE.clear()
+    _IDENTITY_INDEX.clear()
+
+
+def end_resolution_scope() -> None:
+    """Release everything memoised inside the current scope."""
+    global _SCOPE_ACTIVE
+    _SCOPE_ACTIVE = False
+    _RESOLUTION_CACHE.clear()
+    _ALIAS_MAP_CACHE.clear()
+    _IDENTITY_INDEX.clear()
+
+
+def _identity_index(sport: str):
+    """All stored mappings for one sport, indexed once per scope.
+
+    Returns ``None`` when no scope is active or the table cannot be read; the
+    caller then falls back to the original per-lookup storage reads, so a
+    failure here can never change a resolution decision.
+    """
+    if not _SCOPE_ACTIVE:
+        return None
+    if sport in _IDENTITY_INDEX:
+        return _IDENTITY_INDEX[sport]
+    try:
+        rows = storage.list_team_identities(sport)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Identity index unavailable: %s", exc)
+        _IDENTITY_INDEX[sport] = None
+        return None
+    by_provider: dict = {}
+    by_name: dict = {}
+    for row in rows:
+        by_provider.setdefault(
+            (row.get("provider"), str(row.get("provider_team_id"))), row
+        )
+        by_name.setdefault(
+            (row.get("normalized_name"), row.get("league_id")), []
+        ).append(row)
+    index = {"provider": by_provider, "names": by_name}
+    _IDENTITY_INDEX[sport] = index
+    return index
+
+
+def _stored_provider_row(sport: str, provider: str, provider_team_id: str):
+    index = _identity_index(sport)
+    if index is None:
+        return storage.get_team_identity_by_provider(sport, provider, provider_team_id)
+    return index["provider"].get((provider, str(provider_team_id)))
+
+
+def _stored_name_rows(sport: str, normalized_name: str, league_id=None):
+    index = _identity_index(sport)
+    if index is None:
+        return storage.get_team_identities_by_normalized_name(
+            sport, normalized_name, league_id
+        )
+    if league_id:
+        return list(index["names"].get((normalized_name, league_id), []))
+    rows = []
+    for (name, _league), entries in index["names"].items():
+        if name == normalized_name:
+            rows.extend(entries)
+    return rows
+
 
 def strip_national_team_words(name: str) -> str:
     """
@@ -107,9 +199,13 @@ def _get_sport_alias_map(sport: str) -> dict:
 
     Verified historical aliases from the sports knowledge catalogue are merged
     with competition context. Config entries win on a key collision, preserving
-    every explicitly managed alias and its canonical target.
+    every explicitly managed alias and its canonical target. The merged map is
+    memoised per sport inside a resolution scope: rebuilding it re-reads the
+    whole catalogue, which is far more expensive than the lookup it serves.
     """
     s_clean = str(sport).strip().lower() if sport else "football"
+    if s_clean in _ALIAS_MAP_CACHE:
+        return _ALIAS_MAP_CACHE[s_clean]
     if s_clean == "basketball":
         aliases = dict(getattr(config, "BASKETBALL_CANONICAL_TEAM_ALIASES", {}) or {})
     else:
@@ -126,10 +222,48 @@ def _get_sport_alias_map(sport: str) -> dict:
         # A missing/corrupt optional edition file must not make historical
         # identity resolution unavailable; the config aliases remain usable.
         pass
+    _ALIAS_MAP_CACHE[s_clean] = aliases
     return aliases
 
 
 def resolve_canonical_team_id(
+    raw_name: str,
+    provider: str,
+    provider_team_id: str | int,
+    league_id: int = None,
+    sport: str = "football",
+    auto_register: bool = False,
+) -> str | None:
+    """Resolve a canonical team id, memoised inside the current scope.
+
+    The memo is keyed by everything that can change the answer - sport, provider
+    namespace, provider team id, normalised name, competition and whether a new
+    mapping may be written - so a cached hit is the same decision the uncached
+    resolver would take, including a cached failure (``None``).
+    """
+    key = (
+        str(sport or "football").strip().lower(),
+        str(provider or "").strip().lower(),
+        None if provider_team_id is None else str(provider_team_id).strip(),
+        normalize_team_name(raw_name) if isinstance(raw_name, str) else "",
+        None if league_id is None else str(league_id),
+        bool(auto_register),
+    )
+    if key in _RESOLUTION_CACHE:
+        return _RESOLUTION_CACHE[key]
+    resolved = _resolve_canonical_team_id(
+        raw_name,
+        provider,
+        provider_team_id,
+        league_id=league_id,
+        sport=sport,
+        auto_register=auto_register,
+    )
+    _RESOLUTION_CACHE[key] = resolved
+    return resolved
+
+
+def _resolve_canonical_team_id(
     raw_name: str,
     provider: str,
     provider_team_id: str | int,
@@ -163,7 +297,7 @@ def resolve_canonical_team_id(
 
     # Step 1: Check existing verified provider mapping in DB (only if provider team ID is present)
     if p_team_id_str:
-        existing = storage.get_team_identity_by_provider(sport, provider, p_team_id_str)
+        existing = _stored_provider_row(sport, provider, p_team_id_str)
         if existing and isinstance(existing, dict) and existing.get("canonical_id"):
             stored_norm = existing.get("normalized_name", "")
             stored_canonical = existing.get("canonical_id")
@@ -227,9 +361,9 @@ def resolve_canonical_team_id(
     clean_raw_name = raw_name.replace(f"{sport}_team_", "").replace("football_team_", "").replace("basketball_team_", "") if isinstance(raw_name, str) else ""
     clean_norm_name = normalize_team_name(clean_raw_name) if clean_raw_name else ""
 
-    matches = storage.get_team_identities_by_normalized_name(sport, norm_name, league_id)
+    matches = _stored_name_rows(sport, norm_name, league_id)
     if not matches and clean_norm_name and clean_norm_name != norm_name:
-        matches = storage.get_team_identities_by_normalized_name(sport, clean_norm_name, league_id)
+        matches = _stored_name_rows(sport, clean_norm_name, league_id)
 
     if matches:
         candidate_ids = {m["canonical_id"] for m in matches}
@@ -277,7 +411,7 @@ def resolve_canonical_team_id(
     if not target_canonical_id:
         national_stripped = strip_national_team_words(raw_name)
         if national_stripped and national_stripped != norm_name:
-            nat_matches = storage.get_team_identities_by_normalized_name(sport, national_stripped, None)
+            nat_matches = _stored_name_rows(sport, national_stripped, None)
             if nat_matches:
                 candidate_ids = {m["canonical_id"] for m in nat_matches}
                 if len(candidate_ids) == 1:
@@ -292,7 +426,7 @@ def resolve_canonical_team_id(
     if not target_canonical_id and league_id:
         stripped_name = safe_stripped_team_name(raw_name)
         if stripped_name and stripped_name != norm_name:
-            stripped_matches = storage.get_team_identities_by_normalized_name(sport, stripped_name, league_id)
+            stripped_matches = _stored_name_rows(sport, stripped_name, league_id)
             if stripped_matches:
                 candidate_ids = {m["canonical_id"] for m in stripped_matches}
                 if len(candidate_ids) == 1:
@@ -348,6 +482,9 @@ def register_canonical_team_identity(
         display_name=display_name,
         league_id=league_id,
     )
+    # A new mapping must be visible to the rest of the current scope.
+    _IDENTITY_INDEX.pop(sport, None)
+    _RESOLUTION_CACHE.clear()
     return canonical_id
 
 
@@ -425,6 +562,8 @@ def _persist_bootstrapped_identity(
             display_name=display_name,
             league_id=league_id,
         )
+        _IDENTITY_INDEX.pop(sport, None)
+        _RESOLUTION_CACHE.clear()
     except ValueError as exc:
         logger.warning(
             "Bootstrap identity write rejected for %s/%s id %s: %s",

@@ -267,9 +267,12 @@ def test_telegram_prediction_uses_lifecycle_snapshot(monkeypatch):
     assert "Fixture: Arsenal vs Chelsea" in message
     assert "Best Market:" in message
     assert "Quality Gate" not in message
-    # A snapshot written before the selector existed has no evidence-backed
-    # market, so the honest reply is an explicit no-strong-market result.
-    assert "NO STRONG MARKET" in message
+    # A snapshot written before the selector existed carries no selector
+    # decision at all. Rendering that as "NO STRONG MARKET" claimed an
+    # abstention the picker never made (the Heerenveen incident), so the reply
+    # now reports the missing metadata instead.
+    assert "SELECTION NOT RECORDED" in message
+    assert "no market passed the selection threshold" not in message
     assert "Quality Gate" not in message
     assert "PREDICTION" not in message
 

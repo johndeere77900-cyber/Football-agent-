@@ -813,6 +813,100 @@ def _value_block(market_analysis: Optional[Dict[str, Any]], market: str, selecti
     }
 
 
+def evaluate_candidate_set(
+    candidates: Sequence[Dict[str, Any]],
+    *,
+    min_samples: Optional[int] = None,
+    probability_floor: Optional[float] = None,
+) -> Dict[str, Any]:
+    """The one gate and ranking every caller must share.
+
+    ``candidates`` are the model's selections, each already carrying the
+    ``evidence`` block its caller could compute: ``select_best_market`` derives
+    it from the bot's settled ledger and ``multi_market_backtest`` derives it
+    from a chronological evidence pool. Both then run *this* function, so a
+    backtest can never score a different eligibility rule, probability floor,
+    tie-break or abstention policy than production.
+
+    Positional facts about the decision - which candidates were rejected and
+    why, whether any evidence was sufficient, and which candidate wins - are
+    returned together so every surface can explain itself from the same data.
+    """
+    threshold = int(min_samples if min_samples is not None else MIN_SAMPLES)
+    floor = float(probability_floor if probability_floor is not None else MIN_SELECTION_PROBABILITY)
+    evaluated: List[Dict[str, Any]] = []
+    eligible: List[Dict[str, Any]] = []
+    saw_sufficient_evidence = False
+
+    for candidate in candidates:
+        item = dict(candidate)
+        evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+        item["evidence"] = evidence
+        confidence = evidence.get("confidence")
+        if confidence is None:
+            confidence = "INSUFFICIENT_DATA"
+            item["confidence"] = confidence
+        reason = None
+        if confidence == "INSUFFICIENT_DATA" or int(evidence.get("samples") or 0) < threshold:
+            confidence = "INSUFFICIENT_DATA"
+            item["confidence"] = confidence
+            reason = "insufficient_evidence"
+        elif confidence not in ELIGIBLE_GRADES:
+            saw_sufficient_evidence = True
+            reason = "evidence_lift_below_threshold"
+        elif float(item.get("probability") or 0.0) < floor:
+            saw_sufficient_evidence = True
+            reason = "probability_below_floor"
+        item["reason"] = reason
+        evaluated.append(item)
+        if reason is None:
+            eligible.append(item)
+
+    rejected: Dict[str, int] = {}
+    for item in evaluated:
+        if item.get("reason"):
+            rejected[item["reason"]] = rejected.get(item["reason"], 0) + 1
+
+    if not eligible:
+        return {
+            "status": (
+                "INSUFFICIENT_DATA"
+                if not saw_sufficient_evidence
+                else "NO_STRONG_MARKET"
+            ),
+            "best": None,
+            "evaluated": evaluated,
+            "eligible": eligible,
+            "rejected": rejected,
+            "saw_sufficient_evidence": saw_sufficient_evidence,
+            "min_samples": threshold,
+            "probability_floor": floor,
+        }
+
+    return {
+        "status": "SELECTED",
+        "best": max(eligible, key=_rank_key),
+        "evaluated": evaluated,
+        "eligible": eligible,
+        "rejected": rejected,
+        "saw_sufficient_evidence": True,
+        "min_samples": threshold,
+        "probability_floor": floor,
+    }
+
+
+def _rank_key(item: Dict[str, Any]) -> Tuple[float, float, float]:
+    """Reliability first: lift lower bound, interval width, then probability."""
+    evidence = item.get("evidence") or {}
+    interval = evidence.get("accuracy_ci95")
+    width = interval[0] if isinstance(interval, (list, tuple)) and interval else 0.0
+    return (
+        evidence.get("lift_wilson_low") or 0.0,
+        width,
+        float(item.get("probability") or 0.0),
+    )
+
+
 def select_best_market(
     sport: str,
     markets: Dict[str, Any],
@@ -871,14 +965,18 @@ def select_best_market(
         sport, markets, home_team=home_team, away_team=away_team
     )
 
-    evaluated: List[Dict[str, Any]] = []
-    eligible: List[Dict[str, Any]] = []
-    saw_sufficient_evidence = False
-
+    evaluated_ineligible: List[Dict[str, Any]] = []
+    gated: List[Dict[str, Any]] = []
     for candidate in candidates:
         spec = inventory.get(candidate["market"])
         if not spec or not spec.get("eligible"):
-            evaluated.append({**candidate, "confidence": "NOT_ELIGIBLE", "reason": spec.get("restriction") if spec else "unknown_market"})
+            evaluated_ineligible.append(
+                {
+                    **candidate,
+                    "confidence": "NOT_ELIGIBLE",
+                    "reason": spec.get("restriction") if spec else "unknown_market",
+                }
+            )
             continue
         evidence = market_evidence(
             sport,
@@ -892,35 +990,23 @@ def select_best_market(
             min_samples=threshold,
             rows=rows,
         )
-        reason = None
-        if evidence["confidence"] == "INSUFFICIENT_DATA":
-            reason = "insufficient_evidence"
-        elif evidence["confidence"] not in ELIGIBLE_GRADES:
-            saw_sufficient_evidence = True
-            reason = "evidence_lift_below_threshold"
-        elif candidate["probability"] < MIN_SELECTION_PROBABILITY:
-            saw_sufficient_evidence = True
-            reason = "probability_below_floor"
-        record = {
-            **candidate,
-            "confidence": evidence["confidence"],
-            "evidence": evidence,
-            "reason": reason,
-        }
-        evaluated.append(record)
-        if reason is None:
-            eligible.append(record)
-
-    if not eligible:
-        any_insufficient = any(
-            item.get("confidence") == "INSUFFICIENT_DATA" for item in evaluated
+        gated.append(
+            {
+                **candidate,
+                "confidence": evidence["confidence"],
+                "evidence": evidence,
+            }
         )
-        status = "INSUFFICIENT_DATA" if any_insufficient and not saw_sufficient_evidence else "NO_STRONG_MARKET"
-        rejection_counts: Dict[str, int] = {}
-        for item in evaluated:
-            reason = item.get("reason")
-            if reason:
-                rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+
+    decision = evaluate_candidate_set(gated, min_samples=threshold)
+    evaluated = evaluated_ineligible + decision["evaluated"]
+
+    if decision["best"] is None:
+        rejection_counts = decision["rejected"]
+        for item in evaluated_ineligible:
+            reason = item.get("reason") or "not_eligible"
+            rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+        status = decision["status"]
         return {
             "selector_version": SELECTOR_VERSION,
             "status": status,
@@ -951,17 +1037,7 @@ def select_best_market(
             "evaluated": evaluated,
         }
 
-    # Reliability first: the lower confidence bound on lift over the market's
-    # own base rate, then interval width, then probability as a final tiebreak.
-    def rank_key(item: Dict[str, Any]):
-        evidence = item["evidence"]
-        return (
-            evidence.get("lift_wilson_low") or 0.0,
-            evidence.get("accuracy_ci95", [0.0, 0.0])[0],
-            item["probability"],
-        )
-
-    best = max(eligible, key=rank_key)
+    best = decision["best"]
     evidence = best["evidence"]
     value = _value_block(market_analysis, best["market"], best["selection"])
     return {
@@ -1328,6 +1404,7 @@ __all__ = [
     "MARKET_INVENTORY",
     "market_inventory",
     "market_evidence",
+    "evaluate_candidate_set",
     "select_best_market",
     "attach_market_selection",
     "chronological_evaluation",
