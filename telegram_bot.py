@@ -731,8 +731,64 @@ def _display_team(canonical_id):
     return " ".join(token.capitalize() for token in tokens)
 
 
+# Provider status families used to route a fixture, never to invent a score.
+_FINISHED_STAGES = frozenset(
+    {
+        "FINAL_RESULT_VERIFIED",
+        "PREDICTION_GRADED",
+        "HISTORICAL_RECORD_UPDATED",
+        "MODEL_EVALUATED",
+        "LEARNING_UPDATE_COMPLETED",
+    }
+)
+_FOOTBALL_FINISHED_SHORT = frozenset({"FT", "AET", "PEN", "FINISHED"})
+_FOOTBALL_LIVE_SHORT = frozenset(
+    {"1H", "2H", "HT", "ET", "P", "BT", "LIVE", "IN_PROGRESS", "INPLAY"}
+)
+_FOOTBALL_OFF_SHORT = frozenset({"PST", "POSTPONED", "CANC", "CANCELLED", "ABD", "SUSP", "AWD", "WO"})
+
+
+def _fixture_lifecycle_state(row, now=None):
+    """Which operation a stored fixture belongs to, from stored facts only.
+
+    ``UPCOMING`` may receive a PRE_MATCH prediction. ``IN_PLAY`` belongs to LIVE
+    monitoring, ``FINISHED`` to result verification and grading, ``POSTPONED``
+    needs a revised schedule before any prediction, and ``UNKNOWN`` is reported
+    as unresolved instead of being guessed.
+    """
+    now = now or datetime.now(timezone.utc)
+    stage = str(row.get("stage") or "").upper()
+    status = str(row.get("provider_status") or "").strip().upper()
+    kickoff = time_utils.parse_utc_datetime(row.get("kickoff_at"))
+
+    if stage in _FINISHED_STAGES:
+        return "FINISHED"
+    if status in _FOOTBALL_OFF_SHORT:
+        return "POSTPONED"
+    if status in _FOOTBALL_FINISHED_SHORT:
+        return "FINISHED"
+    if status in _FOOTBALL_LIVE_SHORT:
+        return "IN_PLAY"
+    if kickoff is None:
+        return "UNKNOWN"
+    if kickoff > now:
+        return "UPCOMING"
+    # Kickoff has passed. Without a live/finished status the fixture has still
+    # started, so it can never receive a *new* PRE_MATCH prediction; past the
+    # longest plausible match window the status is simply unresolved.
+    if now - kickoff <= timedelta(hours=3):
+        return "IN_PLAY"
+    return "UNKNOWN"
+
+
 def _lifecycle_snapshot(row):
-    """Latest pre-match snapshot persisted for a lifecycle row, if any."""
+    """Latest PRE_MATCH snapshot that belongs to *this* fixture instance.
+
+    A snapshot is keyed to a kickoff instant as well as a provider fixture id.
+    A rescheduled fixture keeps its provider id but gets a new kickoff, so a
+    snapshot taken for the previous date is not evidence for the new one: it is
+    skipped instead of being attached to a fixture it never described.
+    """
     try:
         fixture_id = int(row.get("provider_fixture_id"))
     except (TypeError, ValueError):
@@ -743,10 +799,39 @@ def _lifecycle_snapshot(row):
         )
     except Exception:
         return None
+    row_kickoff = time_utils.parse_utc_datetime(row.get("kickoff_at"))
     for snapshot in snapshots:
-        if snapshot.get("prediction_context") == "PRE_MATCH":
-            return snapshot
+        if snapshot.get("prediction_context") != "PRE_MATCH":
+            continue
+        if row_kickoff is not None:
+            snapshot_kickoff = time_utils.parse_utc_datetime(snapshot.get("kickoff_at"))
+            if snapshot_kickoff is not None and snapshot_kickoff != row_kickoff:
+                continue
+        return snapshot
     return None
+
+
+def _snapshot_freshness(snapshot, now=None):
+    """Age of a stored PRE_MATCH snapshot against the configured horizon."""
+    now = now or datetime.now(timezone.utc)
+    max_age = float(getattr(config, "PREMATCH_SNAPSHOT_MAX_AGE_HOURS", 168.0))
+    created = time_utils.parse_utc_datetime(
+        snapshot.get("prediction_timestamp") or snapshot.get("created_at")
+    )
+    if created is None:
+        return {
+            "state": "UNKNOWN_AGE",
+            "age_hours": None,
+            "max_age_hours": max_age,
+            "fresh": False,
+        }
+    age_hours = (now - created).total_seconds() / 3600.0
+    return {
+        "state": "FRESH" if age_hours <= max_age else "STALE_SNAPSHOT",
+        "age_hours": round(age_hours, 2),
+        "max_age_hours": max_age,
+        "fresh": age_hours <= max_age,
+    }
 
 
 def _lifecycle_team_names(row):
@@ -1020,12 +1105,50 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
 
     results = []
     unsnapshotted = []
+    now = datetime.now(timezone.utc)
+    # A fixture is routed by its own kickoff and status before its snapshot is
+    # considered. A stored PRE_MATCH snapshot is not a current prediction once
+    # the match has started, finished or been postponed, and a snapshot taken
+    # for a different kickoff is never attached to this fixture.
+    in_play, finished, stale, postponed, unknown = [], [], [], [], []
     for row in rows:
+        state = _fixture_lifecycle_state(row, now)
         snapshot = _lifecycle_snapshot(row)
+        if state in ("IN_PLAY", "FINISHED", "POSTPONED", "UNKNOWN"):
+            entry = {
+                "fixture_id": row.get("provider_fixture_id"),
+                "home": _lifecycle_team_names(row)[0],
+                "away": _lifecycle_team_names(row)[1],
+                "kickoff_at": row.get("kickoff_at"),
+                "status": row.get("provider_status"),
+                "stage": row.get("stage"),
+                "snapshot_id": (snapshot or {}).get("id"),
+                "prediction_timestamp": (snapshot or {}).get("prediction_timestamp"),
+            }
+            {
+                "IN_PLAY": in_play,
+                "FINISHED": finished,
+                "POSTPONED": postponed,
+                "UNKNOWN": unknown,
+            }[state].append(entry)
+            continue
         if not snapshot:
             # A tracked fixture with no PRE_MATCH snapshot is reported as a
             # missing prediction, never given an invented one.
             unsnapshotted.append(str(row.get("provider_fixture_id")))
+            continue
+        freshness = _snapshot_freshness(snapshot, now)
+        if not freshness["fresh"]:
+            stale.append(
+                {
+                    "fixture_id": row.get("provider_fixture_id"),
+                    "home": _lifecycle_team_names(row)[0],
+                    "away": _lifecycle_team_names(row)[1],
+                    "kickoff_at": row.get("kickoff_at"),
+                    "snapshot_id": snapshot.get("id"),
+                    "freshness": freshness,
+                }
+            )
             continue
         home_name, away_name = _lifecycle_team_names(row)
         markets = snapshot.get("markets") if isinstance(snapshot.get("markets"), dict) else {}
@@ -1071,6 +1194,8 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
             "ev": snapshot.get("ev"),
             "odds_comparison": snapshot.get("odds_comparison") or {},
             "snapshot_id": snapshot.get("id"),
+            "lifecycle_state": "UPCOMING",
+            "snapshot_freshness": freshness,
             "insufficient_data": False,
         }
         results.append({"lifecycle": row, "fixture": _fixture_from_lifecycle(row), "prediction": prediction})
@@ -1082,9 +1207,68 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
         "prematch": prematch,
         "lifecycle": lifecycle_diag,
         "unsnapshotted": unsnapshotted,
+        "in_play": in_play,
+        "finished": finished,
+        "stale": stale,
+        "postponed": postponed,
+        "unknown": unknown,
         "team_filter": team_filter,
         "tracked_names": tracked_names,
+        "counts": {
+            "tracked": len(rows),
+            "upcoming": len(results),
+            "in_play": len(in_play),
+            "finished": len(finished),
+            "postponed": len(postponed),
+            "unknown": len(unknown),
+            "stale_snapshot": len(stale),
+            "no_snapshot": len(unsnapshotted),
+        },
     }
+
+
+def _lifecycle_status_text(sport, diagnostics):
+    """One truthful paragraph per non-upcoming bucket in a prediction reply."""
+    counts = diagnostics.get("counts") or {}
+    lines = []
+    if counts.get("in_play"):
+        names = ", ".join(
+            f"{item['home']} vs {item['away']}" for item in (diagnostics.get("in_play") or [])[:5]
+        )
+        lines.append(
+            f"⏱ *In play now:* {counts['in_play']} {sport} fixture(s) have already started "
+            f"and are monitored LIVE rather than predicted pre-match ({names})."
+        )
+    if counts.get("finished"):
+        lines.append(
+            f"✅ *Already finished:* {counts['finished']} {sport} fixture(s) moved to result "
+            "verification and grading; no new PRE_MATCH prediction is made for them."
+        )
+    if counts.get("stale_snapshot"):
+        ages = [item.get("freshness") or {} for item in (diagnostics.get("stale") or [])]
+        oldest = max((a.get("age_hours") or 0.0) for a in ages) if ages else 0.0
+        limit = ages[0].get("max_age_hours") if ages else None
+        lines.append(
+            f"🕰 *Stale snapshot:* {counts['stale_snapshot']} fixture(s) only have a prediction "
+            f"older than the {limit}h freshness horizon (oldest {oldest:.1f}h); they are not "
+            "presented as current predictions."
+        )
+    if counts.get("postponed"):
+        lines.append(
+            f"📅 *Postponed/cancelled:* {counts['postponed']} fixture(s); no prediction until the "
+            "revised schedule is confirmed."
+        )
+    if counts.get("unknown"):
+        lines.append(
+            f"❓ *Status unresolved:* {counts['unknown']} fixture(s) kicked off but no verified "
+            "final status is stored yet, so no prediction is offered."
+        )
+    if counts.get("no_snapshot"):
+        lines.append(
+            f"⚠️ *No prediction:* {counts['no_snapshot']} upcoming fixture(s) are tracked but "
+            "have no stored pre-match snapshot."
+        )
+    return "\n".join(lines)
 
 
 def handle_count_question(text):
@@ -1914,6 +2098,19 @@ def format_prediction_concise(prediction, sport="football"):
             lines.append(
                 f"Historical: {float(accuracy):.1%} (n={int(samples)}, 95% CI {float(low):.0%}–{float(high):.0%})"
             )
+    elif not isinstance(selection, dict) or not selection:
+        # No selector decision is stored for this snapshot. That is a missing
+        # record, not an abstention: reporting it as "no market passed the
+        # threshold" would invent a decision the picker never made.
+        lines.extend(
+            [
+                "Best Market: SELECTION NOT RECORDED",
+                "Selection: —",
+                "Probability: —",
+                "Confidence: METADATA_MISSING",
+                "Reason: this snapshot predates persisted market-selection metadata; no abstention was recorded",
+            ]
+        )
     else:
         status = selection.get("status")
         confidence = "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO STRONG MARKET"
@@ -1933,6 +2130,12 @@ def format_prediction_concise(prediction, sport="football"):
                 f"Reason: {reason}",
             ]
         )
+        detail = selection.get("abstention_detail")
+        if isinstance(detail, dict) and detail:
+            lines.append(
+                "Rejections: "
+                + ", ".join(f"{name}={count}" for name, count in sorted(detail.items()))
+            )
 
     probability_lines = _probability_block_lines(rec, sport, home, away)
     if probability_lines:
@@ -2049,6 +2252,11 @@ def format_prediction_contract_telegram(prediction, sport="football"):
     # Evidence-based best market: the selected market's probability is shown
     # separately from its historical confidence grade.
     selection = _market_selection_for(prediction, rec)
+    if not selection:
+        lines.append("🎯 *Best Market (evidence-based):*")
+        lines.append("• *Market:* SELECTION NOT RECORDED (snapshot has no selector decision)")
+        lines.append("")
+
     if selection:
         lines.append("🎯 *Best Market (evidence-based):*")
         if selection.get("status") == "SELECTED":
@@ -2084,6 +2292,12 @@ def format_prediction_contract_telegram(prediction, sport="football"):
         else:
             lines.append(f"• *Market:* NO STRONG MARKET ({selection.get('status')})")
             lines.append(f"• *Reason:* {selection.get('reason')}")
+            detail = selection.get("abstention_detail")
+            if isinstance(detail, dict) and detail:
+                lines.append(
+                    "• *Rejections:* "
+                    + ", ".join(f"{name}={count}" for name, count in sorted(detail.items()))
+                )
         lines.append("")
 
     lines.extend([
@@ -2175,17 +2389,23 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
     if not results and team_filter:
         wanted = f"{team_filter[0].title()} vs {team_filter[1].title()}"
         names = diagnostics.get("tracked_names") or []
-        alternatives = (
-            "Tracked fixtures that day: " + "; ".join(names[:10])
-            if names
-            else f"No {sport} fixture was tracked for that day."
-        )
+        status_text = _lifecycle_status_text(sport, diagnostics)
+        if status_text:
+            # The fixture may be tracked and simply not upcoming. Saying "not
+            # tracked" here would contradict the lifecycle evidence that was
+            # just read, so the real state is reported instead.
+            alternatives = status_text
+        elif names:
+            alternatives = "Tracked fixtures that day: " + "; ".join(names[:10])
+        else:
+            alternatives = f"No {sport} fixture was tracked for that day."
         return (
-            f"📊 No stored {sport} prediction for *{wanted}* on {date_label} ({date_str}).\n"
+            f"📊 No current {sport} prediction for *{wanted}* on {date_label} ({date_str}).\n"
             f"{alternatives}"
         )
 
     if not results:
+        status_text = _lifecycle_status_text(sport, diagnostics)
         return (
             f"📊 No {sport} predictions could be produced for {date_label} ({date_str}).\n\n"
             + _prediction_diagnostics_text(
@@ -2194,6 +2414,7 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
                 diagnostics.get("prematch") or {},
                 diagnostics.get("unsnapshotted") or [],
             )
+            + (f"\n\n{status_text}" if status_text else "")
         )
 
     # Default reply is the final prediction only; the full contract is shown
@@ -2206,7 +2427,13 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
         )
         for item in results
     ]
-    return "\n\n---\n\n".join(outputs)
+    text = "\n\n---\n\n".join(outputs)
+    status_text = _lifecycle_status_text(sport, diagnostics)
+    if status_text:
+        # A returned prediction list is never followed by a "no fixtures" line;
+        # only the state of the fixtures that were deliberately excluded is added.
+        text = f"{text}\n\n{status_text}"
+    return text
 
 
 def handle_predict_op(params):

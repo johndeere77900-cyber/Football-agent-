@@ -804,7 +804,10 @@ def test_default_prediction_reply_shows_the_selected_market_probability():
     assert "Probability: 60%" in telegram_bot.format_prediction_concise(selected).splitlines()
 
 
-def test_default_prediction_reply_reports_no_strong_market_without_inventing_a_pick():
+def test_default_prediction_reply_reports_missing_selection_metadata_without_inventing_a_pick():
+    # A snapshot with no selector decision is missing metadata. Reporting it as
+    # "NO STRONG MARKET" claimed an abstention the picker never made, which is
+    # exactly what the Heerenveen reply did.
     no_selection = _concise_prediction(market_selection={})
     lines = telegram_bot.format_prediction_concise(no_selection).splitlines()
     assert lines[:2] == [
@@ -812,16 +815,31 @@ def test_default_prediction_reply_reports_no_strong_market_without_inventing_a_p
         "Competition: Premier League · PRE_MATCH",
     ]
     assert lines[2:6] == [
-        "Best Market: NO STRONG MARKET",
+        "Best Market: SELECTION NOT RECORDED",
         "Selection: —",
         "Probability: —",
-        "Confidence: NO STRONG MARKET",
+        "Confidence: METADATA_MISSING",
     ]
-    # No market is recommended, and no pick is invented, but the model's own
-    # probabilities are still reported.
-    assert "Reason: prediction available, but no market passed the selection threshold" in lines
+    # No market is recommended, no pick is invented, and no abstention is claimed;
+    # the model's own probabilities are still reported.
+    assert "Reason: this snapshot predates persisted market-selection metadata; no abstention was recorded" in lines
+    assert "no market passed the selection threshold" not in "\n".join(lines)
     assert "Calculated probabilities:" in lines
     assert "• 1X2 — Match Result: Home win 72%, Draw 18%, Away win 10%" in lines
+
+
+def test_a_recorded_abstention_still_reports_no_strong_market():
+    abstained = _concise_prediction(
+        market_selection={
+            "status": "NO_STRONG_MARKET",
+            "reason": "no_market_meets_evidence_gate",
+            "abstention_detail": {"evidence_lift_below_threshold": 3},
+        }
+    )
+    lines = telegram_bot.format_prediction_concise(abstained).splitlines()
+    assert "Best Market: NO STRONG MARKET" in lines
+    assert "Confidence: NO STRONG MARKET" in lines
+    assert "Rejections: evidence_lift_below_threshold=3" in lines
 
     insufficient = _concise_prediction(insufficient_data=True, reason="model_error")
     assert telegram_bot.format_prediction_concise(insufficient) == (
