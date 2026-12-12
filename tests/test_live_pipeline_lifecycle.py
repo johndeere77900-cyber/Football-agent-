@@ -761,7 +761,7 @@ def test_telegram_prematch_is_scoped_to_request(monkeypatch):
 
     telegram_bot._lifecycle_predictions("basketball", "2026-11-28", 1, 12)
     assert captured == {
-        "limit": 200,
+        "limit": None,
         "sport": "basketball",
         "date_str": "2026-11-28",
         "league_id": 12,
