@@ -138,10 +138,65 @@ grading or grade before discovery finished.
 
 ### 4.2 Freshness rule (none existed)
 
-`config.PREMATCH_SNAPSHOT_MAX_AGE_HOURS` (default **168 h**, env-overridable) is
-the documented horizon: half the 14-day discovery horizon. A snapshot beyond it
-is `STALE_SNAPSHOT` and is reported with its age rather than offered as current.
-Kickoff and status are absolute and always win over age.
+`config.PREMATCH_SNAPSHOT_MAX_AGE_HOURS` (default **24 h**, env-overridable) is
+the documented **display** horizon. A snapshot beyond it is `STALE_SNAPSHOT` and
+is reported with its age rather than offered as current. Kickoff and status are
+absolute and always win over age. If the lifecycle's last refresh failed and the
+snapshot is older than one refresh interval, it is also stale: it can no longer
+claim to be the current cycle's result.
+
+History: this document first described a 168-hour horizon. That value was
+changed to 24 hours by PR #67; the implementation and this text now agree.
+
+### 4.3 Refresh generation and immutable snapshots
+
+A saved snapshot stays at stage `PREMATCH_SNAPSHOT_SAVED`. It is never moved
+backwards to be refreshed, because doing so would break the result-grading
+association of the snapshot that already exists.
+
+Instead, freshness is a property of the *generation*:
+
+* `config.PREMATCH_REFRESH_INTERVAL_HOURS` (default **6 h**) defines a
+deterministic bucket. `live_lifecycle._cycle_generation()` derives the same
+`g<number>` string from the same instant in every process, so a retry or a
+second worker cannot invent a different generation.
+* The generation is part of the snapshot's idempotency key:
+  `<sport>:<fixture_id>:PRE_MATCH:<kickoff>:<generation>`.
+* `lifecycle_storage.claim_prediction_cycle()` claims a generation with one
+  conditional `UPDATE ... WHERE prediction_cycle_key IS NULL OR
+  prediction_cycle_key <> <key>`. Only one worker can change the key.
+* A new generation inserts a **new immutable snapshot**. The previous snapshot
+  is never updated or deleted; it stays the record of what the model said at
+  that time.
+* A snapshot in the current generation is reused: repeated requests and every
+  20-minute autonomous cycle call `prediction_snapshot_id_for_key()` and do no
+  prediction work when it already exists.
+* One snapshot per generation is enforced by the snapshot insert itself: the
+  write takes a PostgreSQL advisory lock on the idempotency key before its
+  check-then-insert, so even two workers that both reach the insert persist one
+  row.
+
+### 4.4 Failure and recovery behaviour
+
+| case | behaviour |
+| --- | --- |
+| claim cannot be won (another worker owns the generation) | the row is re-read; if the generation's snapshot exists, no work is done |
+| worker crashed after the claim, before the insert | the stored key has no snapshot; the pre-match queue keeps the row eligible (`refresh_recovered`) and the retry inserts the one snapshot for the generation |
+| refresh fails (provider or model error) | the lifecycle keeps its stage, the error is recorded, and the old snapshot is labelled `STALE_SNAPSHOT` once it is older than one refresh interval |
+| kickoff changed | the snapshot key contains the kickoff instant, so the old snapshot is a different fixture instance and is never attached to the new kickoff |
+| match started or finished | routed to LIVE monitoring or result verification; a PRE_MATCH snapshot is never presented as a new prediction |
+
+### 4.6 Complete-day requests
+
+An unrestricted request such as "Predict today football games" is explicitly
+`ALL_FIXTURES` (`"ALL"`), never `1` and never an arbitrary default. An explicit
+number ("top 5", "3 games") stays an exact cap. A combined request keeps every
+sport it named. `list_tracked(limit=None)` and `prematch(limit=None)` walk
+stable SQL pages until the scoped window is exhausted, so no first page or
+500-row page can truncate the answer. Telegram replies are split on block
+boundaries into chunks below the message size limit, and the reply reports
+discovered / tracked / eligible / generated / saved / stale / failed counts
+separately.
 
 ### 4.3 Routing
 

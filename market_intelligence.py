@@ -907,6 +907,268 @@ def _rank_key(item: Dict[str, Any]) -> Tuple[float, float, float]:
     )
 
 
+# ---------------------------------------------------------------------------
+# Global ranking across every eligible fixture
+# ---------------------------------------------------------------------------
+
+#: Only these grades may be ranked. Declared again here so a ranking caller
+#: cannot widen the gate by passing its own list.
+RANKABLE_GRADES = ("MODERATE", "HIGH")
+GRADE_TIER = {"HIGH": 2, "MODERATE": 1}
+
+#: The documented order of the comparison. Probability is the LAST key, so a
+#: selection can never win on a high probability alone.
+RANKING_CRITERIA = (
+    "evidence_grade_tier (HIGH outranks MODERATE; both already cleared the gate)",
+    "lift_wilson_low (lower 95% bound of accuracy minus the selection's own base rate)",
+    "accuracy_ci95_low (lower 95% bound of the measured hit rate)",
+    "settled_samples (capped at 1000 so volume alone cannot dominate)",
+    "model_probability (last tie-break only)",
+)
+
+
+def _key(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _global_rank_key(item: Dict[str, Any]) -> Tuple[float, ...]:
+    """Total order for the documented criteria; never probability first."""
+    evidence = item.get("evidence") or {}
+    interval = evidence.get("accuracy_ci95")
+    low = interval[0] if isinstance(interval, (list, tuple)) and interval else 0.0
+    samples = min(int(evidence.get("samples") or 0), 1000)
+    return (
+        float(GRADE_TIER.get(str(evidence.get("confidence") or ""), 0)),
+        float(evidence.get("lift_wilson_low") or 0.0),
+        float(low or 0.0),
+        float(samples),
+        float(item.get("probability") or 0.0),
+    )
+
+
+def rank_selections(
+    decisions: Iterable[Dict[str, Any]],
+    *,
+    limit: Optional[int] = None,
+    population: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Rank the qualifying selection of every fixture against each other.
+
+    ``decisions`` are the selector results the prediction pipeline already
+    produced per fixture (``select_best_market`` output, or the persisted
+    ``market_selection`` block read back from a snapshot). This function does
+    not recompute evidence and does not change a single gate: it keeps only the
+    ``SELECTED`` results that carry a ``MODERATE``/``HIGH`` grade, removes
+    duplicates, orders them by :data:`RANKING_CRITERIA`, and reports exact
+    population counts.
+
+    ``limit`` is the user's explicit limit. ``None`` means the request was
+    unrestricted (``ALL``): every qualifying selection is returned. When a
+    limit truncates the list the result says so (``truncated``,
+    ``total_ranked``, ``returned``), so a caller can never present a shortened
+    list as the whole population.
+    """
+    decisions = [item for item in decisions if isinstance(item, dict)]
+    status_counts: Dict[str, int] = {}
+    rejected: Dict[str, int] = {}
+    fixtures: Dict[Tuple[str, str], None] = {}
+    considered = 0
+    collected: List[Dict[str, Any]] = []
+
+    for item in decisions:
+        sport = str(item.get("sport") or "").lower()
+        fixtures[(sport, _key(item.get("fixture_id")))] = None
+        status = str(item.get("status") or "UNKNOWN").upper()
+        status_counts[status] = status_counts.get(status, 0) + 1
+        for reason, count in (item.get("abstention_detail") or {}).items():
+            rejected[str(reason)] = rejected.get(str(reason), 0) + int(count or 0)
+
+        if status != "SELECTED" or item.get("market") is None or item.get("selection") is None:
+            continue
+        considered += 1
+        evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+        grade = str(evidence.get("confidence") or "")
+        if grade not in RANKABLE_GRADES:
+            # The per-fixture gate already rejected it; never promote it here.
+            rejected["evidence_grade_not_rankable"] = rejected.get("evidence_grade_not_rankable", 0) + 1
+            continue
+        probability = _number(item.get("probability"))
+        if probability is None:
+            probability = _number(item.get("model_probability"))
+        declared_floor = (population or {}).get("probability_floor")
+        floor = float(
+            declared_floor
+            if isinstance(declared_floor, (int, float)) and not isinstance(declared_floor, bool)
+            else MIN_SELECTION_PROBABILITY
+        )
+        if probability is None or probability < floor:
+            rejected["probability_below_floor"] = rejected.get("probability_below_floor", 0) + 1
+            continue
+
+        candidate = dict(item)
+        candidate["sport"] = sport
+        candidate["probability"] = probability
+        candidate["evidence"] = evidence
+        candidate["_identity"] = (
+            sport,
+            _key(item.get("fixture_id")),
+            str(item.get("market")),
+            str(item.get("selection")),
+            _key(item.get("line")),
+        )
+        collected.append(candidate)
+
+    return _rank_collected(
+        collected,
+        limit=limit,
+        population=population,
+        status_counts=status_counts,
+        rejected=rejected,
+        fixture_count=len(fixtures),
+        considered=considered,
+    )
+
+
+def _rank_collected(
+    collected: Sequence[Dict[str, Any]],
+    *,
+    limit: Optional[int],
+    population: Optional[Dict[str, Any]],
+    status_counts: Dict[str, int],
+    rejected: Dict[str, int],
+    fixture_count: int,
+    considered: int,
+) -> Dict[str, Any]:
+    """Deduplicate, order and truncate the collected qualifying selections."""
+    # Duplicate selections (the same fixture reported twice) and duplicate
+    # fixture-market records (two selections of one market for one fixture) are
+    # both removed, keeping the stronger one.
+    by_identity: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    duplicate_selections = 0
+    for item in collected:
+        existing = by_identity.get(item["_identity"])
+        if existing is None:
+            by_identity[item["_identity"]] = item
+            continue
+        duplicate_selections += 1
+        if _global_rank_key(item) > _global_rank_key(existing):
+            by_identity[item["_identity"]] = item
+
+    by_fixture_market: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    duplicate_fixture_markets = 0
+    for item in by_identity.values():
+        key = (item["sport"], _key(item.get("fixture_id")), str(item.get("market")))
+        existing = by_fixture_market.get(key)
+        if existing is None:
+            by_fixture_market[key] = item
+            continue
+        duplicate_fixture_markets += 1
+        if _global_rank_key(item) > _global_rank_key(existing):
+            by_fixture_market[key] = item
+
+    ordered = sorted(by_fixture_market.values(), key=_global_rank_key, reverse=True)
+    ranked: List[Dict[str, Any]] = []
+    for position, item in enumerate(ordered, start=1):
+        rank = {
+            "rank": position,
+            "sport": item["sport"],
+            "fixture_id": item.get("fixture_id"),
+            "home_team": item.get("home_team"),
+            "away_team": item.get("away_team"),
+            "kickoff_at": item.get("kickoff_at"),
+            "league_id": item.get("league_id"),
+            "league_name": item.get("league_name"),
+            "market": item.get("market"),
+            "market_label": item.get("market_label"),
+            "selection": item.get("selection"),
+            "selection_label": item.get("selection_label") or item.get("label"),
+            "line": item.get("line"),
+            "probability": item.get("probability"),
+            "confidence": item["evidence"].get("confidence"),
+            "samples": item["evidence"].get("samples"),
+            "accuracy": item["evidence"].get("accuracy"),
+            "accuracy_ci95": item["evidence"].get("accuracy_ci95"),
+            "baseline_win_rate": item["evidence"].get("baseline_win_rate"),
+            "lift": item["evidence"].get("lift"),
+            "lift_wilson_low": item["evidence"].get("lift_wilson_low"),
+            "expected_calibration_error": item["evidence"].get("expected_calibration_error"),
+            "evidence_cutoff": item.get("evidence_cutoff"),
+            "rank_key": list(_global_rank_key(item)),
+        }
+        ranked.append(rank)
+
+    requested = None if limit is None else max(0, int(limit))
+    returned = ranked if requested is None else ranked[:requested]
+    return {
+        "selector_version": SELECTOR_VERSION,
+        "status": "RANKED" if ranked else "NO_QUALIFYING_SELECTION",
+        "ranked": returned,
+        "truncated": requested is not None and len(ranked) > requested,
+        "limit": requested,
+        "returned": len(returned),
+        "total_ranked": len(ranked),
+        "rankable": len(collected),
+        "selectable_decisions": considered,
+        "fixtures_considered": fixture_count,
+        "duplicates_removed": {
+            "duplicate_selection": duplicate_selections,
+            "duplicate_fixture_market": duplicate_fixture_markets,
+        },
+        "rejected": rejected,
+        "status_counts": status_counts,
+        "ranking_criteria": list(RANKING_CRITERIA),
+        "population": dict(population or {}),
+    }
+
+
+def global_pick_ranking(
+    fixtures: Iterable[Dict[str, Any]],
+    *,
+    limit: Optional[int] = None,
+    min_samples: Optional[int] = None,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
+    population: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """One ranked list of the best qualifying selection of every fixture.
+
+    Each fixture entry must carry ``sport``, ``markets`` and an
+    ``evidence_cutoff``; ``market_selection`` is reused when the caller already
+    holds the persisted selector result, so a stored snapshot is never
+    re-evaluated against later evidence.
+    """
+    decisions: List[Dict[str, Any]] = []
+    entries = [entry for entry in fixtures if isinstance(entry, dict)]
+    for entry in entries:
+        stored = entry.get("market_selection")
+        if isinstance(stored, dict) and stored:
+            decision = dict(stored)
+        else:
+            decision = select_best_market(
+                entry.get("sport") or "football",
+                entry.get("markets") or {},
+                prediction_context=entry.get("prediction_context") or "PRE_MATCH",
+                fixture_id=entry.get("fixture_id"),
+                league_id=entry.get("league_id"),
+                evidence_cutoff=entry.get("evidence_cutoff"),
+                home_team=entry.get("home_team"),
+                away_team=entry.get("away_team"),
+                market_analysis=entry.get("market_analysis"),
+                min_samples=min_samples,
+                rows=rows,
+                model_version=entry.get("model_version"),
+            )
+        decision = dict(decision)
+        decision.setdefault("sport", str(entry.get("sport") or "football").lower())
+        for field in ("fixture_id", "home_team", "away_team", "kickoff_at", "league_id", "league_name"):
+            if decision.get(field) is None and entry.get(field) is not None:
+                decision[field] = entry[field]
+        decisions.append(decision)
+
+    summary = dict(population or {})
+    summary.setdefault("fixtures", len(entries))
+    return rank_selections(decisions, limit=limit, population=summary)
+
+
 def select_best_market(
     sport: str,
     markets: Dict[str, Any],
@@ -937,7 +1199,9 @@ def select_best_market(
     if not isinstance(cutoff, str) or not cutoff.strip():
         return {
             "selector_version": SELECTOR_VERSION,
-            "status": "INSUFFICIENT_DATA",
+            # A missing decision timestamp is an absent record, not evidence
+            # that the market was evaluated and rejected.
+            "status": "METADATA_MISSING",
             "sport": sport,
             "prediction_context": context,
             "fixture_id": fixture_id,
@@ -951,7 +1215,7 @@ def select_best_market(
             "selection_label": None,
             "line": None,
             "model_probability": None,
-            "confidence": "INSUFFICIENT_DATA",
+            "confidence": "METADATA_MISSING",
             "evidence": None,
             "reason": "missing_decision_timestamp",
             "abstention_reason": "missing_decision_timestamp",
@@ -1116,7 +1380,9 @@ def attach_market_selection(
     except Exception as exc:  # never fail a prediction because evidence is unreadable
         selection = {
             "selector_version": SELECTOR_VERSION,
-            "status": "INSUFFICIENT_DATA",
+            # An unreadable evidence store is an error, never a genuine
+            # abstention; the renderer must be able to tell them apart.
+            "status": "EVIDENCE_ERROR",
             "sport": str(sport).lower(),
             "prediction_context": str(prediction_context or "PRE_MATCH").upper(),
             "fixture_id": fixture_id,
@@ -1128,7 +1394,7 @@ def attach_market_selection(
             "selection": None,
             "selection_label": None,
             "model_probability": None,
-            "confidence": "INSUFFICIENT_DATA",
+            "confidence": "EVIDENCE_ERROR",
             "evidence": None,
             "reason": f"evidence_unavailable: {type(exc).__name__}",
             "abstention_reason": f"evidence_unavailable: {type(exc).__name__}",
@@ -1306,6 +1572,55 @@ def _primary_pick(row: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[floa
 # Read-only report / CLI
 # ---------------------------------------------------------------------------
 
+_INTEGRITY_SQL = (
+    "SELECT COUNT(*),"
+    " SUM(CASE WHEN s.id IS NULL THEN 1 ELSE 0 END)"
+    " FROM prediction_grading_ledger g"
+    " LEFT JOIN prediction_snapshots s ON s.id = g.snapshot_id"
+)
+
+
+def data_integrity(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Read-only counts that can distort evidence, stated as measured.
+
+    The ledger has no foreign key to ``prediction_snapshots``, so an orphaned
+    ledger row is possible. The evidence query joins the two tables, which
+    means an orphan can never inflate a sample; this block reports whether any
+    exist instead of assuming none do.
+    """
+    import storage
+
+    ledger_rows = 0
+    orphans = 0
+    try:
+        conn, _db_type = storage._connect()
+        try:
+            with contextlib.closing(conn.cursor()) as cur:
+                cur.execute(_INTEGRITY_SQL)
+                result = cur.fetchone()
+        finally:
+            conn.close()
+        if result:
+            ledger_rows = int(result[0] or 0)
+            orphans = int(result[1] or 0)
+    except Exception as exc:  # a missing table is a gap, not a crash
+        return {"status": "UNAVAILABLE", "reason": f"{type(exc).__name__}: {exc}"}
+
+    without_outcome = sum(
+        1
+        for row in rows
+        if row.get("actual_result") is None and row.get("total_goals") is None
+    )
+    return {
+        "status": "OK",
+        "ledger_rows": ledger_rows,
+        "ledger_rows_without_snapshot": orphans,
+        "settled_rows_loaded": len(rows),
+        "settled_rows_without_usable_outcome": without_outcome,
+        "duplicate_settled_rows_collapsed": len(rows) - len(_dedupe(rows)),
+    }
+
+
 def report(
     *,
     min_samples: Optional[int] = None,
@@ -1360,6 +1675,7 @@ def report(
             "eligible_grades": list(ELIGIBLE_GRADES),
         },
         "settled_rows": len(all_rows),
+        "data_integrity": data_integrity(all_rows),
         "evidence": evidence,
         "chronological_evaluation": chronological_evaluation(
             min_samples=evaluation_min_samples,
@@ -1405,6 +1721,11 @@ __all__ = [
     "market_inventory",
     "market_evidence",
     "evaluate_candidate_set",
+    "rank_selections",
+    "global_pick_ranking",
+    "data_integrity",
+    "RANKING_CRITERIA",
+    "RANKABLE_GRADES",
     "select_best_market",
     "attach_market_selection",
     "chronological_evaluation",

@@ -54,6 +54,8 @@ permissions:
 env:
   PYTHONUNBUFFERED: "1"
   ENVIRONMENT: production
+  # User-facing calendar dates resolve in this IANA zone; stored instants stay UTC.
+  PREDICTION_TIMEZONE: Africa/Lagos
 
 jobs:
   live:

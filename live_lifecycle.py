@@ -162,6 +162,11 @@ def calendar_days(
 
 
 PREMATCH_QUEUE_STAGES = ["TRACKED", "PREMATCH_DATA_READY", "PREMATCH_PREDICTION_CREATED"]
+# A saved snapshot stays at PREMATCH_SNAPSHOT_SAVED (moving a lifecycle
+# backwards is illegal and would break grading associations). It becomes a
+# refresh candidate only when the deterministic refresh generation has moved
+# on, which is a new immutable snapshot rather than a lifecycle transition.
+PREMATCH_REFRESH_STAGE = "PREMATCH_SNAPSHOT_SAVED"
 PREMATCH_UNRESOLVED_STAGES = ["DISCOVERED", "IDENTITY_RESOLVED"]
 MAX_PREMATCH_RETRIES = 5
 # Rows are read in stable pages so selection and expiry never depend on one
@@ -463,19 +468,38 @@ def list_tracked(
     sport: str,
     date_str: Optional[str] = None,
     league_id: Any = None,
-    limit: int = 500,
+    limit: Optional[int] = 500,
 ) -> List[Dict[str, Any]]:
     """Persisted lifecycle rows that are actually tracked (never a provider query).
 
     Date scoping is applied in SQL so tracked rows from another day cannot
-    consume the delivery limit before the requested day is reached.
+    consume the delivery limit before the requested day is reached. ``limit=None``
+    walks stable pages until the scoped window is exhausted, so an all-fixtures
+    request is never silently truncated at one page or 500 rows.
     """
-    rows = lstore.list_lifecycles(
-        sport=sport,
-        stages=ACTIVE_TRACKED_STAGES,
-        limit=limit,
-        kickoff_on=str(date_str)[:10] if date_str else None,
-    )
+    kickoff_on = str(date_str)[:10] if date_str else None
+    rows: List[Dict[str, Any]] = []
+    page = max(1, int(limit or 1000))
+    if limit is not None:
+        rows = lstore.list_lifecycles(
+            sport=sport, stages=ACTIVE_TRACKED_STAGES, limit=page, kickoff_on=kickoff_on
+        )
+    else:
+        offset = 0
+        while len(rows) < 20000:
+            batch = lstore.list_lifecycles(
+                sport=sport,
+                stages=ACTIVE_TRACKED_STAGES,
+                limit=page,
+                offset=offset,
+                kickoff_on=kickoff_on,
+            )
+            if not batch:
+                break
+            rows.extend(batch)
+            if len(batch) < page:
+                break
+            offset += page
     if league_id is not None:
         rows = [row for row in rows if str(row.get("league_id")) == str(league_id)]
     return rows
@@ -649,6 +673,19 @@ def _record_discovery_events(sport: str, date_str: str, outcome: Dict[str, Any])
         )
 
 
+def provider_dates_for_local_day(date_str: str) -> List[str]:
+    """Every provider scoreboard date needed to cover one local calendar day.
+
+    The local day is a half-open UTC interval; providers index scoreboards by
+    their own calendar date (ESPN by US local day, FotMob by UTC day). Requesting
+    every UTC date the interval touches, then filtering against the interval, is
+    the only way to include a fixture near local midnight without inventing one
+    from another day."""
+    start, end = time_utils.local_date_bounds_utc(str(date_str)[:10])
+    last = end - dt.timedelta(seconds=1)
+    return sorted({start.date().isoformat(), last.date().isoformat()})
+
+
 def _football_fixtures_for_date(date_str: str) -> Dict[str, Any]:
     """Discover one day from every eligible provider and merge at fixture level.
 
@@ -659,9 +696,18 @@ def _football_fixtures_for_date(date_str: str) -> Dict[str, Any]:
     """
     import fixture_merger
 
-    outcome = fixture_merger.discover("football", date_str, FOOTBALL_COMPETITIONS)
+    outcome = fixture_merger.discover(
+        "football",
+        date_str,
+        FOOTBALL_COMPETITIONS,
+        dates=provider_dates_for_local_day(date_str),
+    )
     _record_discovery_events("football", date_str, outcome)
-    accepted = _accept_football(outcome["fixtures"])
+    accepted = [
+        fixture
+        for fixture in _accept_football(outcome["fixtures"])
+        if time_utils.in_local_day((fixture.get("fixture") or {}).get("date"), date_str)
+    ]
     return {
         "fixtures": accepted,
         "providers_used": [
@@ -686,12 +732,18 @@ def _basketball_games_for_date(date_str: str) -> Dict[str, Any]:
     """
     import fixture_merger
 
-    outcome = fixture_merger.discover("basketball", date_str, BASKETBALL_COMPETITIONS)
+    outcome = fixture_merger.discover(
+        "basketball",
+        date_str,
+        BASKETBALL_COMPETITIONS,
+        dates=provider_dates_for_local_day(date_str),
+    )
     _record_discovery_events("basketball", date_str, outcome)
     accepted = [
         game
         for game in outcome["fixtures"]
         if (game.get("league") or {}).get("id") in BASKETBALL_COMPETITIONS
+        and time_utils.in_local_day(game.get("date"), date_str)
     ]
     return {
         "games": accepted,
@@ -1313,9 +1365,46 @@ def adopt_live(sport: Optional[str] = None, limit: Optional[int] = None) -> Dict
 # Pre-match prediction
 # ---------------------------------------------------------------------------
 
-def _snapshot_key(sport: str, fixture_id: Any, context: str, kickoff: Any) -> str:
-    """Stable per-cycle key: a retry reuses it, a new cycle differs."""
-    return f"{sport}:{fixture_id}:{context}:{kickoff or 'unknown'}"
+def _kickoff_key(kickoff: Any) -> str:
+    parsed = _parse(kickoff)
+    return parsed.isoformat() if parsed is not None else str(kickoff or "unknown")
+
+
+def _cycle_generation(now: Optional[dt.datetime] = None) -> str:
+    """Deterministic refresh generation for the configured interval.
+
+    Every process computes the same bucket for the same instant, so a retry or
+    a second worker reuses the generation instead of inventing a new one.
+    """
+    interval = float(getattr(config, "PREMATCH_REFRESH_INTERVAL_HOURS", 6.0) or 6.0)
+    seconds = max(60.0, interval * 3600.0)
+    moment = now or dt.datetime.now(dt.timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    return f"g{int(moment.timestamp() // seconds)}"
+
+
+def _snapshot_key(
+    sport: str, fixture_id: Any, context: str, kickoff: Any, generation: Optional[str] = None
+) -> str:
+    """Stable per-generation key: a retry reuses it, a new cycle differs."""
+    base = f"{sport}:{fixture_id}:{context}:{_kickoff_key(kickoff)}"
+    return f"{base}:{generation}" if generation else base
+
+
+def _prematch_cycle_key(row: Dict[str, Any], now: Optional[dt.datetime] = None) -> str:
+    return _snapshot_key(
+        str(row.get("sport")),
+        row.get("provider_fixture_id"),
+        "PRE_MATCH",
+        row.get("kickoff_at"),
+        _cycle_generation(now),
+    )
+
+
+def _refresh_due(row: Dict[str, Any], now: Optional[dt.datetime] = None) -> bool:
+    """True when the stored snapshot belongs to an older refresh generation."""
+    return str(row.get("prediction_cycle_key") or "") != _prematch_cycle_key(row, now)
 
 
 def _calibrator(sport: str, league_id: Any, season: Any, cutoff: Any):
@@ -1330,11 +1419,55 @@ def _calibrator(sport: str, league_id: Any, season: Any, cutoff: Any):
 
 
 def _persist_cycle_key(row: Dict[str, Any], key: str) -> Dict[str, Any]:
-    """Persist the cycle key before the snapshot side effect."""
+    """Persist a non-pre-match cycle key (used by live snapshot buckets)."""
     if row.get("prediction_cycle_key") == key:
         return row
-    updated = lstore.update_lifecycle(row["lifecycle_id"], prediction_cycle_key=key)
-    return updated or row
+    return lstore.update_lifecycle(row["lifecycle_id"], prediction_cycle_key=key) or row
+
+
+def _cycle_snapshot_persisted(key: str) -> bool:
+    """True when the immutable snapshot for this exact generation exists."""
+    import storage
+
+    try:
+        return storage.prediction_snapshot_id_for_key(key) is not None
+    except Exception:
+        # An unreadable snapshot table must not manufacture ownership: the
+        # idempotent insert below is still safe, so proceeding is the honest
+        # recovery path rather than pretending the generation is complete.
+        return False
+
+
+def _claim_cycle(row: Dict[str, Any], key: str) -> Tuple[Dict[str, Any], bool]:
+    """Claim this refresh generation atomically before the snapshot side effect.
+
+    Returns the freshest row and whether this worker must produce the snapshot.
+
+    * The database update is the only source of ownership: exactly one worker
+      changes the stored cycle key, and only that worker's ``rowcount`` is 1.
+    * The loser of an overlapping cycle re-reads the row. If the snapshot for
+      the generation is already persisted it does no work and reuses it.
+    * A stored cycle key without its snapshot means the previous owner stopped
+      between the claim and the insert. That is a crash retry, not a second
+      owner, so this worker continues to the idempotent insert instead of
+      leaving the generation permanently unrecovered.
+    * The insert itself is serialised on the idempotency key, so two workers
+      that both continue can still persist at most one snapshot.
+    """
+    if row.get("prediction_cycle_key") == key:
+        return row, not _cycle_snapshot_persisted(key)
+    won = bool(
+        lstore.claim_prediction_cycle(
+            row["lifecycle_id"], key, expected_stage=row.get("stage")
+        )
+    )
+    fresh = lstore.get_lifecycle(row["lifecycle_id"]) or row
+    if won:
+        return fresh, True
+    if fresh.get("prediction_cycle_key") != key:
+        # Another worker claimed a different generation; it owns the snapshot.
+        return fresh, False
+    return fresh, not _cycle_snapshot_persisted(key)
 
 
 def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -1396,10 +1529,13 @@ def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
 
     # Features and the model prediction are proven before the lifecycle claims
     # pre-match data readiness. A restart that already recorded a stage is never
-    # moved backwards, so the snapshot below stays idempotent.
-    if row.get("stage") == "TRACKED":
-        row = _advance(row, "PREMATCH_DATA_READY")
-    row = _advance(row, "PREMATCH_PREDICTION_CREATED")
+    # moved backwards, so the snapshot below stays idempotent. A refresh of an
+    # already-saved cycle keeps its stage and only adds a new immutable snapshot.
+    refreshing = row.get("stage") == PREMATCH_REFRESH_STAGE
+    if not refreshing:
+        if row.get("stage") == "TRACKED":
+            row = _advance(row, "PREMATCH_DATA_READY")
+        row = _advance(row, "PREMATCH_PREDICTION_CREATED")
     lstore.record_event(
         "prediction_generated",
         sport="football",
@@ -1417,7 +1553,7 @@ def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
         event_key=f"prediction|{row['lifecycle_id']}|PRE_MATCH|{kickoff}",
     )
     timestamp = _now()
-    key = _snapshot_key("football", fixture_id, "PRE_MATCH", kickoff)
+    key = _snapshot_key("football", fixture_id, "PRE_MATCH", kickoff, _cycle_generation())
     # The immutable snapshot stores the exact engineered features and Elo inputs
     # supplied to the model, with raw feature evidence and provenance kept as
     # separate audit fields so they are never confused with model inputs.
@@ -1429,7 +1565,9 @@ def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
         "provider_fixture_id": str(fixture_id),
     }
     engineered_features = dict(exact_inputs["features"])
-    row = _persist_cycle_key(row, key)
+    row, owned = _claim_cycle(row, key)
+    if not owned:
+        return row
 
     snapshot_id = storage.save_prediction_snapshot(
         fixture_id=fixture_id,
@@ -1459,7 +1597,8 @@ def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
         lifecycle_id=row["lifecycle_id"],
         model_inputs=model_inputs,
     )
-    row = _advance(row, "PREMATCH_SNAPSHOT_SAVED")
+    if not refreshing:
+        row = _advance(row, "PREMATCH_SNAPSHOT_SAVED")
     lstore.record_event(
         "snapshot_persisted",
         sport="football",
@@ -1566,9 +1705,11 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
             max_retries=MAX_PREMATCH_RETRIES,
         )
 
-    if row.get("stage") == "TRACKED":
-        row = _advance(row, "PREMATCH_DATA_READY")
-    row = _advance(row, "PREMATCH_PREDICTION_CREATED")
+    refreshing = row.get("stage") == PREMATCH_REFRESH_STAGE
+    if not refreshing:
+        if row.get("stage") == "TRACKED":
+            row = _advance(row, "PREMATCH_DATA_READY")
+        row = _advance(row, "PREMATCH_PREDICTION_CREATED")
     lstore.record_event(
         "prediction_generated",
         sport="basketball",
@@ -1588,8 +1729,10 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
         },
         event_key=f"prediction|{row['lifecycle_id']}|PRE_MATCH|{kickoff}",
     )
-    key = _snapshot_key("basketball", game_id, "PRE_MATCH", kickoff)
-    row = _persist_cycle_key(row, key)
+    key = _snapshot_key("basketball", game_id, "PRE_MATCH", kickoff, _cycle_generation())
+    row, owned = _claim_cycle(row, key)
+    if not owned:
+        return row
 
     snapshot_id = storage.save_prediction_snapshot(
         fixture_id=game_id,
@@ -1616,7 +1759,8 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
         lifecycle_id=row["lifecycle_id"],
         model_inputs=exact_inputs,
     )
-    row = _advance(row, "PREMATCH_SNAPSHOT_SAVED")
+    if not refreshing:
+        row = _advance(row, "PREMATCH_SNAPSHOT_SAVED")
     lstore.record_event(
         "snapshot_persisted",
         sport="basketball",
@@ -1652,7 +1796,7 @@ def _expire_past_prematch(
     while True:
         rows = lstore.list_lifecycles(
             sport=sport,
-            stages=PREMATCH_QUEUE_STAGES + PREMATCH_UNRESOLVED_STAGES,
+            stages=PREMATCH_QUEUE_STAGES + [PREMATCH_REFRESH_STAGE] + PREMATCH_UNRESOLVED_STAGES,
             limit=PREMATCH_PAGE_SIZE,
             offset=offset,
             kickoff_from=min(boundary, lookback),
@@ -1707,14 +1851,16 @@ def prematch(
     fails during processing cannot prevent the rest of the batch from running.
     """
     now = dt.datetime.now(dt.timezone.utc)
-    budget = int(limit or 500)
+    # ``None`` means every eligible fixture in the scoped window. A bounded
+    # integer remains an explicit cap for callers that want one.
+    budget = int(limit) if limit else None
     scope_sport = sport if sport in ("football", "basketball") else None
 
     expired = _expire_past_prematch(scope_sport, date_str, league_id, now)
 
     candidate_kwargs: Dict[str, Any] = {
         "sport": scope_sport,
-        "stages": PREMATCH_QUEUE_STAGES,
+        "stages": PREMATCH_QUEUE_STAGES + [PREMATCH_REFRESH_STAGE],
     }
     today = time_utils.local_today(now)
     if date_str:
@@ -1736,11 +1882,12 @@ def prematch(
         if league_id is None or str(row.get("league_id")) == str(league_id)
     )
 
-    page_size = max(PREMATCH_PAGE_SIZE, min(1000, budget))
+    page_size = max(PREMATCH_PAGE_SIZE, min(1000, budget or 1000))
     eligible: List[Dict[str, Any]] = []
-    retry_deferred = exhausted = wrong_league = scanned = pages = 0
+    retry_deferred = exhausted = wrong_league = scanned = pages = refresh_reused = 0
+    refresh_recovered = 0
     offset = 0
-    while len(eligible) < budget:
+    while budget is None or len(eligible) < budget:
         candidates = lstore.list_lifecycles(
             limit=page_size, offset=offset, **candidate_kwargs
         )
@@ -1765,8 +1912,17 @@ def prematch(
             if _retry_pending(row):
                 retry_deferred += 1
                 continue
+            # A snapshot saved in the current refresh generation is reused, not
+            # regenerated on every request or every 20-minute autonomous cycle.
+            # A stored cycle key whose snapshot is missing is a crashed refresh:
+            # it stays eligible so the generation can still be recovered.
+            if row.get("stage") == PREMATCH_REFRESH_STAGE and not _refresh_due(row, now):
+                if _cycle_snapshot_persisted(_prematch_cycle_key(row, now)):
+                    refresh_reused += 1
+                    continue
+                refresh_recovered += 1
             eligible.append(row)
-            if len(eligible) >= budget:
+            if budget is not None and len(eligible) >= budget:
                 batch_full = True
                 break
         # Continue only while this page was full and the batch is still short:
@@ -1833,6 +1989,8 @@ def prematch(
         "expired": expired,
         "retry_deferred": retry_deferred,
         "retry_exhausted": exhausted,
+        "refresh_reused": refresh_reused,
+        "refresh_recovered": refresh_recovered,
         "wrong_league_skipped": wrong_league,
     }
 

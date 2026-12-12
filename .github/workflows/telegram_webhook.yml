@@ -53,6 +53,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # "today" is an Africa/Lagos calendar date, never the runner's OS timezone.
+  PREDICTION_TIMEZONE: Africa/Lagos
+
 jobs:
   agent:
     runs-on: ubuntu-latest

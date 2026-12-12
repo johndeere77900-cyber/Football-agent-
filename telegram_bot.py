@@ -215,26 +215,54 @@ SUPPORTED_COMMAND_TERMS = {
 # TELEGRAM TRANSPORT
 # ============================================================================
 
-def send_message(text, reply_markup=None):
-    """Send one response to the configured Telegram chat."""
-    if not TELEGRAM_TOKEN:
-        raise RuntimeError(
-            "TELEGRAM_BOT_TOKEN or TELEGRAM_TOKEN is not configured."
-        )
+TELEGRAM_MAX_MESSAGE_CHARS = 4096
+# Leave room for the sendMessage envelope and never land exactly on the limit.
+TELEGRAM_CHUNK_CHARS = 3800
 
-    if not CHAT_ID:
-        raise RuntimeError(
-            "TELEGRAM_CHAT_ID is not configured."
-        )
 
-    payload = {
-        "chat_id": CHAT_ID,
-        "text": str(text),
-        "parse_mode": "Markdown",
-    }
-    if reply_markup is not None:
-        payload["reply_markup"] = reply_markup
+def split_message_text(text, limit=TELEGRAM_CHUNK_CHARS):
+    """Split a long reply at block/newline boundaries, never inside a block.
 
+    Each fixture block is separated by ``\n\n---\n\n``. A block that alone
+    exceeds the limit is split on newlines, and only a single unbroken line is
+    hard-split. Markdown entities never span chunks because the split points are
+    line boundaries, and a fixture's selection metadata stays with its block.
+    """
+    text = str(text)
+    if len(text) <= limit:
+        return [text]
+
+    blocks = text.split("\n\n---\n\n")
+    chunks = []
+    current = ""
+    for block in blocks:
+        candidate = f"{current}\n\n---\n\n{block}" if current else block
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            chunks.append(current)
+            current = ""
+        if len(block) <= limit:
+            current = block
+            continue
+        for line in block.split("\n"):
+            candidate = f"{current}\n{line}" if current else line
+            if len(candidate) <= limit:
+                current = candidate
+                continue
+            if current:
+                chunks.append(current)
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+            current = line
+    if current:
+        chunks.append(current)
+    return [chunk for chunk in chunks if chunk]
+
+
+def _post_telegram(payload):
     response = requests.post(
         f"{TELEGRAM_API}/sendMessage",
         json=payload,
@@ -266,6 +294,36 @@ def send_message(text, reply_markup=None):
         )
 
     return data
+
+
+def send_message(text, reply_markup=None):
+    """Send one response to the configured Telegram chat.
+
+    A reply longer than Telegram's limit is delivered as ordered chunks at safe
+    block boundaries instead of being rejected or silently truncated.
+    """
+    if not TELEGRAM_TOKEN:
+        raise RuntimeError(
+            "TELEGRAM_BOT_TOKEN or TELEGRAM_TOKEN is not configured."
+        )
+
+    if not CHAT_ID:
+        raise RuntimeError(
+            "TELEGRAM_CHAT_ID is not configured."
+        )
+
+    chunks = split_message_text(text)
+    last = {}
+    for index, chunk in enumerate(chunks):
+        payload = {
+            "chat_id": CHAT_ID,
+            "text": chunk,
+            "parse_mode": "Markdown",
+        }
+        if reply_markup is not None and index == len(chunks) - 1:
+            payload["reply_markup"] = reply_markup
+        last = _post_telegram(payload)
+    return last
 
 
 # ============================================================================
@@ -355,6 +413,12 @@ def normalize_text(text):
         " ",
         str(text).strip().lower(),
     )
+
+
+# Explicit "every eligible fixture" mode. A real quantity is an int; an
+# unbounded request is this named sentinel, never None/0/False (which would make
+# an empty result indistinguishable from an unlimited request).
+ALL_FIXTURES = "ALL"
 
 
 def parse_quantity(text, default=1):
@@ -811,10 +875,15 @@ def _lifecycle_snapshot(row):
     return None
 
 
-def _snapshot_freshness(snapshot, now=None):
-    """Age of a stored PRE_MATCH snapshot against the configured horizon."""
+def _snapshot_freshness(snapshot, now=None, row=None):
+    """Age of a stored PRE_MATCH snapshot against the configured horizon.
+
+    A snapshot in a lifecycle whose last refresh failed is additionally stale
+    once it is older than one refresh interval: it can no longer claim to be the
+    current cycle's result, even though it is still immutable history.
+    """
     now = now or datetime.now(timezone.utc)
-    max_age = float(getattr(config, "PREMATCH_SNAPSHOT_MAX_AGE_HOURS", 168.0))
+    max_age = float(getattr(config, "PREMATCH_SNAPSHOT_MAX_AGE_HOURS", 24.0))
     created = time_utils.parse_utc_datetime(
         snapshot.get("prediction_timestamp") or snapshot.get("created_at")
     )
@@ -826,11 +895,16 @@ def _snapshot_freshness(snapshot, now=None):
             "fresh": False,
         }
     age_hours = (now - created).total_seconds() / 3600.0
+    refresh_hours = float(getattr(config, "PREMATCH_REFRESH_INTERVAL_HOURS", 6.0) or 6.0)
+    refresh_failed = bool(isinstance(row, dict) and row.get("error_state"))
+    stale = age_hours > max_age or (refresh_failed and age_hours > refresh_hours)
     return {
-        "state": "FRESH" if age_hours <= max_age else "STALE_SNAPSHOT",
+        "state": "STALE_SNAPSHOT" if stale else "FRESH",
         "age_hours": round(age_hours, 2),
         "max_age_hours": max_age,
-        "fresh": age_hours <= max_age,
+        "refresh_interval_hours": refresh_hours,
+        "refresh_failed": refresh_failed,
+        "fresh": not stale,
     }
 
 
@@ -944,8 +1018,8 @@ def get_upcoming_fixtures(league_id=None, quantity=10, max_days_ahead=14):
             continue
         collected.append((kickoff, _fixture_from_lifecycle(row)))
     collected.sort(key=lambda pair: pair[0])
-    fixtures = [item for _, item in collected[:quantity]]
-    return fixtures, len(collected) < quantity
+    fixtures = [item for _, item in collected] if quantity == ALL_FIXTURES else [item for _, item in collected[:quantity]]
+    return fixtures, quantity != ALL_FIXTURES and len(collected) < quantity
 
 
 def get_upcoming_basketball_games(league_id=None, quantity=10, max_days_ahead=14):
@@ -967,8 +1041,8 @@ def get_upcoming_basketball_games(league_id=None, quantity=10, max_days_ahead=14
             continue
         collected.append((kickoff, _game_from_lifecycle(row)))
     collected.sort(key=lambda pair: pair[0])
-    games = [item for _, item in collected[:quantity]]
-    return games, len(collected) < quantity
+    games = [item for _, item in collected] if quantity == ALL_FIXTURES else [item for _, item in collected[:quantity]]
+    return games, quantity != ALL_FIXTURES and len(collected) < quantity
 
 
 def _redact(text):
@@ -1086,15 +1160,26 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
     """Discover, persist and predict through the live lifecycle for one date."""
     import live_lifecycle
 
+    unbounded = quantity == ALL_FIXTURES
+    try:
+        requested = None if unbounded else max(1, int(quantity))
+    except (TypeError, ValueError):
+        requested = 1
+
     discovery = live_lifecycle.discover(sport, horizon_days=0, start_date=date_str)
     # Scope the batch to the requested sport/date/competition so unrelated or
     # stale lifecycle records cannot consume the requested prediction capacity.
     prematch = live_lifecycle.prematch(
-        limit=200, sport=sport, date_str=date_str, league_id=league_id
+        limit=None if unbounded else max(200, requested),
+        sport=sport,
+        date_str=date_str,
+        league_id=league_id,
     )
     lifecycle_diag = live_lifecycle.diagnostics(sport, date_str=date_str, league_id=league_id)
 
-    rows = live_lifecycle.list_tracked(sport, date_str=date_str, league_id=league_id, limit=200)
+    rows = live_lifecycle.list_tracked(
+        sport, date_str=date_str, league_id=league_id, limit=None
+    )
     tracked_names = []
     for row in rows:
         home_name, away_name = _lifecycle_team_names(row)
@@ -1137,7 +1222,7 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
             # missing prediction, never given an invented one.
             unsnapshotted.append(str(row.get("provider_fixture_id")))
             continue
-        freshness = _snapshot_freshness(snapshot, now)
+        freshness = _snapshot_freshness(snapshot, now, row)
         if not freshness["fresh"]:
             stale.append(
                 {
@@ -1199,7 +1284,7 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
             "insufficient_data": False,
         }
         results.append({"lifecycle": row, "fixture": _fixture_from_lifecycle(row), "prediction": prediction})
-        if len(results) >= quantity:
+        if requested is not None and len(results) >= requested:
             break
 
     return results, {
@@ -1217,6 +1302,8 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
         "counts": {
             "tracked": len(rows),
             "upcoming": len(results),
+            "requested": requested,
+            "unbounded": unbounded,
             "in_play": len(in_play),
             "finished": len(finished),
             "postponed": len(postponed),
@@ -1268,6 +1355,50 @@ def _lifecycle_status_text(sport, diagnostics):
             f"⚠️ *No prediction:* {counts['no_snapshot']} upcoming fixture(s) are tracked but "
             "have no stored pre-match snapshot."
         )
+    return "\n".join(lines)
+
+
+def _prediction_totals_text(sport, diagnostics, returned):
+    """The complete run's counts, so one fixture is never the whole answer."""
+    discovery = diagnostics.get("discovery") or {}
+    prematch = diagnostics.get("prematch") or {}
+    counts = diagnostics.get("counts") or {}
+    selection_counts = {}
+    for item in diagnostics.get("selections") or []:
+        status = str(item or "UNKNOWN")
+        selection_counts[status] = selection_counts.get(status, 0) + 1
+    lines = [
+        f"📊 *{sport.title()} totals:*",
+        f"• Fixtures discovered: {discovery.get('discovered', 0)}",
+        f"• Fixtures tracked: {counts.get('tracked', discovery.get('tracked', 0))}",
+        f"• Prematch eligible: {prematch.get('eligible', 0)}",
+        f"• Predictions generated: {returned}",
+        f"• Snapshots saved: {prematch.get('snapshots_saved', 0)}",
+        f"• Genuine abstentions: {selection_counts.get('INSUFFICIENT_DATA', 0) + selection_counts.get('NO_STRONG_MARKET', 0)}",
+        f"• Evidence-backed selections: {selection_counts.get('SELECTED', 0)}",
+        f"• Selection metadata missing: {selection_counts.get('METADATA_MISSING', 0)}",
+        f"• Selector evidence errors: {selection_counts.get('EVIDENCE_ERROR', 0)}",
+        f"• Stale snapshots: {counts.get('stale_snapshot', 0)}",
+        f"• Kickoff passed/in play: {counts.get('in_play', 0)}",
+        f"• Finished: {counts.get('finished', 0)}",
+        f"• Postponed: {counts.get('postponed', 0)}",
+        f"• No snapshot: {counts.get('no_snapshot', 0)}",
+    ]
+    if prematch.get("refresh_reused"):
+        lines.append(f"• Reused current refresh cycle: {prematch['refresh_reused']}")
+    ranking = diagnostics.get("ranking") or {}
+    if isinstance(ranking, dict) and ranking:
+        lines.append(f"• Fixtures in ranking population: {ranking.get('fixtures_considered', 0)}")
+        lines.append(
+            f"• Qualifying selections ranked: {ranking.get('total_ranked', 0)}"
+            f" (returned {ranking.get('returned', 0)})"
+        )
+        duplicates = ranking.get("duplicates_removed") or {}
+        removed = sum(int(value or 0) for value in duplicates.values())
+        if removed:
+            lines.append(f"• Duplicate selections removed: {removed}")
+        if ranking.get("truncated"):
+            lines.append("• Ranking truncated by the requested limit")
     return "\n".join(lines)
 
 
@@ -1802,7 +1933,12 @@ def parse_operation_parameters(operation, text):
     if league_sport:
         sport = league_sport
 
-    quantity = parse_quantity(normalized, default=10 if operation == "fixtures" else 1)
+    # "Predict today football games" / "Show today's fixtures" asks for every
+    # eligible fixture. Only an explicit number ("top 5", "3 games") bounds it.
+    if operation in ("predict", "football", "basketball", "fixtures"):
+        quantity = parse_quantity(normalized, default=ALL_FIXTURES)
+    else:
+        quantity = parse_quantity(normalized, default=1)
     season = parse_season(normalized)
 
     # "the whole week" / "next week" is a forward window, never a single day.
@@ -2112,30 +2248,52 @@ def format_prediction_concise(prediction, sport="football"):
             ]
         )
     else:
-        status = selection.get("status")
-        confidence = "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO STRONG MARKET"
+        status = str(selection.get("status") or "")
         reason = selection.get("reason")
-        if not reason:
-            reason = (
-                "historical evidence for every market is below the selection threshold"
-                if status == "INSUFFICIENT_DATA"
-                else "prediction available, but no market passed the selection threshold"
+        if status == "EVIDENCE_ERROR":
+            # The evidence store failed. This is not a rejection of any market.
+            lines.extend(
+                [
+                    "Best Market: EVIDENCE UNAVAILABLE",
+                    "Selection: —",
+                    "Probability: —",
+                    "Confidence: EVIDENCE_ERROR",
+                    f"Reason: {reason or 'settled evidence could not be read'}",
+                ]
             )
-        lines.extend(
-            [
-                "Best Market: NO STRONG MARKET",
-                "Selection: —",
-                "Probability: —",
-                f"Confidence: {confidence}",
-                f"Reason: {reason}",
-            ]
-        )
-        detail = selection.get("abstention_detail")
-        if isinstance(detail, dict) and detail:
-            lines.append(
-                "Rejections: "
-                + ", ".join(f"{name}={count}" for name, count in sorted(detail.items()))
+        elif status in ("METADATA_MISSING", "UNAVAILABLE"):
+            lines.extend(
+                [
+                    "Best Market: SELECTION NOT RECORDED",
+                    "Selection: —",
+                    "Probability: —",
+                    "Confidence: METADATA_MISSING",
+                    f"Reason: {reason or 'the selector decision was not persisted'}",
+                ]
             )
+        else:
+            confidence = "INSUFFICIENT_DATA" if status == "INSUFFICIENT_DATA" else "NO STRONG MARKET"
+            if not reason:
+                reason = (
+                    "historical evidence for every market is below the selection threshold"
+                    if status == "INSUFFICIENT_DATA"
+                    else "prediction available, but no market passed the selection threshold"
+                )
+            lines.extend(
+                [
+                    "Best Market: NO STRONG MARKET",
+                    "Selection: —",
+                    "Probability: —",
+                    f"Confidence: {confidence}",
+                    f"Reason: {reason}",
+                ]
+            )
+            detail = selection.get("abstention_detail")
+            if isinstance(detail, dict) and detail:
+                lines.append(
+                    "Rejections: "
+                    + ", ".join(f"{name}={count}" for name, count in sorted(detail.items()))
+                )
 
     probability_lines = _probability_block_lines(rec, sport, home, away)
     if probability_lines:
@@ -2289,6 +2447,14 @@ def format_prediction_contract_telegram(prediction, sport="football"):
                 lines.append(f"• *Value (fresh odds):* EV {value.get('ev')}, Edge {value.get('edge')}")
             else:
                 lines.append("• *Value:* not assessed (no fresh, correctly timestamped odds)")
+        elif selection.get("status") in ("EVIDENCE_ERROR", "METADATA_MISSING", "UNAVAILABLE"):
+            label = (
+                "EVIDENCE UNAVAILABLE"
+                if selection.get("status") == "EVIDENCE_ERROR"
+                else "SELECTION NOT RECORDED"
+            )
+            lines.append(f"• *Market:* {label} ({selection.get('status')})")
+            lines.append(f"• *Reason:* {selection.get('reason')}")
         else:
             lines.append(f"• *Market:* NO STRONG MARKET ({selection.get('status')})")
             lines.append(f"• *Reason:* {selection.get('reason')}")
@@ -2373,6 +2539,66 @@ def get_suggested_action_buttons(operation):
 # OPERATION HANDLERS
 # ============================================================================
 
+def _global_ranking_for(sport, results):
+    """Rank the qualifying pick of every fixture in the population."""
+    import market_intelligence
+
+    decisions = []
+    for item in results:
+        prediction = item.get("prediction") or {}
+        selection = _market_selection_for(prediction, {})
+        decision = dict(selection) if isinstance(selection, dict) else {}
+        decision.setdefault("sport", sport)
+        for field in ("fixture_id", "home_team", "away_team", "kickoff_at", "league_name"):
+            if decision.get(field) is None and prediction.get(field) is not None:
+                decision[field] = prediction.get(field)
+        decisions.append(decision)
+    return market_intelligence.rank_selections(
+        decisions,
+        population={"fixtures": len(results), "sport": sport},
+    )
+
+
+def _global_ranking_text(ranking):
+    """The cross-fixture ranking, or an explicit statement that none exists."""
+    if not isinstance(ranking, dict):
+        return ""
+    ranked = ranking.get("ranked") or []
+    if not ranked:
+        rejected = ranking.get("rejected") or {}
+        detail = ", ".join(f"{key}: {value}" for key, value in sorted(rejected.items()))
+        return (
+            f"🏆 *Strongest qualifying selections:* none of the {ranking.get('fixtures_considered', 0)} "
+            f"evaluated fixtures produced a selection that cleared the evidence gate"
+            + (f" ({detail})." if detail else ".")
+        )
+    lines = [
+        f"🏆 *Strongest qualifying selections across {ranking.get('fixtures_considered', 0)} fixtures:*"
+    ]
+    for pick in ranked:
+        teams = f"{pick.get('home_team') or 'Home'} vs {pick.get('away_team') or 'Away'}"
+        accuracy = pick.get("accuracy")
+        touched = f"{accuracy:.1%} on {pick.get('samples') or 0}" if accuracy is not None else "no measured rate"
+        lines.append(
+            f"{pick['rank']}. {teams} — {pick.get('market_label') or pick.get('market')}: "
+            f"{pick.get('selection_label') or pick.get('selection')} "
+            f"({pick.get('confidence')} evidence, {touched}, "
+            f"lift lower bound {(pick.get('lift_wilson_low') or 0.0):+.1%})"
+        )
+    duplicates = ranking.get("duplicates_removed") or {}
+    removed = sum(int(value or 0) for value in duplicates.values())
+    tail = (
+        f"Ranked {ranking.get('returned', 0)} of {ranking.get('total_ranked', 0)} qualifying selections "
+        f"from {ranking.get('selectable_decisions', 0)} evaluated fixture decisions"
+    )
+    if removed:
+        tail += f"; {removed} duplicate record(s) removed"
+    if ranking.get("truncated"):
+        tail += "; the requested limit truncated the list"
+    lines.append(tail + ".")
+    return "\n".join(lines)
+
+
 def _predict_reply(sport, date_str, date_label, quantity, league_id, show_details, team_filter=None):
     """One sport's prediction reply, assembled only from the lifecycle pipeline."""
     try:
@@ -2433,6 +2659,22 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
         # A returned prediction list is never followed by a "no fixtures" line;
         # only the state of the fixtures that were deliberately excluded is added.
         text = f"{text}\n\n{status_text}"
+    diagnostics["selections"] = [
+        _market_selection_for(item.get("prediction", {}), {})
+        .get("status")
+        if isinstance(_market_selection_for(item.get("prediction", {}), {}), dict)
+        else "METADATA_MISSING"
+        for item in results
+    ]
+    # Every returned fixture is evaluated, then the qualifying picks are ranked
+    # against each other. The per-fixture blocks above stay in their own order;
+    # the ranking is the cross-fixture answer.
+    ranking = _global_ranking_for(sport, results)
+    diagnostics["ranking"] = ranking
+    ranking_text = _global_ranking_text(ranking)
+    if ranking_text:
+        text = f"{text}\n\n---\n\n{ranking_text}"
+    text = f"{text}\n\n---\n\n{_prediction_totals_text(sport, diagnostics, len(results))}"
     return text
 
 
@@ -2441,10 +2683,14 @@ def handle_predict_op(params):
     sport = "basketball" if params.get("sport") == "basketball" else "football"
     date_str = params.get("date") or time_utils.local_today().isoformat()
     date_label = params.get("date_label", "today")
-    try:
-        quantity = max(1, int(params.get("quantity") or 1))
-    except (TypeError, ValueError):
-        quantity = 1
+    quantity = params.get("quantity")
+    if quantity == ALL_FIXTURES:
+        quantity = ALL_FIXTURES
+    else:
+        try:
+            quantity = max(1, int(quantity or 1))
+        except (TypeError, ValueError):
+            quantity = 1
     league_id = params.get("league_id")
     show_details = bool(params.get("details"))
     team_filter = params.get("team_filter")
@@ -2513,15 +2759,23 @@ def _fixtures_reply(params, sport):
             games, horizon_exhausted = get_upcoming_basketball_games(
                 league_id=league_id, quantity=quantity, max_days_ahead=days_ahead
             )
-            header_label = f"Next {quantity} Basketball Games" if quantity > 1 else "Next Basketball Game"
+            header_label = (
+                "Upcoming Basketball Games"
+                if quantity == ALL_FIXTURES
+                else (f"Next {quantity} Basketball Games" if quantity > 1 else "Next Basketball Game")
+            )
         else:
-            games = get_tracked_basketball_games_for_date(date_str, league_id=league_id)[:quantity]
+            games = get_tracked_basketball_games_for_date(date_str, league_id=league_id)
+            if quantity != ALL_FIXTURES:
+                games = games[:quantity]
             horizon_exhausted = False
             header_label = f"Basketball Games for {date_label} ({date_str})"
 
         if not games and not is_next:
             discovery = _discover_for_listing("basketball", date_str, league_id)
-            games = get_tracked_basketball_games_for_date(date_str, league_id=league_id)[:quantity]
+            games = get_tracked_basketball_games_for_date(date_str, league_id=league_id)
+            if quantity != ALL_FIXTURES:
+                games = games[:quantity]
             if not games:
                 title_lg = " NBA" if not league_name else f" {league_name.upper()}"
                 return (
@@ -2561,15 +2815,23 @@ def _fixtures_reply(params, sport):
             fixtures, horizon_exhausted = get_upcoming_fixtures(
                 league_id=league_id, quantity=quantity, max_days_ahead=days_ahead
             )
-            header_label = f"Next {quantity} Football Fixtures" if quantity > 1 else "Next Football Fixture"
+            header_label = (
+                "Upcoming Football Fixtures"
+                if quantity == ALL_FIXTURES
+                else (f"Next {quantity} Football Fixtures" if quantity > 1 else "Next Football Fixture")
+            )
         else:
-            fixtures = get_tracked_fixtures_for_date(date_str, league_id=league_id)[:quantity]
+            fixtures = get_tracked_fixtures_for_date(date_str, league_id=league_id)
+            if quantity != ALL_FIXTURES:
+                fixtures = fixtures[:quantity]
             horizon_exhausted = False
             header_label = f"Football Fixtures for {date_label} ({date_str})"
 
         if not fixtures and not is_next:
             discovery = _discover_for_listing("football", date_str, league_id)
-            fixtures = get_tracked_fixtures_for_date(date_str, league_id=league_id)[:quantity]
+            fixtures = get_tracked_fixtures_for_date(date_str, league_id=league_id)
+            if quantity != ALL_FIXTURES:
+                fixtures = fixtures[:quantity]
             if not fixtures:
                 title_lg = f" {league_name.title()}" if league_name else " tracked"
                 return (
@@ -4347,7 +4609,14 @@ def process_telegram_update(
         update_id = update_id or envelope.get("telegram_update_id")
         chat_id = chat_id or envelope.get("chat_id")
         operation = operation or envelope.get("operation")
-        message_text = envelope.get("text") or envelope.get("raw_text") or message_text
+        envelope_text = envelope.get("text") or envelope.get("raw_text")
+        if envelope_text:
+            message_text = envelope_text
+        elif operation:
+            # A structured dispatch may name the operation with no free text.
+            # Parsing the raw JSON would leak envelope field names into the
+            # request; the operation name is the whole intent it carries.
+            message_text = ""
         if isinstance(envelope.get("parameters"), dict):
             parameters = parameters or envelope.get("parameters")
 

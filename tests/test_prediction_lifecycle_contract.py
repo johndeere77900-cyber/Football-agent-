@@ -107,14 +107,20 @@ def test_snapshot_for_the_same_kickoff_is_attached(monkeypatch):
 
 
 def test_a_snapshot_older_than_the_configured_horizon_is_stale():
-    snapshot = {"prediction_timestamp": "2026-12-01T10:24:07+00:00"}
+    # The display horizon is 24 hours: a prediction from the previous afternoon
+    # is still current, but a multi-day-old snapshot (the Venezia-Sassuolo
+    # incident, snapshot 103) is not.
+    snapshot = {"prediction_timestamp": "2026-12-06T01:24:07+00:00"}
     fresh = telegram_bot._snapshot_freshness(snapshot, NOW)
     assert fresh["state"] == "FRESH"
 
-    snapshot = {"prediction_timestamp": "2026-11-01T10:24:07+00:00"}
-    stale = telegram_bot._snapshot_freshness(snapshot, NOW)
-    assert stale["state"] == "STALE_SNAPSHOT"
+    for old_timestamp in ("2026-12-05T12:24:07+00:00", "2026-12-01T10:26:21+00:00"):
+        stale = telegram_bot._snapshot_freshness(
+            {"prediction_timestamp": old_timestamp}, NOW
+        )
+        assert stale["state"] == "STALE_SNAPSHOT"
     assert stale["max_age_hours"] == pytest.approx(config.PREMATCH_SNAPSHOT_MAX_AGE_HOURS)
+    assert config.PREMATCH_SNAPSHOT_MAX_AGE_HOURS == pytest.approx(24.0)
 
 
 def test_an_empty_selection_is_reported_as_missing_not_as_an_abstention():

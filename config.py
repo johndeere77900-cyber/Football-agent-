@@ -179,7 +179,19 @@ PREDICTION_TIMEZONE = os.environ.get("PREDICTION_TIMEZONE", "Africa/Lagos")
 #    deliberately wider than one matchweek: it flags predictions built before the
 #    current week's information, not every prediction older than a few hours.
 PREMATCH_SNAPSHOT_MAX_AGE_HOURS = float(
-    os.environ.get("PREMATCH_SNAPSHOT_MAX_AGE_HOURS", "168")
+    os.environ.get("PREMATCH_SNAPSHOT_MAX_AGE_HOURS", "24")
+)
+
+# A stored snapshot is immutable history, but a fixture still ahead of kickoff
+# may legitimately receive a newer prediction when enough time has passed for
+# the inputs to change. The refresh generation is a deterministic bucket of this
+# interval: every request in the same bucket reuses the same snapshot, and the
+# next bucket creates exactly one new immutable snapshot. Discovery and
+# pre-match run every 20 minutes, so a 6-hour generation keeps acquisition cost
+# bounded (at most four refreshed cycles for a fixture a day out) while never
+# presenting evidence older than the 24-hour display horizon as current.
+PREMATCH_REFRESH_INTERVAL_HOURS = float(
+    os.environ.get("PREMATCH_REFRESH_INTERVAL_HOURS", "6")
 )
 
 # --- Storage ------------------------------------------------------------

@@ -461,12 +461,22 @@ def discover(
     max_attempts: int = 2,
     sleep_fn: Optional[Callable[[float], None]] = None,
     respect_isolation: bool = True,
+    dates: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Query every eligible provider for one day and merge what they return."""
+    """Query every eligible provider and merge what they return.
+
+    ``dates`` is the provider scoreboard partitions to request. A local Lagos
+    day spans two UTC dates, and ESPN labels its soccer/NBA scoreboards by the
+    US local day, so callers pass every needed partition and filter the merged
+    result against the local-day interval. The single-date default preserves the
+    old behaviour for callers that already scoped one day.
+    """
     if sport not in ("football", "basketball"):
         raise ValueError("sport must be 'football' or 'basketball'")
     competitions = list(league_ids or (FOOTBALL_COMPETITIONS if sport == "football" else BASKETBALL_COMPETITIONS))
     adapters = adapters or default_adapters(sport)
+    day_list = [str(day)[:10] for day in (dates or [date_str])]
+    day_list = list(dict.fromkeys(day_list))
     attempts: List[Dict[str, Any]] = []
     annotated: List[Tuple[str, str, Dict[str, Any]]] = []
     errors: List[str] = []
@@ -506,45 +516,71 @@ def discover(
         kwargs: Dict[str, Any] = {"max_attempts": max(1, max_attempts)}
         if sleep_fn is not None:
             kwargs["sleep_fn"] = sleep_fn
-        try:
-            fixtures, meta = provider_health.call_with_retry(
-                provider, lambda loader=loader: _invoke_loader(loader, date_str, competitions), **kwargs
-            )
-        except Exception as exc:  # noqa: BLE001 - failure is data, not a crash
-            category = provider_health.classify_exception(exc)
+        batches: List[Tuple[str, List[Dict[str, Any]], str, Any]] = []
+        per_date: Dict[str, int] = {}
+        failure: Optional[Exception] = None
+        for day in day_list:
+            try:
+                fixtures, meta = provider_health.call_with_retry(
+                    provider, lambda day=day, loader=loader: _invoke_loader(loader, day, competitions), **kwargs
+                )
+            except Exception as exc:  # noqa: BLE001 - failure is data, not a crash
+                failure = failure or exc
+                errors.append(
+                    f"{provider} [{day}]: {provider_health.classify_exception(exc)}: "
+                    f"{provider_health.redact(exc, 200)}"
+                )
+                continue
+            retrieved_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            batch = list(fixtures or [])
+            per_date[day] = len(batch)
+            batches.append((day, batch, retrieved_at, meta))
+        if not batches:
+            category = provider_health.classify_exception(failure) if failure else "empty"
             attempts.append(
                 {
                     "provider": provider,
-                    "outcome": "failure",
-                    "failure_category": category,
-                    "error": provider_health.redact(exc),
+                    "outcome": "failure" if failure else "empty",
+                    "failure_category": category if failure else None,
+                    "error": provider_health.redact(failure) if failure else None,
+                    "dates": per_date,
                     "retrieved_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
                     "duration_ms": round((_dt.datetime.now(_dt.timezone.utc) - started).total_seconds() * 1000, 1),
                 }
             )
-            errors.append(f"{provider}: {category}: {provider_health.redact(exc, 200)}")
             continue
 
-        retrieved_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
-        fixtures = list(fixtures or [])
-        provider_counts[provider] = len(fixtures)
+        seen_native: set = set()
+        total = 0
+        for day, batch, retrieved_at, _meta in batches:
+            for fixture in batch:
+                league_id = (fixture.get("league") or {}).get("id")
+                if league_id not in competitions:
+                    continue
+                fixture_provider = _provider_of(fixture, provider)
+                native = _native_id_of(fixture, sport)
+                native_key = (fixture_provider, str(native))
+                if native is not None and native_key in seen_native:
+                    continue
+                if native is not None:
+                    seen_native.add(native_key)
+                total += 1
+                annotated.append(
+                    (fixture_provider, retrieved_at, _annotate(fixture, sport, fixture_provider, retrieved_at))
+                )
+        provider_counts[provider] = total
         attempts.append(
             {
                 "provider": provider,
-                "outcome": "success" if fixtures else "empty",
-                "count": len(fixtures),
-                "retrieved_at": retrieved_at,
+                "outcome": "success" if total else "empty",
+                "count": total,
+                "dates": per_date,
+                "retrieved_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
                 "duration_ms": round((_dt.datetime.now(_dt.timezone.utc) - started).total_seconds() * 1000, 1),
-                "attempts": meta.get("attempts"),
-                "empty_is_not_proof": not fixtures,
+                "attempts": (batches[0][3] or {}).get("attempts") if batches else None,
+                "empty_is_not_proof": not total,
             }
         )
-        for fixture in fixtures:
-            league_id = (fixture.get("league") or {}).get("id")
-            if league_id not in competitions:
-                continue
-            provider = _provider_of(fixture, provider)
-            annotated.append((provider, retrieved_at, _annotate(fixture, sport, provider, retrieved_at)))
 
     clustered = cluster_fixtures(sport, annotated)
     fixtures = clustered["fixtures"]

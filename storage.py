@@ -7566,6 +7566,25 @@ def _snapshot_id_by_key(conn, db_type, key):
     return row[0] if row else None
 
 
+def prediction_snapshot_id_for_key(key):
+    """Existing immutable snapshot id for an idempotency key, or ``None``.
+
+    Used by the lifecycle refresh path to tell two states apart that both carry
+    the same stored cycle key: "this generation was already persisted" (reuse
+    it) and "the claim survived but its snapshot did not" (recover it).
+    """
+    if not isinstance(key, str) or not key.strip():
+        return None
+    import lifecycle_storage
+
+    lifecycle_storage.ensure_schema()
+    conn, db_type = _connect()
+    try:
+        return _snapshot_id_by_key(conn, db_type, key)
+    finally:
+        conn.close()
+
+
 def save_prediction_snapshot_cycle(params):
     """
     Persist one immutable prediction cycle.

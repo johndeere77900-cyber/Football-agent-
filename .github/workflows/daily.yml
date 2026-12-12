@@ -20,6 +20,9 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  PREDICTION_TIMEZONE: Africa/Lagos
+
 jobs:
   predict:
     runs-on: ubuntu-latest
