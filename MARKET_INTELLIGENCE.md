@@ -104,6 +104,43 @@ Expected value is kept separate and is reported only when
 `market_analysis` carries `odds_status = AVAILABLE` (fresh, correctly
 timestamped odds). Probability alone is never presented as value.
 
+### 3.1 Global ranking across every eligible fixture
+
+Per-fixture selection answers "which market for this match".
+`rank_selections()` (and `global_pick_ranking()` for callers that hold raw
+fixtures) answers "which picks are strongest across the whole request".
+
+* Input is the selector result the pipeline already produced for **every**
+  eligible fixture: `select_best_market()` output, or the persisted
+  `market_selection` read back from a snapshot. Within a fixture, one strongest
+  market is chosen exactly as before; the ranking compares those winners.
+* Only `SELECTED` results graded `MODERATE` or `HIGH` are ranked. The gate is
+  not widened here: `MIN_SAMPLES`, `MARKET_ELIGIBLE_GRADES` and
+  `MARKET_MIN_SELECTION_PROBABILITY` are the same values used per fixture.
+* Order (`RANKING_CRITERIA`, highest first):
+  1. evidence grade tier — `HIGH` before `MODERATE`;
+  2. `lift_wilson_low` — lower 95% bound of accuracy minus the selection's own
+     base rate;
+  3. `accuracy_ci95` lower bound;
+  4. settled samples, capped at 1000;
+  5. model probability — **last tie-break only**.
+  A pick can never win on a high probability alone. An easy market (Under 5.5)
+  loses to a smaller edge on a harder market because lift, not hit rate, is
+  ranked.
+* Duplicates are removed: the same `fixture/market/selection/line` twice, and
+  two selections of one market for one fixture. The stronger record is kept.
+* A limit is honoured and reported. `limit=None` (an unrestricted `ALL`
+  request) returns every qualifying pick. When a limit truncates the list the
+  result carries `truncated: true`, `total_ranked` and `returned`, so a short
+  list can never be presented as the whole population.
+* Totals and reasons are explicit: fixtures considered, status counts
+  (`SELECTED`, `NO_STRONG_MARKET`, `INSUFFICIENT_DATA`, `METADATA_MISSING`,
+  `EVIDENCE_ERROR`), and the rejection reason counts copied from each fixture
+  decision.
+* Football and basketball keep their own sport label and are ranked together
+  only inside the request that asked for both; the bot still answers each sport
+  with its own ranking block.
+
 ## 4. Persistence
 
 New prediction snapshots store the selector result inside the existing
@@ -148,6 +185,41 @@ same 29 fixtures, selector recommended **0**.
 The correct conclusion is that the current evidence base cannot support a
 recommendation. The selector abstains rather than promoting a market.
 
+### 5.1 Evidence gap, 2026-12-12
+
+`market_intelligence.report()` now also returns a `data_integrity` block so a
+gap report is measured, not assumed:
+
+| Field | Meaning |
+|---|---|
+| `ledger_rows` | Every row in `prediction_grading_ledger`. |
+| `ledger_rows_without_snapshot` | Rows whose `snapshot_id` has no snapshot. |
+| `settled_rows_loaded` | WON/LOST rows the evidence query could use. |
+| `settled_rows_without_usable_outcome` | Loaded rows with no usable goals, so no market can be settles from them. |
+| `duplicate_settled_rows_collapsed` | Repeated snapshots of the same fixture and context. |
+
+The ledger has **no foreign key** to `prediction_snapshots`; the evidence query
+is an inner join, so an orphaned row can never inflate a sample. The counter
+exists to show whether orphans exist instead of assuming none do.
+
+What was actually run on 2026-12-12: the read-only report against a freshly
+initialised, empty SQLite store (schema from `storage.init_db()` and
+`lifecycle_storage.ensure_schema()`). Result: 0 settled rows, 0 ledger rows,
+0 orphans, and every graded market `INSUFFICIENT_DATA` with 0 segments. This
+proves the audit path and its honest empty answer; it is **not** a measurement
+of production evidence.
+
+Production numbers stay as reported in §5 (68 settled rows on 2026-12-03) until
+the report is run with `NEON_DATABASE_URL`. That variable is not available in
+this workspace, so no current production gap table can be produced here. The
+gap is a credential/approval blocker, not a code gap.
+
+Sufficient evidence today: **none**. `MIN_SAMPLES = 30` is not met by any
+selection in the last measured snapshot, so the global ranking correctly
+returns `NO_QUALIFYING_SELECTION`. Additional public history does not fix this:
+only the bot's own settled predictions lower the gap, so acquisition of
+historical *fixture* data is not a substitute for graded prediction evidence.
+
 ## 6. Telegram
 
 Default reply:
@@ -176,6 +248,20 @@ The detailed contract reply keeps the legacy probability-margin confidence line
 and adds the evidence-based block (market, selection, probability, historical
 confidence, accuracy, CI, base rate, lift, calibration error, scope, cutoff,
 selector version, value status).
+
+Every multi-fixture reply ends with a cross-fixture ranking block:
+
+```
+🏆 Strongest qualifying selections across 12 fixtures:
+1. Team A vs Team B — 1X2 — Match Result: Team A Win (HIGH evidence, 65.0% on 40, lift lower bound +9.6%)
+2. Team C vs Team D — Both Teams to Score: Yes (MODERATE evidence, 58.0% on 55, lift lower bound +3.4%)
+Ranked 2 of 2 qualifying selections from 12 evaluated fixture decisions.
+```
+
+When nothing qualifies, the same block states that none of the evaluated
+fixtures cleared the gate and lists the rejection reasons. The totals block also
+reports the ranking population, ranked/returned counts, duplicate records
+removed and any truncation, so a shortened list is never silent.
 
 ## 7. Reproduction
 

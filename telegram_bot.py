@@ -1386,6 +1386,19 @@ def _prediction_totals_text(sport, diagnostics, returned):
     ]
     if prematch.get("refresh_reused"):
         lines.append(f"• Reused current refresh cycle: {prematch['refresh_reused']}")
+    ranking = diagnostics.get("ranking") or {}
+    if isinstance(ranking, dict) and ranking:
+        lines.append(f"• Fixtures in ranking population: {ranking.get('fixtures_considered', 0)}")
+        lines.append(
+            f"• Qualifying selections ranked: {ranking.get('total_ranked', 0)}"
+            f" (returned {ranking.get('returned', 0)})"
+        )
+        duplicates = ranking.get("duplicates_removed") or {}
+        removed = sum(int(value or 0) for value in duplicates.values())
+        if removed:
+            lines.append(f"• Duplicate selections removed: {removed}")
+        if ranking.get("truncated"):
+            lines.append("• Ranking truncated by the requested limit")
     return "\n".join(lines)
 
 
@@ -2526,6 +2539,66 @@ def get_suggested_action_buttons(operation):
 # OPERATION HANDLERS
 # ============================================================================
 
+def _global_ranking_for(sport, results):
+    """Rank the qualifying pick of every fixture in the population."""
+    import market_intelligence
+
+    decisions = []
+    for item in results:
+        prediction = item.get("prediction") or {}
+        selection = _market_selection_for(prediction, {})
+        decision = dict(selection) if isinstance(selection, dict) else {}
+        decision.setdefault("sport", sport)
+        for field in ("fixture_id", "home_team", "away_team", "kickoff_at", "league_name"):
+            if decision.get(field) is None and prediction.get(field) is not None:
+                decision[field] = prediction.get(field)
+        decisions.append(decision)
+    return market_intelligence.rank_selections(
+        decisions,
+        population={"fixtures": len(results), "sport": sport},
+    )
+
+
+def _global_ranking_text(ranking):
+    """The cross-fixture ranking, or an explicit statement that none exists."""
+    if not isinstance(ranking, dict):
+        return ""
+    ranked = ranking.get("ranked") or []
+    if not ranked:
+        rejected = ranking.get("rejected") or {}
+        detail = ", ".join(f"{key}: {value}" for key, value in sorted(rejected.items()))
+        return (
+            f"🏆 *Strongest qualifying selections:* none of the {ranking.get('fixtures_considered', 0)} "
+            f"evaluated fixtures produced a selection that cleared the evidence gate"
+            + (f" ({detail})." if detail else ".")
+        )
+    lines = [
+        f"🏆 *Strongest qualifying selections across {ranking.get('fixtures_considered', 0)} fixtures:*"
+    ]
+    for pick in ranked:
+        teams = f"{pick.get('home_team') or 'Home'} vs {pick.get('away_team') or 'Away'}"
+        accuracy = pick.get("accuracy")
+        touched = f"{accuracy:.1%} on {pick.get('samples') or 0}" if accuracy is not None else "no measured rate"
+        lines.append(
+            f"{pick['rank']}. {teams} — {pick.get('market_label') or pick.get('market')}: "
+            f"{pick.get('selection_label') or pick.get('selection')} "
+            f"({pick.get('confidence')} evidence, {touched}, "
+            f"lift lower bound {(pick.get('lift_wilson_low') or 0.0):+.1%})"
+        )
+    duplicates = ranking.get("duplicates_removed") or {}
+    removed = sum(int(value or 0) for value in duplicates.values())
+    tail = (
+        f"Ranked {ranking.get('returned', 0)} of {ranking.get('total_ranked', 0)} qualifying selections "
+        f"from {ranking.get('selectable_decisions', 0)} evaluated fixture decisions"
+    )
+    if removed:
+        tail += f"; {removed} duplicate record(s) removed"
+    if ranking.get("truncated"):
+        tail += "; the requested limit truncated the list"
+    lines.append(tail + ".")
+    return "\n".join(lines)
+
+
 def _predict_reply(sport, date_str, date_label, quantity, league_id, show_details, team_filter=None):
     """One sport's prediction reply, assembled only from the lifecycle pipeline."""
     try:
@@ -2593,6 +2666,14 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
         else "METADATA_MISSING"
         for item in results
     ]
+    # Every returned fixture is evaluated, then the qualifying picks are ranked
+    # against each other. The per-fixture blocks above stay in their own order;
+    # the ranking is the cross-fixture answer.
+    ranking = _global_ranking_for(sport, results)
+    diagnostics["ranking"] = ranking
+    ranking_text = _global_ranking_text(ranking)
+    if ranking_text:
+        text = f"{text}\n\n---\n\n{ranking_text}"
     text = f"{text}\n\n---\n\n{_prediction_totals_text(sport, diagnostics, len(results))}"
     return text
 
