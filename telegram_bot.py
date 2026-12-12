@@ -4528,7 +4528,14 @@ def process_telegram_update(
         update_id = update_id or envelope.get("telegram_update_id")
         chat_id = chat_id or envelope.get("chat_id")
         operation = operation or envelope.get("operation")
-        message_text = envelope.get("text") or envelope.get("raw_text") or message_text
+        envelope_text = envelope.get("text") or envelope.get("raw_text")
+        if envelope_text:
+            message_text = envelope_text
+        elif operation:
+            # A structured dispatch may name the operation with no free text.
+            # Parsing the raw JSON would leak envelope field names into the
+            # request; the operation name is the whole intent it carries.
+            message_text = ""
         if isinstance(envelope.get("parameters"), dict):
             parameters = parameters or envelope.get("parameters")
 

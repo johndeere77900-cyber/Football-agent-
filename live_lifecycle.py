@@ -1425,17 +1425,49 @@ def _persist_cycle_key(row: Dict[str, Any], key: str) -> Dict[str, Any]:
     return lstore.update_lifecycle(row["lifecycle_id"], prediction_cycle_key=key) or row
 
 
+def _cycle_snapshot_persisted(key: str) -> bool:
+    """True when the immutable snapshot for this exact generation exists."""
+    import storage
+
+    try:
+        return storage.prediction_snapshot_id_for_key(key) is not None
+    except Exception:
+        # An unreadable snapshot table must not manufacture ownership: the
+        # idempotent insert below is still safe, so proceeding is the honest
+        # recovery path rather than pretending the generation is complete.
+        return False
+
+
 def _claim_cycle(row: Dict[str, Any], key: str) -> Tuple[Dict[str, Any], bool]:
     """Claim this refresh generation atomically before the snapshot side effect.
 
-    Returns the freshest row and whether this worker owns the generation. The
-    loser of an overlapping cycle re-reads the claimed key and does no work.
+    Returns the freshest row and whether this worker must produce the snapshot.
+
+    * The database update is the only source of ownership: exactly one worker
+      changes the stored cycle key, and only that worker's ``rowcount`` is 1.
+    * The loser of an overlapping cycle re-reads the row. If the snapshot for
+      the generation is already persisted it does no work and reuses it.
+    * A stored cycle key without its snapshot means the previous owner stopped
+      between the claim and the insert. That is a crash retry, not a second
+      owner, so this worker continues to the idempotent insert instead of
+      leaving the generation permanently unrecovered.
+    * The insert itself is serialised on the idempotency key, so two workers
+      that both continue can still persist at most one snapshot.
     """
     if row.get("prediction_cycle_key") == key:
-        return row, True
-    lstore.claim_prediction_cycle(row["lifecycle_id"], key, expected_stage=row.get("stage"))
+        return row, not _cycle_snapshot_persisted(key)
+    won = bool(
+        lstore.claim_prediction_cycle(
+            row["lifecycle_id"], key, expected_stage=row.get("stage")
+        )
+    )
     fresh = lstore.get_lifecycle(row["lifecycle_id"]) or row
-    return fresh, fresh.get("prediction_cycle_key") == key
+    if won:
+        return fresh, True
+    if fresh.get("prediction_cycle_key") != key:
+        # Another worker claimed a different generation; it owns the snapshot.
+        return fresh, False
+    return fresh, not _cycle_snapshot_persisted(key)
 
 
 def _prematch_football(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -1853,6 +1885,7 @@ def prematch(
     page_size = max(PREMATCH_PAGE_SIZE, min(1000, budget or 1000))
     eligible: List[Dict[str, Any]] = []
     retry_deferred = exhausted = wrong_league = scanned = pages = refresh_reused = 0
+    refresh_recovered = 0
     offset = 0
     while budget is None or len(eligible) < budget:
         candidates = lstore.list_lifecycles(
@@ -1881,9 +1914,13 @@ def prematch(
                 continue
             # A snapshot saved in the current refresh generation is reused, not
             # regenerated on every request or every 20-minute autonomous cycle.
+            # A stored cycle key whose snapshot is missing is a crashed refresh:
+            # it stays eligible so the generation can still be recovered.
             if row.get("stage") == PREMATCH_REFRESH_STAGE and not _refresh_due(row, now):
-                refresh_reused += 1
-                continue
+                if _cycle_snapshot_persisted(_prematch_cycle_key(row, now)):
+                    refresh_reused += 1
+                    continue
+                refresh_recovered += 1
             eligible.append(row)
             if budget is not None and len(eligible) >= budget:
                 batch_full = True
@@ -1953,6 +1990,7 @@ def prematch(
         "retry_deferred": retry_deferred,
         "retry_exhausted": exhausted,
         "refresh_reused": refresh_reused,
+        "refresh_recovered": refresh_recovered,
         "wrong_league_skipped": wrong_league,
     }
 

@@ -27,6 +27,26 @@ def _iso(hours: float) -> str:
     return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)).isoformat()
 
 
+def _day_and_kickoff(hours_ahead: int = 2):
+    """A Lagos local day plus a future kickoff that stays inside that same day.
+
+    The previous helper added hours to *now*, so a test that ran after 23:00
+    local time placed its fixture on the next local day and the date-scoped
+    pre-match queue correctly excluded it. Pinning both values removes that
+    wall-clock dependency.
+    """
+    now = dt.datetime.now(dt.timezone.utc)
+    day = time_utils.local_today(now)
+    start, end = time_utils.local_date_bounds_utc(day.isoformat())
+    if now + dt.timedelta(hours=hours_ahead) >= end:
+        day = day + dt.timedelta(days=1)
+        start, end = time_utils.local_date_bounds_utc(day.isoformat())
+    kickoff = max(now + dt.timedelta(hours=hours_ahead), start + dt.timedelta(hours=1))
+    if kickoff >= end:
+        kickoff = start + dt.timedelta(hours=1)
+    return day.isoformat(), kickoff.isoformat()
+
+
 def _row(index: int, **overrides):
     record = {
         "lifecycle_id": f"football:espn_soccer:{9000 + index}",
@@ -222,23 +242,292 @@ def test_cycle_claim_is_atomic_and_reusable(monkeypatch):
 
 
 def test_prematch_refreshes_only_after_the_generation_moves(monkeypatch):
-    row = _row(2, stage="PREMATCH_SNAPSHOT_SAVED", prediction_cycle_key="stale-key")
+    day, kickoff = _day_and_kickoff()
+    row = _row(
+        2,
+        stage="PREMATCH_SNAPSHOT_SAVED",
+        prediction_cycle_key="stale-key",
+        kickoff_at=kickoff,
+    )
     processed = []
 
     def fake_prematch(candidate):
         processed.append(candidate["lifecycle_id"])
         key = live_lifecycle._prematch_cycle_key(candidate)
+        snapshot_id = storage.save_prediction_snapshot(
+            fixture_id=int(candidate["provider_fixture_id"]),
+            sport="football",
+            kickoff_at=candidate["kickoff_at"],
+            home_team="Home",
+            away_team="Away",
+            markets={"match_result": {"home_win": 0.5, "draw": 0.3, "away_win": 0.2}},
+            idempotency_key=key,
+            lifecycle_id=candidate["lifecycle_id"],
+            model_inputs={"features": {"elo_diff": 1.0}},
+        )
         lstore.update_lifecycle(candidate["lifecycle_id"], prediction_cycle_key=key)
-        return {**candidate, "prediction_cycle_key": key, "snapshot_id": 2}
+        return {**candidate, "prediction_cycle_key": key, "snapshot_id": snapshot_id}
 
     monkeypatch.setattr(live_lifecycle, "_prematch_football", fake_prematch)
-    first = live_lifecycle.prematch(limit=None, sport="football", date_str=time_utils.local_today().isoformat())
+    first = live_lifecycle.prematch(limit=None, sport="football", date_str=day)
     assert first["snapshots_saved"] == 1
 
-    second = live_lifecycle.prematch(limit=None, sport="football", date_str=time_utils.local_today().isoformat())
+    second = live_lifecycle.prematch(limit=None, sport="football", date_str=day)
     assert second["snapshots_saved"] == 0
     assert second["refresh_reused"] == 1
     assert processed == [row["lifecycle_id"]]
+
+
+def test_claim_without_a_snapshot_is_recovered_in_the_same_generation(monkeypatch):
+    """A crash between the claim and the insert must not lose the generation."""
+    day, kickoff = _day_and_kickoff()
+    row = _row(8, stage="PREMATCH_SNAPSHOT_SAVED", kickoff_at=kickoff)
+    key = live_lifecycle._prematch_cycle_key(row)
+    # Worker A claimed this generation and died before the snapshot insert.
+    lstore.update_lifecycle(row["lifecycle_id"], prediction_cycle_key=key)
+    assert storage.prediction_snapshot_id_for_key(key) is None
+
+    def fake_prematch(candidate):
+        snapshot_id = storage.save_prediction_snapshot(
+            fixture_id=int(candidate["provider_fixture_id"]),
+            sport="football",
+            kickoff_at=candidate["kickoff_at"],
+            home_team="Home",
+            away_team="Away",
+            markets={"match_result": {"home_win": 0.5, "draw": 0.3, "away_win": 0.2}},
+            idempotency_key=key,
+            lifecycle_id=candidate["lifecycle_id"],
+            model_inputs={"features": {"elo_diff": 1.0}},
+        )
+        return {**candidate, "snapshot_id": snapshot_id}
+
+    monkeypatch.setattr(live_lifecycle, "_prematch_football", fake_prematch)
+    recovered = live_lifecycle.prematch(limit=None, sport="football", date_str=day)
+    assert recovered["refresh_recovered"] == 1
+    assert recovered["snapshots_saved"] == 1
+    assert storage.prediction_snapshot_id_for_key(key) is not None
+
+    # The next request in the same generation reuses the recovered snapshot.
+    reused = live_lifecycle.prematch(limit=None, sport="football", date_str=day)
+    assert reused["snapshots_saved"] == 0
+    assert reused["refresh_reused"] == 1
+    assert reused["refresh_recovered"] == 0
+
+
+def test_lifecycle_pagination_reads_every_page(monkeypatch):
+    """An ALL request must not stop at the first page of tracked rows.
+
+    The unbounded read asks SQL for 1 000-row pages, so the boundary is crossed
+    with 1 001 real rows: the first page alone would silently hide the last one.
+    """
+    day, kickoff = _day_and_kickoff()
+    rows = [_row(1000 + index, kickoff_at=kickoff) for index in range(1001)]
+    expected = {row["lifecycle_id"] for row in rows}
+    offsets = []
+    original = lstore.list_lifecycles
+
+    def counting_list_lifecycles(*args, **kwargs):
+        offsets.append(kwargs.get("offset", 0))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lstore, "list_lifecycles", counting_list_lifecycles)
+    tracked = live_lifecycle.list_tracked("football", date_str=day, limit=None)
+    assert {row["lifecycle_id"] for row in tracked} == expected
+    assert len(tracked) == 1001
+    assert len(offsets) >= 2, offsets
+
+
+def test_changed_kickoff_snapshot_is_not_attached(monkeypatch):
+    """A rescheduled fixture instance never borrows the old kickoff's snapshot."""
+    row = _row(30, kickoff_at="2026-12-20T18:00:00+00:00")
+    monkeypatch.setattr(
+        storage,
+        "get_prediction_snapshots",
+        lambda **kwargs: [
+            {
+                "id": 5,
+                "fixture_id": int(row["provider_fixture_id"]),
+                "prediction_context": "PRE_MATCH",
+                "kickoff_at": "2026-12-19T18:00:00+00:00",
+                "prediction_timestamp": _iso(-1),
+                "markets": {},
+            }
+        ],
+    )
+    assert telegram_bot._lifecycle_snapshot(row) is None
+
+
+def test_structured_envelope_without_text_keeps_all_fixtures(monkeypatch):
+    """A gateway envelope with an operation and no text is still an ALL request."""
+    captured = {}
+
+    def fake_predict(params):
+        captured.update(params)
+        return "ok"
+
+    monkeypatch.setattr(telegram_bot, "handle_predict_op", fake_predict)
+    monkeypatch.setattr(telegram_bot, "CHAT_ID", None)
+    monkeypatch.setattr(telegram_bot.storage, "save_operation_request", lambda **kwargs: None)
+    monkeypatch.setattr(telegram_bot, "append_memory", lambda *args, **kwargs: None)
+    envelope = json.dumps(
+        {"version": "1.0", "request_id": "req_env_all", "operation": "predict"}
+    )
+    result = telegram_bot.process_telegram_update(envelope)
+    assert result == "ok"
+    assert captured["quantity"] == telegram_bot.ALL_FIXTURES
+    assert captured["sport"] == "football"
+    # The envelope JSON itself is never treated as the user's message.
+    assert "{" not in str(captured.get("raw_text") or "")
+
+
+# ---------------------------------------------------------------------------
+# E. PostgreSQL claim and snapshot concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_two_postgres_workers_cannot_both_claim_one_generation(disposable_postgres):
+    """Two real connections: exactly one of them changes the stored cycle key."""
+    import threading
+
+    row = _row(40, stage="PREMATCH_SNAPSHOT_SAVED", prediction_cycle_key="previous-gen")
+    key = live_lifecycle._prematch_cycle_key(row)
+    results = []
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        try:
+            barrier.wait(timeout=10)
+            results.append(lstore.claim_prediction_cycle(row["lifecycle_id"], key))
+        except Exception as exc:  # noqa: BLE001 - reported by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert errors == []
+    assert sorted(results) == [False, True], results
+    assert lstore.get_lifecycle(row["lifecycle_id"])["prediction_cycle_key"] == key
+
+
+def test_two_postgres_workers_persist_one_snapshot_per_generation(disposable_postgres):
+    """Both workers may run, but the generation keeps exactly one snapshot."""
+    import threading
+
+    row = _row(41, stage="PREMATCH_SNAPSHOT_SAVED", prediction_cycle_key="previous-gen")
+    key = live_lifecycle._prematch_cycle_key(row)
+    snapshot_ids = []
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        try:
+            barrier.wait(timeout=10)
+            fresh = lstore.get_lifecycle(row["lifecycle_id"])
+            _fresh, owned = live_lifecycle._claim_cycle(fresh, key)
+            if not owned:
+                return
+            snapshot_ids.append(
+                storage.save_prediction_snapshot(
+                    fixture_id=int(row["provider_fixture_id"]),
+                    sport="football",
+                    kickoff_at=row["kickoff_at"],
+                    home_team="Home",
+                    away_team="Away",
+                    markets={"match_result": {"home_win": 0.5, "draw": 0.3, "away_win": 0.2}},
+                    idempotency_key=key,
+                    lifecycle_id=row["lifecycle_id"],
+                    model_inputs={"features": {"elo_diff": 1.0}},
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - reported by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert errors == []
+    assert snapshot_ids, "no worker persisted the generation"
+    assert len(set(snapshot_ids)) == 1, snapshot_ids
+    conn, backend = storage._connect()
+    try:
+        assert backend == "postgres"
+        count = conn.execute(
+            "SELECT count(*) FROM prediction_snapshots WHERE idempotency_key = %s", (key,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 1
+
+
+def test_postgres_claim_retry_after_a_crash_is_recoverable(disposable_postgres):
+    """The claim survives, the snapshot does not, and a retry still recovers."""
+    row = _row(42, stage="PREMATCH_SNAPSHOT_SAVED", prediction_cycle_key="previous-gen")
+    key = live_lifecycle._prematch_cycle_key(row)
+    assert lstore.claim_prediction_cycle(row["lifecycle_id"], key) is True
+    assert storage.prediction_snapshot_id_for_key(key) is None
+
+    fresh = lstore.get_lifecycle(row["lifecycle_id"])
+    _fresh, owned = live_lifecycle._claim_cycle(fresh, key)
+    assert owned is True, "a crash between claim and insert blocked recovery"
+    snapshot_id = storage.save_prediction_snapshot(
+        fixture_id=int(row["provider_fixture_id"]),
+        sport="football",
+        kickoff_at=row["kickoff_at"],
+        home_team="Home",
+        away_team="Away",
+        markets={},
+        idempotency_key=key,
+        lifecycle_id=row["lifecycle_id"],
+        model_inputs={"features": {}},
+    )
+    assert storage.prediction_snapshot_id_for_key(key) == snapshot_id
+
+    # Once persisted, the same generation is reused and never regenerated.
+    fresh = lstore.get_lifecycle(row["lifecycle_id"])
+    _fresh, owned_again = live_lifecycle._claim_cycle(fresh, key)
+    assert owned_again is False
+
+
+def test_postgres_new_generation_creates_one_more_immutable_snapshot(disposable_postgres):
+    row = _row(43, stage="PREMATCH_SNAPSHOT_SAVED", prediction_cycle_key="previous-gen")
+    older = live_lifecycle._snapshot_key(
+        "football", row["provider_fixture_id"], "PRE_MATCH", row["kickoff_at"], "g1"
+    )
+    newer = live_lifecycle._snapshot_key(
+        "football", row["provider_fixture_id"], "PRE_MATCH", row["kickoff_at"], "g2"
+    )
+    first = storage.save_prediction_snapshot(
+        fixture_id=int(row["provider_fixture_id"]),
+        sport="football",
+        kickoff_at=row["kickoff_at"],
+        home_team="Home",
+        away_team="Away",
+        markets={"match_result": {"home_win": 0.5, "draw": 0.3, "away_win": 0.2}},
+        idempotency_key=older,
+        lifecycle_id=row["lifecycle_id"],
+        model_inputs={"features": {"elo_diff": 1.0}},
+    )
+    second = storage.save_prediction_snapshot(
+        fixture_id=int(row["provider_fixture_id"]),
+        sport="football",
+        kickoff_at=row["kickoff_at"],
+        home_team="Home",
+        away_team="Away",
+        markets={"match_result": {"home_win": 0.6, "draw": 0.2, "away_win": 0.2}},
+        idempotency_key=newer,
+        lifecycle_id=row["lifecycle_id"],
+        model_inputs={"features": {"elo_diff": 2.0}},
+    )
+    assert first != second
+    assert storage.prediction_snapshot_id_for_key(older) == first
+    assert storage.prediction_snapshot_id_for_key(newer) == second
 
 
 def test_later_generation_creates_a_new_snapshot_row():

@@ -79,9 +79,9 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           pip install pytest
 
-      - name: Run PostgreSQL date-filter and calibration transaction tests
+      - name: Run PostgreSQL date-filter, calibration and refresh-claim tests
         env:
           TEST_POSTGRES_DSN: postgresql://football:football@127.0.0.1:5432/football_test
         run: |
           set -euo pipefail
-          python -m pytest tests/test_postgres_kickoff_filter.py tests/test_calibration_learning.py -v -p no:seleniumbase
+          python -m pytest tests/test_postgres_kickoff_filter.py tests/test_calibration_learning.py tests/test_complete_day_predictions_and_refresh.py -v -p no:seleniumbase

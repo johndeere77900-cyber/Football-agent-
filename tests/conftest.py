@@ -162,6 +162,68 @@ def reset_market_evidence_cache():
     market_intelligence.reset_evidence_cache()
 
 
+@pytest.fixture()
+def disposable_postgres(tmp_path, monkeypatch):
+    """A throwaway, fully initialised PostgreSQL database (never Neon).
+
+    A lifecycle claim can only be proven on PostgreSQL, where two connections
+    are two real sessions. Set ``TEST_POSTGRES_DSN`` (the CI postgres job does)
+    or let ``pgserver`` start a disposable local server. Production Neon is
+    never contacted.
+    """
+    import uuid
+    from pathlib import Path
+
+    import pytest as _pytest
+
+    import config
+    import lifecycle_storage as lstore
+
+    dsn_env = "TEST_POSTGRES_DSN"
+    admin_dsn = os.environ.get(dsn_env)
+    server = None
+    created_database = None
+    if admin_dsn:
+        import psycopg
+        from psycopg import conninfo
+
+        name = "lifecycle_" + uuid.uuid4().hex[:12]
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=15) as admin:
+            admin.execute(f'CREATE DATABASE "{name}"')
+        created_database = name
+        dsn = conninfo.make_conninfo(admin_dsn, dbname=name)
+    else:
+        pgserver = _pytest.importorskip(
+            "pgserver",
+            reason="set TEST_POSTGRES_DSN or install pgserver for disposable PostgreSQL coverage",
+        )
+        server = pgserver.get_server(str(tmp_path / "pgdata"), cleanup_mode="stop")
+        dsn = server.get_uri()
+
+    monkeypatch.setattr(config, "NEON_DATABASE_URL", dsn)
+    monkeypatch.setattr(config, "ENVIRONMENT", "development")
+    monkeypatch.setattr(config, "REQUIRE_NEON", False)
+    storage.init_db()
+    storage.init_basketball_db()
+    migration = Path(__file__).resolve().parent.parent / "migrations" / "phase2_lifecycle_postgres.sql"
+    import psycopg
+
+    with open(migration, "r", encoding="utf-8") as handle:
+        script = handle.read()
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute(script)
+    lstore.ensure_schema()
+    try:
+        yield dsn
+    finally:
+        if created_database:
+            with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=15) as admin:
+                admin.execute(f'DROP DATABASE IF EXISTS "{created_database}" WITH (FORCE)')
+        elif server is not None:
+            server.cleanup()
+
+
 @pytest.fixture(autouse=True)
 def isolate_test_db(tmp_path, monkeypatch):
     """
