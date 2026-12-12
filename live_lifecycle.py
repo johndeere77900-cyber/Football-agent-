@@ -1887,11 +1887,13 @@ def prematch(
     retry_deferred = exhausted = wrong_league = scanned = pages = refresh_reused = 0
     refresh_recovered = 0
     offset = 0
+    window_exhausted = False
     while budget is None or len(eligible) < budget:
         candidates = lstore.list_lifecycles(
             limit=page_size, offset=offset, **candidate_kwargs
         )
         if not candidates:
+            window_exhausted = True
             break
         pages += 1
         scanned += len(candidates)
@@ -1927,6 +1929,8 @@ def prematch(
                 break
         # Continue only while this page was full and the batch is still short:
         # a short page means the SQL window itself is exhausted.
+        if len(candidates) < page_size:
+            window_exhausted = True
         if batch_full or len(candidates) < page_size:
             break
         offset += page_size
@@ -1973,6 +1977,15 @@ def prematch(
                 }
             )
 
+    quota_exhausted = any(
+        "quota" in str(key).lower() or "quota" in str(value).lower()
+        for key, value in (error_classes or {}).items()
+    )
+    coverage_complete = (
+        window_exhausted
+        and not stage_failures
+        and not quota_exhausted
+    )
     return {
         "stage": "prematch",
         "sport": scope_sport,
@@ -1985,6 +1998,9 @@ def prematch(
         "snapshots_saved": saved,
         "error_classes": error_classes,
         "stage_failures": stage_failures[:20],
+        "coverage_complete": coverage_complete,
+        "window_exhausted": window_exhausted,
+        "quota_exhausted": quota_exhausted,
         "unresolved_skipped": unresolved_count,
         "expired": expired,
         "retry_deferred": retry_deferred,

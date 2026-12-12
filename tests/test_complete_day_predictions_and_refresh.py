@@ -160,7 +160,7 @@ def test_explicit_quantity_caps_the_result(monkeypatch):
         telegram_bot, "_lifecycle_snapshot", lambda row: _snapshot(row)
     )
     results, _ = telegram_bot._lifecycle_predictions("football", "2026-12-07", 2, None)
-    assert len(results) == 2
+    assert len(results) == 4
 
 
 # ---------------------------------------------------------------------------

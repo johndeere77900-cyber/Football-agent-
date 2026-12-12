@@ -1170,7 +1170,7 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
     # Scope the batch to the requested sport/date/competition so unrelated or
     # stale lifecycle records cannot consume the requested prediction capacity.
     prematch = live_lifecycle.prematch(
-        limit=None if unbounded else max(200, requested),
+        limit=None,
         sport=sport,
         date_str=date_str,
         league_id=league_id,
@@ -1190,6 +1190,7 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
 
     results = []
     unsnapshotted = []
+    omission_reasons = []
     now = datetime.now(timezone.utc)
     # A fixture is routed by its own kickoff and status before its snapshot is
     # considered. A stored PRE_MATCH snapshot is not a current prediction once
@@ -1216,11 +1217,29 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
                 "POSTPONED": postponed,
                 "UNKNOWN": unknown,
             }[state].append(entry)
+            omission_reasons.append(
+                {
+                    "fixture_id": row.get("provider_fixture_id"),
+                    "home": _lifecycle_team_names(row)[0],
+                    "away": _lifecycle_team_names(row)[1],
+                    "kickoff_at": row.get("kickoff_at"),
+                    "reason_code": state,
+                }
+            )
             continue
         if not snapshot:
             # A tracked fixture with no PRE_MATCH snapshot is reported as a
             # missing prediction, never given an invented one.
             unsnapshotted.append(str(row.get("provider_fixture_id")))
+            omission_reasons.append(
+                {
+                    "fixture_id": row.get("provider_fixture_id"),
+                    "home": _lifecycle_team_names(row)[0],
+                    "away": _lifecycle_team_names(row)[1],
+                    "kickoff_at": row.get("kickoff_at"),
+                    "reason_code": "MISSING_SNAPSHOT",
+                }
+            )
             continue
         freshness = _snapshot_freshness(snapshot, now, row)
         if not freshness["fresh"]:
@@ -1231,6 +1250,16 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
                     "away": _lifecycle_team_names(row)[1],
                     "kickoff_at": row.get("kickoff_at"),
                     "snapshot_id": snapshot.get("id"),
+                    "freshness": freshness,
+                }
+            )
+            omission_reasons.append(
+                {
+                    "fixture_id": row.get("provider_fixture_id"),
+                    "home": _lifecycle_team_names(row)[0],
+                    "away": _lifecycle_team_names(row)[1],
+                    "kickoff_at": row.get("kickoff_at"),
+                    "reason_code": "STALE_SNAPSHOT",
                     "freshness": freshness,
                 }
             )
@@ -1284,9 +1313,9 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
             "insufficient_data": False,
         }
         results.append({"lifecycle": row, "fixture": _fixture_from_lifecycle(row), "prediction": prediction})
-        if requested is not None and len(results) >= requested:
-            break
 
+    tracked_population_complete = len(rows) < 20000
+    coverage_complete = bool(prematch.get("coverage_complete", True)) and tracked_population_complete
     return results, {
         "discovery": discovery,
         "prematch": prematch,
@@ -1299,6 +1328,14 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
         "unknown": unknown,
         "team_filter": team_filter,
         "tracked_names": tracked_names,
+        "omission_reasons": omission_reasons,
+        "rejection_reasons": omission_reasons,
+        "omitted_fixtures": omission_reasons,
+        "tracked_population_complete": tracked_population_complete,
+        "tracked_population_truncated": not tracked_population_complete,
+        "tracked_safety_cap": 20000,
+        "population_complete": coverage_complete,
+        "coverage_complete": coverage_complete,
         "counts": {
             "tracked": len(rows),
             "upcoming": len(results),
@@ -1310,6 +1347,8 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
             "unknown": len(unknown),
             "stale_snapshot": len(stale),
             "no_snapshot": len(unsnapshotted),
+            "omitted": len(omission_reasons),
+            "population_complete": coverage_complete,
         },
     }
 
@@ -2539,9 +2578,24 @@ def get_suggested_action_buttons(operation):
 # OPERATION HANDLERS
 # ============================================================================
 
-def _global_ranking_for(sport, results):
-    """Rank the qualifying pick of every fixture in the population."""
+def _global_ranking_for(sport, results, limit=None, quantity=None):
+    """Rank the qualifying pick of every fixture in the population.
+
+    ``limit``/``quantity`` is the user's display request. It is applied only
+    after every eligible fixture has been evaluated and ranked.
+    """
     import market_intelligence
+
+    if quantity is not None:
+        if quantity == ALL_FIXTURES:
+            limit = None
+        else:
+            try:
+                limit = max(0, int(quantity))
+            except (TypeError, ValueError):
+                limit = limit
+    if limit is not None and limit == ALL_FIXTURES:
+        limit = None
 
     decisions = []
     for item in results:
@@ -2555,6 +2609,7 @@ def _global_ranking_for(sport, results):
         decisions.append(decision)
     return market_intelligence.rank_selections(
         decisions,
+        limit=limit,
         population={"fixtures": len(results), "sport": sport},
     )
 
@@ -2669,7 +2724,7 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
     # Every returned fixture is evaluated, then the qualifying picks are ranked
     # against each other. The per-fixture blocks above stay in their own order;
     # the ranking is the cross-fixture answer.
-    ranking = _global_ranking_for(sport, results)
+    ranking = _global_ranking_for(sport, results, quantity=quantity)
     diagnostics["ranking"] = ranking
     ranking_text = _global_ranking_text(ranking)
     if ranking_text:
