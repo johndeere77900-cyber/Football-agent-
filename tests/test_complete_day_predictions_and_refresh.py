@@ -727,3 +727,220 @@ def test_boltzmann_style_json_round_trip_of_all_quantity_is_explicit():
     params = telegram_bot.parse_operation_parameters("football", "Predict today football games")
     restored = json.loads(json.dumps(params))
     assert restored["quantity"] == "ALL"
+
+
+# ---------------------------------------------------------------------------
+# H. Fixture-level omission reasons
+# ---------------------------------------------------------------------------
+
+def _diagnostics_for(monkeypatch, rows, snapshot_lookup, prematch=None):
+    monkeypatch.setattr(live_lifecycle, "discover", lambda *a, **k: {})
+    monkeypatch.setattr(
+        live_lifecycle, "prematch", lambda *a, **k: prematch if prematch is not None else {}
+    )
+    monkeypatch.setattr(live_lifecycle, "diagnostics", lambda *a, **k: {})
+    monkeypatch.setattr(live_lifecycle, "list_tracked", lambda *a, **k: rows)
+    monkeypatch.setattr(telegram_bot, "_lifecycle_snapshot", snapshot_lookup)
+    return telegram_bot._lifecycle_predictions(
+        "football", "2026-12-07", telegram_bot.ALL_FIXTURES, None
+    )
+
+
+def _omission_for(diagnostics, reason_code):
+    matches = [
+        item
+        for item in diagnostics.get("omission_reasons") or []
+        if item.get("reason_code") == reason_code
+    ]
+    assert matches, diagnostics.get("omission_reasons")
+    return matches[0]
+
+
+def test_provider_failure_is_not_reduced_to_missing_snapshot(monkeypatch):
+    row = _row(20)
+    lstore.update_lifecycle(
+        row["lifecycle_id"],
+        error_class="provider_error",
+        error_state="timeout fetching prematch payload",
+    )
+    row = lstore.get_lifecycle(row["lifecycle_id"])
+    _results, diagnostics = _diagnostics_for(monkeypatch, [row], lambda candidate: None)
+
+    record = _omission_for(diagnostics, "PROVIDER_FAILURE")
+    assert "timeout fetching prematch payload" in record["detail"]
+    assert record["fixture_id"] == row["provider_fixture_id"]
+    assert record["lifecycle_id"] == row["lifecycle_id"]
+    assert record["home"] and record["away"]
+    assert record["eligible_for_prematch"] is True
+    assert record["evaluation_attempted"] is True
+
+
+def test_prematch_reason_is_preserved_for_a_fixture_without_a_snapshot(monkeypatch):
+    row = _row(21)
+    prematch = {
+        "eligible": 1,
+        "eligible_population_complete": True,
+        "prediction_coverage_complete": False,
+        "outcomes": [
+            {
+                "sport": "football",
+                "fixture_id": row["provider_fixture_id"],
+                "lifecycle_id": row["lifecycle_id"],
+                "reason_code": "QUOTA_EXHAUSTED",
+                "detail": "daily provider quota reached",
+                "eligible_for_prematch": True,
+                "evaluation_attempted": True,
+            }
+        ],
+    }
+    _results, diagnostics = _diagnostics_for(
+        monkeypatch, [row], lambda candidate: None, prematch=prematch
+    )
+    record = _omission_for(diagnostics, "QUOTA_EXHAUSTED")
+    assert "daily provider quota reached" in record["detail"]
+    assert diagnostics["coverage_complete"] is False
+
+
+def test_stale_snapshot_retains_its_own_reason(monkeypatch):
+    row = _row(22)
+    _results, diagnostics = _diagnostics_for(
+        monkeypatch, [row], lambda candidate: _snapshot(candidate, age_hours=48)
+    )
+    record = _omission_for(diagnostics, "STALE_SNAPSHOT")
+    assert "48.0" in record["detail"] or "48" in record["detail"]
+    assert record["evaluation_attempted"] is True
+
+
+def test_model_not_ready_and_retry_states_keep_their_reason(monkeypatch):
+    model_row = _row(23)
+    lstore.update_lifecycle(
+        model_row["lifecycle_id"], error_class="model_error", error_state="insufficient features"
+    )
+    model_row = lstore.get_lifecycle(model_row["lifecycle_id"])
+
+    exhausted_row = _row(24)
+    lstore.update_lifecycle(
+        exhausted_row["lifecycle_id"],
+        retry_count=live_lifecycle.MAX_PREMATCH_RETRIES,
+        error_class="provider_error",
+        error_state="provider timed out",
+    )
+    exhausted_row = lstore.get_lifecycle(exhausted_row["lifecycle_id"])
+
+    _results, diagnostics = _diagnostics_for(
+        monkeypatch, [model_row, exhausted_row], lambda candidate: None
+    )
+    assert _omission_for(diagnostics, "MODEL_NOT_READY")["fixture_id"] == model_row["provider_fixture_id"]
+    assert _omission_for(diagnostics, "RETRY_EXHAUSTED")["fixture_id"] == exhausted_row["provider_fixture_id"]
+
+
+def test_selector_abstentions_preserve_the_real_reason(monkeypatch):
+    row = _row(25)
+
+    def snapshot(candidate):
+        payload = _snapshot(candidate)
+        payload["market_selection"] = {
+            "status": "NO_STRONG_MARKET",
+            "confidence": "NO_STRONG_MARKET",
+            "reason": "no_market_meets_evidence_gate",
+        }
+        return payload
+
+    results, diagnostics = _diagnostics_for(monkeypatch, [row], snapshot)
+    assert len(results) == 1
+    abstention = diagnostics["selection_abstentions"][0]
+    assert abstention["reason_code"] == "NO_QUALIFYING_MARKET"
+    assert abstention["detail"] == "no_market_meets_evidence_gate"
+    assert diagnostics["counts"]["selector_abstained"] == 1
+
+
+def test_insufficient_evidence_abstention_is_reported(monkeypatch):
+    row = _row(26)
+    _results, diagnostics = _diagnostics_for(
+        monkeypatch, [row], lambda candidate: _snapshot(candidate)
+    )
+    abstention = diagnostics["selection_abstentions"][0]
+    assert abstention["reason_code"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_duplicate_rows_do_not_duplicate_omission_entries(monkeypatch):
+    row = _row(27)
+    lstore.update_lifecycle(row["lifecycle_id"], error_class="provider_error", error_state="boom")
+    row = lstore.get_lifecycle(row["lifecycle_id"])
+    _results, diagnostics = _diagnostics_for(monkeypatch, [row, row], lambda candidate: None)
+    provider_records = [
+        item
+        for item in diagnostics["omission_reasons"]
+        if item["reason_code"] == "PROVIDER_FAILURE"
+    ]
+    assert len(provider_records) == 1
+    assert diagnostics["counts"]["omitted"] == 1
+
+
+def test_population_and_coverage_flags_are_separate(monkeypatch):
+    row = _row(28)
+    prematch = {
+        "eligible": 1,
+        "eligible_population_complete": True,
+        "prediction_coverage_complete": False,
+    }
+    _results, diagnostics = _diagnostics_for(
+        monkeypatch, [row], lambda candidate: _snapshot(candidate), prematch=prematch
+    )
+    assert diagnostics["eligible_population_complete"] is True
+    assert diagnostics["population_complete"] is True
+    assert diagnostics["prediction_coverage_complete"] is False
+    assert diagnostics["coverage_complete"] is False
+
+
+def test_more_than_two_hundred_eligible_fixtures_are_all_evaluated(monkeypatch):
+    day, kickoff = _day_and_kickoff()
+    [_row(2000 + index, kickoff_at=kickoff) for index in range(1100)]
+    monkeypatch.setattr(
+        live_lifecycle,
+        "_prematch_football",
+        lambda candidate: {**candidate, "stage": "PREMATCH_SNAPSHOT_SAVED"},
+    )
+    result = live_lifecycle.prematch(limit=None, sport="football", date_str=day)
+    assert result["evaluated"] == 1100
+    assert result["scanned_pages"] >= 2
+    assert result["window_exhausted"] is True
+    assert result["eligible_population_complete"] is True
+    assert result["prediction_coverage_complete"] is True
+
+
+def test_safety_cap_is_reported_as_a_truncated_incomplete_population(monkeypatch):
+    rows = [
+        {
+            "sport": "football",
+            "provider": "espn_soccer",
+            "provider_fixture_id": str(30000 + index),
+            "lifecycle_id": f"football:espn_soccer:{30000 + index}",
+            "kickoff_at": _iso(6),
+            "stage": "TRACKED",
+            "provider_status": "NS",
+            "league_id": 39,
+            "home_team_id": f"home_{index}",
+            "away_team_id": f"away_{index}",
+        }
+        for index in range(20000)
+    ]
+    prematch = {"eligible_population_complete": True, "prediction_coverage_complete": True}
+    results, diagnostics = _diagnostics_for(
+        monkeypatch, rows, lambda candidate: None, prematch=prematch
+    )
+    assert results == []
+    assert diagnostics["tracked_population_truncated"] is True
+    assert diagnostics["tracked_population_complete"] is False
+    assert diagnostics["tracked_safety_cap"] == 20000
+    assert diagnostics["coverage_complete"] is False
+    assert diagnostics["counts"]["omitted"] == 20000
+
+
+def test_untracked_upcoming_fixture_without_snapshot_keeps_coverage_incomplete(monkeypatch):
+    row = _row(29)
+    _results, diagnostics = _diagnostics_for(monkeypatch, [row], lambda candidate: None)
+    assert diagnostics["counts"]["no_snapshot"] == 1
+    assert diagnostics["coverage_complete"] is False
+    record = _omission_for(diagnostics, "MISSING_SNAPSHOT")
+    assert record["evaluation_attempted"] is False

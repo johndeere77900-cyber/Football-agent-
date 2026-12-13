@@ -1755,3 +1755,176 @@ def test_fixture_diagnostics_all_dates_count_is_not_date_scoped():
     text = telegram_bot._fixture_diagnostics_text("football", target_day, None, 7)
     assert "Persisted football fixtures (all dates): 2" in text
     assert "Tracked within the next 7 days: 1" in text
+
+
+# ---------------------------------------------------------------------------
+# D. Honest prediction coverage accounting
+# ---------------------------------------------------------------------------
+
+def _coverage_seed(index, **overrides):
+    day = _iso(30)[:10]
+    return _seed(
+        lifecycle_id=f"football:api_football:cov{index}",
+        canonical_fixture_key=f"api_football:cov{index}",
+        provider_fixture_id=str(9500 + index),
+        kickoff_at=f"{day}T18:00:00+00:00",
+        **overrides,
+    )
+
+
+def _coverage_prematch(monkeypatch, handler, index=0):
+    row = _coverage_seed(index)
+    monkeypatch.setattr(live_lifecycle, "_prematch_football", handler)
+    return row, live_lifecycle.prematch(
+        limit=None, sport="football", date_str=row["kickoff_at"][:10]
+    )
+
+
+def test_scanned_window_without_a_prediction_is_not_complete_coverage(monkeypatch):
+    """A fully scanned queue is not a fully evaluated population."""
+    row, result = _coverage_prematch(
+        monkeypatch,
+        lambda candidate: live_lifecycle._fail(
+            candidate,
+            RuntimeError("model refused to produce a prediction"),
+            "model_error",
+            max_retries=live_lifecycle.MAX_PREMATCH_RETRIES,
+        ),
+    )
+    assert result["window_exhausted"] is True
+    assert result["eligible"] == 1
+    assert result["evaluated"] == 0
+    assert result["failed_predictions"] == 1
+    assert result["unevaluated"] == 1
+    assert result["failure_reasons"] == {"MODEL_NOT_READY": 1}
+    assert result["prediction_coverage_complete"] is False
+    assert result["coverage_complete"] is False
+    outcome = result["outcomes"][0]
+    assert outcome["fixture_id"] == row["provider_fixture_id"]
+    assert outcome["evaluation_attempted"] is True
+
+
+def test_processing_exception_is_a_fixture_level_coverage_failure(monkeypatch):
+    def explode(_row):
+        raise RuntimeError("snapshot write exploded")
+
+    row, result = _coverage_prematch(monkeypatch, explode)
+    assert result["stage_failures"]
+    assert result["failed_predictions"] == 1
+    assert result["prediction_coverage_complete"] is False
+    assert result["coverage_complete"] is False
+    reason = result["outcomes"][0]
+    assert reason["reason_code"] == "PROCESSING_ERROR"
+    assert row["lifecycle_id"] == reason["lifecycle_id"]
+    assert "snapshot write exploded" in (reason["detail"] or "")
+
+
+def test_quota_exhaustion_blocks_a_complete_coverage_claim(monkeypatch):
+    _row, result = _coverage_prematch(
+        monkeypatch,
+        lambda candidate: live_lifecycle._fail(
+            candidate,
+            RuntimeError("provider quota exceeded for today"),
+            "provider_error",
+            max_retries=live_lifecycle.MAX_PREMATCH_RETRIES,
+        ),
+    )
+    assert result["quota_exhausted"] is True
+    assert result["failure_reasons"].get("QUOTA_EXHAUSTED") == 1
+    assert result["prediction_coverage_complete"] is False
+    assert result["coverage_complete"] is False
+
+
+def test_retry_deferred_eligible_fixture_keeps_coverage_incomplete(monkeypatch):
+    row = _coverage_seed(10)
+    lstore.update_lifecycle(row["lifecycle_id"], next_retry_at=_iso(2))
+    called = []
+    monkeypatch.setattr(live_lifecycle, "_prematch_football", lambda candidate: called.append(candidate))
+    result = live_lifecycle.prematch(
+        limit=None, sport="football", date_str=row["kickoff_at"][:10]
+    )
+    assert called == []
+    assert result["retry_deferred"] == 1
+    assert result["eligible_population_complete"] is False
+    assert result["prediction_coverage_complete"] is False
+    assert result["unevaluated"] == 1
+    assert any(outcome["reason_code"] == "RETRY_DEFERRED" for outcome in result["outcomes"])
+
+
+def test_retry_exhausted_eligible_fixture_stays_visible_as_a_failure(monkeypatch):
+    row = _coverage_seed(11)
+    lstore.update_lifecycle(
+        row["lifecycle_id"],
+        retry_count=live_lifecycle.MAX_PREMATCH_RETRIES,
+        error_class="model_error",
+        error_state="model refused",
+    )
+    called = []
+    monkeypatch.setattr(live_lifecycle, "_prematch_football", lambda candidate: called.append(candidate))
+    result = live_lifecycle.prematch(
+        limit=None, sport="football", date_str=row["kickoff_at"][:10]
+    )
+    assert called == []
+    assert result["retry_exhausted"] == 1
+    assert result["eligible_population_complete"] is False
+    assert result["prediction_coverage_complete"] is False
+    assert result["failure_reasons"].get("RETRY_EXHAUSTED") == 1
+
+
+def test_ineligible_outcome_is_an_exclusion_not_a_failed_prediction(monkeypatch):
+    _row, result = _coverage_prematch(
+        monkeypatch,
+        lambda candidate: {
+            **candidate,
+            "error_class": "kickoff_passed",
+            "error_state": "kickoff_passed_before_prematch",
+        },
+    )
+    assert result["ineligible_excluded"] == 1
+    assert result["failed_predictions"] == 0
+    assert result["error_classes"] == {}
+    assert result["prediction_coverage_complete"] is True
+
+
+def test_fully_processed_eligible_population_is_complete_coverage(monkeypatch):
+    _row, result = _coverage_prematch(
+        monkeypatch,
+        lambda candidate: {**candidate, "stage": "PREMATCH_SNAPSHOT_SAVED", "snapshot_id": 1},
+    )
+    assert result["window_exhausted"] is True
+    assert result["evaluated"] == 1
+    assert result["failed_predictions"] == 0
+    assert result["unevaluated"] == 0
+    assert result["eligible_population_complete"] is True
+    assert result["prediction_coverage_complete"] is True
+    assert result["coverage_complete"] is True
+
+
+def test_one_failed_fixture_keeps_a_scanned_population_incomplete(monkeypatch):
+    day = _iso(30)[:10]
+    rows = [
+        _seed(
+            lifecycle_id=f"football:api_football:mix{index}",
+            canonical_fixture_key=f"api_football:mix{index}",
+            provider_fixture_id=str(9700 + index),
+            kickoff_at=f"{day}T18:00:00+00:00",
+        )
+        for index in range(2)
+    ]
+
+    def handler(candidate):
+        if candidate["provider_fixture_id"] == rows[1]["provider_fixture_id"]:
+            return live_lifecycle._fail(
+                candidate, RuntimeError("model error"), "model_error",
+                max_retries=live_lifecycle.MAX_PREMATCH_RETRIES,
+            )
+        return {**candidate, "stage": "PREMATCH_SNAPSHOT_SAVED", "snapshot_id": 1}
+
+    monkeypatch.setattr(live_lifecycle, "_prematch_football", handler)
+    result = live_lifecycle.prematch(limit=None, sport="football", date_str=day)
+    assert result["window_exhausted"] is True
+    assert result["evaluated"] == 1
+    assert result["failed_predictions"] == 1
+    assert result["eligible_population_complete"] is True
+    assert result["prediction_coverage_complete"] is False
+    assert result["coverage_complete"] is False

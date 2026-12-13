@@ -1140,6 +1140,17 @@ def _prediction_diagnostics_text(lifecycle_diag, discovery, prematch, unsnapshot
         f"• Retry Exhausted: {prematch.get('retry_exhausted', 0)}",
         f"• Persisted For Date: {lifecycle_diag.get('on_date', 0)}",
     ]
+    if "evaluated" in prematch or "prediction_coverage_complete" in prematch:
+        lines.append(f"• Prematch Evaluated: {prematch.get('evaluated', 0)}")
+        lines.append(f"• Ineligible Excluded: {prematch.get('ineligible_excluded', 0)}")
+        lines.append(f"• Predictions Failed: {prematch.get('failed_predictions', 0)}")
+        lines.append(f"• Unevaluated: {prematch.get('unevaluated', 0)}")
+        lines.append(
+            "• Prediction Coverage: "
+            + ("complete" if prematch.get("prediction_coverage_complete") else "incomplete")
+        )
+    for reason, count in sorted((prematch.get("failure_reasons") or {}).items()):
+        lines.append(f"• Reason {reason}: {count}")
     if unsnapshotted:
         lines.append(
             f"• Tracked Without A PRE_MATCH Snapshot: {', '.join(unsnapshotted[:5])}"
@@ -1191,6 +1202,52 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
     results = []
     unsnapshotted = []
     omission_reasons = []
+    selection_abstentions = []
+    seen_omissions = set()
+
+    # Processing reasons returned by prematch(), keyed by fixture, so a fixture
+    # with no snapshot keeps the failure that actually stopped it instead of
+    # being reduced to a generic missing snapshot.
+    prematch_outcomes = {}
+    for record in prematch.get("outcomes") or []:
+        if not isinstance(record, dict):
+            continue
+        sport_key = str(record.get("sport") or sport)
+        fixture_key = str(record.get("fixture_id"))
+        # Provider-qualified first: two providers can share a fixture id.
+        prematch_outcomes.setdefault(
+            (sport_key, str(record.get("provider") or ""), fixture_key), record
+        )
+        prematch_outcomes.setdefault((sport_key, "", fixture_key), record)
+
+    def _add_omission(row, reason_code, detail=None, eligible=True, attempted=False):
+        key = (
+            str(row.get("sport") or sport),
+            str(row.get("provider") or ""),
+            str(row.get("provider_fixture_id")),
+            reason_code,
+        )
+        if key in seen_omissions:
+            return
+        seen_omissions.add(key)
+        home_name, away_name = _lifecycle_team_names(row)
+        omission_reasons.append(
+            {
+                "sport": row.get("sport"),
+                "fixture_id": row.get("provider_fixture_id"),
+                "provider": row.get("provider"),
+                "lifecycle_id": row.get("lifecycle_id"),
+                "home": home_name,
+                "away": away_name,
+                "kickoff_at": row.get("kickoff_at"),
+                "stage": row.get("stage"),
+                "reason_code": reason_code,
+                "detail": detail,
+                "eligible_for_prematch": eligible,
+                "evaluation_attempted": attempted,
+            }
+        )
+
     now = datetime.now(timezone.utc)
     # A fixture is routed by its own kickoff and status before its snapshot is
     # considered. A stored PRE_MATCH snapshot is not a current prediction once
@@ -1217,29 +1274,34 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
                 "POSTPONED": postponed,
                 "UNKNOWN": unknown,
             }[state].append(entry)
-            omission_reasons.append(
-                {
-                    "fixture_id": row.get("provider_fixture_id"),
-                    "home": _lifecycle_team_names(row)[0],
-                    "away": _lifecycle_team_names(row)[1],
-                    "kickoff_at": row.get("kickoff_at"),
-                    "reason_code": state,
-                }
+            _add_omission(
+                row,
+                state,
+                detail=f"status={row.get('provider_status')} stage={row.get('stage')}",
+                eligible=False,
+                attempted=False,
             )
             continue
         if not snapshot:
             # A tracked fixture with no PRE_MATCH snapshot is reported as a
-            # missing prediction, never given an invented one.
+            # missing prediction, never given an invented one. Its actual
+            # processing reason is preserved when one was recorded.
             unsnapshotted.append(str(row.get("provider_fixture_id")))
-            omission_reasons.append(
-                {
-                    "fixture_id": row.get("provider_fixture_id"),
-                    "home": _lifecycle_team_names(row)[0],
-                    "away": _lifecycle_team_names(row)[1],
-                    "kickoff_at": row.get("kickoff_at"),
-                    "reason_code": "MISSING_SNAPSHOT",
-                }
-            )
+            sport_key = str(row.get("sport") or sport)
+            fixture_key = str(row.get("provider_fixture_id"))
+            outcome = prematch_outcomes.get(
+                (sport_key, str(row.get("provider") or ""), fixture_key)
+            ) or prematch_outcomes.get((sport_key, "", fixture_key))
+            if outcome and outcome.get("reason_code"):
+                reason_code = str(outcome["reason_code"])
+                detail = outcome.get("detail")
+                attempted = bool(outcome.get("evaluation_attempted", True))
+            else:
+                persisted_reason, detail = live_lifecycle.fixture_failure_reason(row)
+                reason_code = persisted_reason or "MISSING_SNAPSHOT"
+                detail = detail or "tracked without a stored PRE_MATCH snapshot"
+                attempted = bool(row.get("error_class") or row.get("error_state"))
+            _add_omission(row, reason_code, detail=detail, eligible=True, attempted=attempted)
             continue
         freshness = _snapshot_freshness(snapshot, now, row)
         if not freshness["fresh"]:
@@ -1253,15 +1315,16 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
                     "freshness": freshness,
                 }
             )
-            omission_reasons.append(
-                {
-                    "fixture_id": row.get("provider_fixture_id"),
-                    "home": _lifecycle_team_names(row)[0],
-                    "away": _lifecycle_team_names(row)[1],
-                    "kickoff_at": row.get("kickoff_at"),
-                    "reason_code": "STALE_SNAPSHOT",
-                    "freshness": freshness,
-                }
+            _add_omission(
+                row,
+                "STALE_SNAPSHOT",
+                detail=(
+                    f"age {freshness.get('age_hours')}h exceeds "
+                    f"{freshness.get('max_age_hours')}h"
+                    + (" and the last refresh failed" if freshness.get("refresh_failed") else "")
+                ),
+                eligible=True,
+                attempted=True,
             )
             continue
         home_name, away_name = _lifecycle_team_names(row)
@@ -1312,10 +1375,48 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
             "snapshot_freshness": freshness,
             "insufficient_data": False,
         }
+        # A fixture with a usable snapshot but no pick still has a stable
+        # reason. The selector's own status is preserved instead of being
+        # summarized as a generic abstention.
+        selection_status = str((market_selection or {}).get("status") or "").upper()
+        if selection_status and selection_status != "SELECTED":
+            reason_by_status = {
+                "INSUFFICIENT_DATA": "INSUFFICIENT_EVIDENCE",
+                "NO_STRONG_MARKET": "NO_QUALIFYING_MARKET",
+                "METADATA_MISSING": "MODEL_NOT_READY",
+                "EVIDENCE_ERROR": "PROCESSING_ERROR",
+            }
+            selection_abstentions.append(
+                {
+                    "sport": row.get("sport"),
+                    "fixture_id": row.get("provider_fixture_id"),
+                    "provider": row.get("provider"),
+                    "lifecycle_id": row.get("lifecycle_id"),
+                    "home": home_name,
+                    "away": away_name,
+                    "kickoff_at": row.get("kickoff_at"),
+                    "stage": row.get("stage"),
+                    "reason_code": reason_by_status.get(selection_status, selection_status),
+                    "detail": (market_selection or {}).get("reason"),
+                    "selection_status": selection_status,
+                    "eligible_for_prematch": True,
+                    "evaluation_attempted": True,
+                }
+            )
         results.append({"lifecycle": row, "fixture": _fixture_from_lifecycle(row), "prediction": prediction})
 
     tracked_population_complete = len(rows) < 20000
-    coverage_complete = bool(prematch.get("coverage_complete", True)) and tracked_population_complete
+    # A fully scanned queue is not a fully evaluated population. The overall
+    # claim is only made from prematch's prediction-level coverage, and any
+    # tracked upcoming fixture without a snapshot keeps it incomplete.
+    prematch_eligible_complete = bool(prematch.get("eligible_population_complete", True))
+    prematch_prediction_complete = bool(prematch.get("prediction_coverage_complete", True))
+    eligible_population_complete = prematch_eligible_complete and tracked_population_complete
+    coverage_complete = (
+        prematch_prediction_complete
+        and tracked_population_complete
+        and not unsnapshotted
+    )
     return results, {
         "discovery": discovery,
         "prematch": prematch,
@@ -1331,10 +1432,13 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
         "omission_reasons": omission_reasons,
         "rejection_reasons": omission_reasons,
         "omitted_fixtures": omission_reasons,
+        "selection_abstentions": selection_abstentions,
         "tracked_population_complete": tracked_population_complete,
         "tracked_population_truncated": not tracked_population_complete,
         "tracked_safety_cap": 20000,
-        "population_complete": coverage_complete,
+        "eligible_population_complete": eligible_population_complete,
+        "prediction_coverage_complete": coverage_complete,
+        "population_complete": eligible_population_complete,
         "coverage_complete": coverage_complete,
         "counts": {
             "tracked": len(rows),
@@ -1347,8 +1451,10 @@ def _lifecycle_predictions(sport, date_str, quantity, league_id, team_filter=Non
             "unknown": len(unknown),
             "stale_snapshot": len(stale),
             "no_snapshot": len(unsnapshotted),
+            "selector_abstained": len(selection_abstentions),
             "omitted": len(omission_reasons),
-            "population_complete": coverage_complete,
+            "population_complete": eligible_population_complete,
+            "coverage_complete": coverage_complete,
         },
     }
 

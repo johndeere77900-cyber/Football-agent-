@@ -191,6 +191,81 @@ def _retry_exhausted(row: Dict[str, Any]) -> bool:
     return error_class.endswith("_exhausted") or int(row.get("retry_count") or 0) >= MAX_PREMATCH_RETRIES
 
 
+# A pre-match outcome that intentionally records no prediction. The fixture is
+# excluded from the predicted population; it is not a failed prediction.
+_INELIGIBLE_ERROR_CLASSES = frozenset({"kickoff_passed"})
+_INELIGIBLE_ERROR_STATES = frozenset({"kickoff_passed_before_prematch"})
+
+# Structured persisted failure states mapped to the stable diagnostic codes the
+# Telegram layer reports. A class that is not listed stays ``PROCESSING_ERROR``
+# instead of being relabelled as a missing snapshot.
+_FAILURE_REASON_BY_CLASS = {
+    "provider_error": "PROVIDER_FAILURE",
+    "provider_not_eligible": "PROVIDER_FAILURE",
+    "feature_acquisition_error": "PROVIDER_FAILURE",
+    "discovery_failed": "PROVIDER_FAILURE",
+    "model_error": "MODEL_NOT_READY",
+    "model_input_fidelity_error": "MODEL_NOT_READY",
+    "prediction_not_created": "PREDICTION_UNAVAILABLE",
+    "transition_error": "PROCESSING_ERROR",
+}
+
+
+def is_quota_reason(*reasons: Any) -> bool:
+    """True when a recorded reason names provider quota or rate limiting."""
+    for reason in reasons:
+        text = str(reason or "").strip().lower()
+        if not text:
+            continue
+        if "quota" in text or "rate_limit" in text or "rate limit" in text:
+            return True
+    return False
+
+
+def is_ineligible_outcome(error_class: Any, error_state: Any = None) -> bool:
+    """True when the recorded outcome means the fixture is not predict-able."""
+    return (
+        str(error_class or "") in _INELIGIBLE_ERROR_CLASSES
+        or str(error_state or "") in _INELIGIBLE_ERROR_STATES
+    )
+
+
+def failure_reason_code(error_class: Any, error_state: Any = None) -> str:
+    """Stable diagnostic code for one persisted pre-match failure.
+
+    The structured ``error_class``/``error_state`` fields are the primary
+    classifier. String inspection is only used to recognise the quota family,
+    which is reported by providers under several names.
+    """
+    error_class = str(error_class or "")
+    error_state = str(error_state or "")
+    if is_quota_reason(error_class, error_state):
+        return "QUOTA_EXHAUSTED"
+    if error_class.endswith("_exhausted"):
+        return "RETRY_EXHAUSTED"
+    return _FAILURE_REASON_BY_CLASS.get(error_class, "PROCESSING_ERROR")
+
+
+def fixture_failure_reason(row: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """The persisted failure state of a tracked fixture, as ``(code, detail)``.
+
+    ``None`` means no failure was recorded. A pending retry is reported as
+    ``RETRY_DEFERRED`` and an exhausted bounded retry as ``RETRY_EXHAUSTED``, so
+    neither state can be read as a generic missing snapshot.
+    """
+    error_class = str(row.get("error_class") or "")
+    error_state = str(row.get("error_state") or "")
+    if error_class.endswith("_exhausted") or int(row.get("retry_count") or 0) >= MAX_PREMATCH_RETRIES:
+        return "RETRY_EXHAUSTED", error_state or error_class
+    if _retry_pending(row):
+        return "RETRY_DEFERRED", error_state or error_class or "retry scheduled"
+    if not error_class and not error_state:
+        return None, None
+    if is_ineligible_outcome(error_class, error_state):
+        return "IN_PLAY", error_state or error_class
+    return failure_reason_code(error_class, error_state), error_state or error_class
+
+
 def _fail(
     row: Dict[str, Any],
     error: Exception,
@@ -1886,6 +1961,8 @@ def prematch(
     eligible: List[Dict[str, Any]] = []
     retry_deferred = exhausted = wrong_league = scanned = pages = refresh_reused = 0
     refresh_recovered = 0
+    deferred_rows: List[Dict[str, Any]] = []
+    exhausted_rows: List[Dict[str, Any]] = []
     offset = 0
     window_exhausted = False
     while budget is None or len(eligible) < budget:
@@ -1910,9 +1987,11 @@ def prematch(
                 continue
             if _retry_exhausted(row):
                 exhausted += 1
+                exhausted_rows.append(row)
                 continue
             if _retry_pending(row):
                 retry_deferred += 1
+                deferred_rows.append(row)
                 continue
             # A snapshot saved in the current refresh generation is reused, not
             # regenerated on every request or every 20-minute autonomous cycle.
@@ -1936,37 +2015,110 @@ def prematch(
         offset += page_size
 
     processed = saved = 0
+    evaluated = ineligible_excluded = failed_predictions = 0
+    failure_reasons: Dict[str, int] = {}
+    outcomes: List[Dict[str, Any]] = []
+
+    def _outcome(
+        row: Dict[str, Any],
+        reason_code: str,
+        detail: Any,
+        *,
+        eligible_for_prematch: bool,
+        evaluation_attempted: bool,
+    ) -> Dict[str, Any]:
+        """One traceable fixture-level reason record."""
+        return {
+            "sport": row.get("sport"),
+            "fixture_id": row.get("provider_fixture_id"),
+            "provider": row.get("provider"),
+            "lifecycle_id": row.get("lifecycle_id"),
+            "home_team_id": row.get("home_team_id"),
+            "away_team_id": row.get("away_team_id"),
+            "kickoff_at": row.get("kickoff_at"),
+            "stage": row.get("stage"),
+            "reason_code": reason_code,
+            "detail": str(detail)[:300] if detail is not None else None,
+            "eligible_for_prematch": eligible_for_prematch,
+            "evaluation_attempted": evaluation_attempted,
+        }
+
+    def _record_failure(row, reason_code, detail, attempted=True):
+        nonlocal failed_predictions
+        failed_predictions += 1
+        failure_reasons[reason_code] = failure_reasons.get(reason_code, 0) + 1
+        outcomes.append(
+            _outcome(
+                row,
+                reason_code,
+                detail,
+                eligible_for_prematch=True,
+                evaluation_attempted=attempted,
+            )
+        )
+
     # Per-fixture ineligibility (missing history, an ineligible provider, a
     # kickoff already gone) is expected production traffic and must not fail the
     # workflow. An unexpected exception inside the stage is different: it means
     # the stage itself could not do its job, so it is collected separately and
-    # surfaces as a non-zero exit code instead of a green run.
+    # surfaces as a non-zero exit code instead of a green run. Both are counted
+    # as failed predictions for coverage purposes.
     error_classes: Dict[str, int] = {}
     stage_failures: List[Dict[str, Any]] = []
     for row in eligible:
         try:
             result = _prematch_football(row) if row["sport"] == "football" else _prematch_basketball(row)
             processed += 1
-            if (result or {}).get("stage") == "PREMATCH_SNAPSHOT_SAVED":
+            result = result if isinstance(result, dict) else {}
+            error_class = str(result.get("error_class") or "")
+            error_state = str(result.get("error_state") or "")
+            if (
+                str(result.get("stage") or "") == PREMATCH_REFRESH_STAGE
+                and not error_class
+                and not error_state
+            ):
+                # The row carries a persisted snapshot for this generation (or a
+                # concurrent worker owns it and has claimed the generation).
+                evaluated += 1
                 saved += 1
+            elif is_ineligible_outcome(error_class, error_state):
+                # Intentionally not predict-able: counted separately, never as a
+                # failed prediction.
+                ineligible_excluded += 1
+                outcomes.append(
+                    _outcome(
+                        row,
+                        "IN_PLAY",
+                        error_state or error_class,
+                        eligible_for_prematch=False,
+                        evaluation_attempted=True,
+                    )
+                )
             else:
-                error_class = str((result or {}).get("error_class") or "prediction_not_created")
+                error_class = error_class or "prediction_not_created"
                 error_classes[error_class] = error_classes.get(error_class, 0) + 1
+                _record_failure(
+                    row,
+                    failure_reason_code(error_class, error_state),
+                    error_state or error_class,
+                )
                 lstore.record_event(
                     "prediction_skipped",
                     sport=row.get("sport"),
                     lifecycle_id=row.get("lifecycle_id"),
                     provider=row.get("provider"),
-                    stage=(result or {}).get("stage") or row.get("stage"),
-                    outcome=str((result or {}).get("error_state") or "prediction_not_created"),
-                    detail={"error_class": (result or {}).get("error_class")},
+                    stage=result.get("stage") or row.get("stage"),
+                    outcome=error_state or "prediction_not_created",
+                    detail={"error_class": error_class},
                     event_key=f"skip|{row.get('lifecycle_id')}|{row.get('stage')}",
                 )
         except LifecycleTransitionError as exc:
             # A concurrent worker advanced this row first; the next cycle picks it up.
             _fail(row, exc, "transition_error", max_retries=MAX_PREMATCH_RETRIES)
+            _record_failure(row, "PROCESSING_ERROR", f"{type(exc).__name__}: {exc}")
         except Exception as exc:
             _fail(row, exc, max_retries=MAX_PREMATCH_RETRIES)
+            _record_failure(row, "PROCESSING_ERROR", f"{type(exc).__name__}: {exc}")
             stage_failures.append(
                 {
                     "lifecycle_id": row.get("lifecycle_id"),
@@ -1977,15 +2129,64 @@ def prematch(
                 }
             )
 
+    # Eligible work that was never selected for evaluation is still part of the
+    # population. It is recorded with its persisted reason instead of silently
+    # disappearing from the coverage claim.
+    for row in deferred_rows:
+        reason_code, detail = fixture_failure_reason(row)
+        outcomes.append(
+            _outcome(
+                row,
+                "RETRY_DEFERRED",
+                detail or "bounded retry is still in backoff",
+                eligible_for_prematch=True,
+                evaluation_attempted=False,
+            )
+        )
+        failure_reasons["RETRY_DEFERRED"] = failure_reasons.get("RETRY_DEFERRED", 0) + 1
+    for row in exhausted_rows:
+        reason_code, detail = fixture_failure_reason(row)
+        outcomes.append(
+            _outcome(
+                row,
+                reason_code or "RETRY_EXHAUSTED",
+                detail or row.get("error_class"),
+                eligible_for_prematch=True,
+                evaluation_attempted=False,
+            )
+        )
+        resolved = reason_code or "RETRY_EXHAUSTED"
+        failure_reasons[resolved] = failure_reasons.get(resolved, 0) + 1
+
     quota_exhausted = any(
-        "quota" in str(key).lower() or "quota" in str(value).lower()
-        for key, value in (error_classes or {}).items()
+        is_quota_reason(key) for key in list(error_classes) + list(failure_reasons)
+    ) or any(
+        is_quota_reason(row.get("error_class"), row.get("error_state"))
+        for row in exhausted_rows + deferred_rows
     )
-    coverage_complete = (
+    deferred_predictions = retry_deferred
+    # Eligible rows selected for evaluation that produced no success, exclusion
+    # or recorded failure. A bug here must never read as complete coverage.
+    unresolved_eligible = max(
+        0, len(eligible) - evaluated - ineligible_excluded - failed_predictions
+    )
+    # Every eligible fixture that did not end with a successful evaluation: a
+    # recorded failure is still an unevaluated prediction, not a covered one.
+    unevaluated = max(0, len(eligible) - evaluated - ineligible_excluded) + deferred_predictions + exhausted
+    eligible_population_complete = (
         window_exhausted
-        and not stage_failures
+        and deferred_predictions == 0
+        and exhausted == 0
+        and unresolved_eligible == 0
+    )
+    prediction_coverage_complete = (
+        eligible_population_complete
+        and failed_predictions == 0
         and not quota_exhausted
     )
+    # Conservative overall indicator: never true while eligible prediction work
+    # is deferred, exhausted, failed, quota-blocked or otherwise unevaluated.
+    coverage_complete = prediction_coverage_complete
     return {
         "stage": "prematch",
         "sport": scope_sport,
@@ -1995,16 +2196,25 @@ def prematch(
         "scanned_pages": pages,
         "eligible": len(eligible),
         "processed": processed,
+        "evaluated": evaluated,
+        "ineligible_excluded": ineligible_excluded,
         "snapshots_saved": saved,
         "error_classes": error_classes,
+        "failure_reasons": failure_reasons,
+        "outcomes": outcomes[:500],
         "stage_failures": stage_failures[:20],
         "coverage_complete": coverage_complete,
+        "eligible_population_complete": eligible_population_complete,
+        "prediction_coverage_complete": prediction_coverage_complete,
         "window_exhausted": window_exhausted,
         "quota_exhausted": quota_exhausted,
         "unresolved_skipped": unresolved_count,
         "expired": expired,
         "retry_deferred": retry_deferred,
         "retry_exhausted": exhausted,
+        "deferred_predictions": deferred_predictions,
+        "failed_predictions": failed_predictions,
+        "unevaluated": unevaluated,
         "refresh_reused": refresh_reused,
         "refresh_recovered": refresh_recovered,
         "wrong_league_skipped": wrong_league,
