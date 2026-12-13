@@ -614,7 +614,7 @@ def _historical_simulation_record_to_market_row(
         return None
     training_dt = parse_utc_datetime(training_cutoff)
     decision_dt = parse_utc_datetime(decision_ts)
-    if training_dt is None or decision_dt is None or not training_dt < decision_dt:
+    if training_dt is None or decision_dt is None or not training_dt <= decision_dt:
         return None
 
     probabilities = record.get("probabilities")

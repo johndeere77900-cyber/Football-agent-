@@ -624,6 +624,12 @@ def _basketball_block(
             "training_cutoff": boundary,
             "model_version": getattr(config, "MODEL_VERSION", None),
             "feature_version": getattr(config, "FEATURE_VERSION", None),
+            "source_provenance": {
+                "model_family": "candidate_training",
+                "implementation": "candidate_comparison",
+                "model_version": getattr(config, "MODEL_VERSION", None),
+                "feature_version": getattr(config, "FEATURE_VERSION", None),
+            },
             "candidate": None,
             "incumbent": None,
             "candidate_total": None,

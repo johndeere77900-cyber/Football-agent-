@@ -308,11 +308,25 @@ def _record_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
     for _name, left, right in checks:
         if left != right:
             return False
-    if _json(item.get("probabilities") or item.get("probabilities_json")) != row.get("probabilities_json"):
+    def _normalised_json(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            parsed = _loads(value)
+        else:
+            parsed = value
+        if parsed is None:
+            return None
+        try:
+            return json.dumps(parsed, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            return str(parsed)
+
+    if _normalised_json(item.get("probabilities") or item.get("probabilities_json")) != _normalised_json(row.get("probabilities_json")):
         return False
-    if _json(item.get("actual_outcome") or item.get("actual_outcome_json")) != row.get("actual_outcome_json"):
+    if _normalised_json(item.get("actual_outcome") or item.get("actual_outcome_json")) != _normalised_json(row.get("actual_outcome_json")):
         return False
-    if _json(item.get("source_provenance") or item.get("source_provenance_json")) != row.get("source_provenance_json"):
+    if _normalised_json(item.get("source_provenance") or item.get("source_provenance_json")) != _normalised_json(row.get("source_provenance_json")):
         return False
     return True
 
