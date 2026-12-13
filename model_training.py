@@ -273,10 +273,11 @@ def target_fingerprint(
     """Deterministic fingerprint of the rows and scores one target fit uses.
 
     Only model-eligible rows with an explicit score for ``target`` are hashed,
-    together with the target name and the target-policy, model-eligibility and
-    identity policy versions. A regulation-score change therefore moves only
-    the regulation fingerprint, and a full-match-score change only the
-    full-match one. An unresolved identity contributes nothing.
+    together with each fixture's normalised competition identity, the target
+    name and the target-policy, model-eligibility and identity policy versions.
+    A regulation-score change therefore moves only the regulation fingerprint,
+    and a full-match-score change only the full-match one. An unresolved
+    identity contributes nothing.
     """
     if sport == FOOTBALL and target not in historical_target_policy.FIT_TARGETS:
         raise TrainingError(f"unsupported football fitting target: {target}")
@@ -299,6 +300,10 @@ def target_fingerprint(
                 row.get("kickoff"),
                 row.get("home"),
                 row.get("away"),
+                # Normalised competition identity: a fixture's league/competition
+                # is part of what the model was fitted on, so it must move the
+                # fingerprint when it changes.
+                fixture_identity.competition_of(row),
                 int(scores[0]),
                 int(scores[1]),
             ]
@@ -1340,7 +1345,9 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
         with contextlib.closing(conn.cursor()) as cur:
             placeholder = "%s" if db_type == "postgres" else "?"
             cur.execute(
-                f"SELECT version, created_at FROM {TABLE} WHERE sport = {placeholder}"
+                f"SELECT version, sport, status, created_at, training_cutoff,"
+                f" dataset_fingerprint, params_json, metrics_json, parent_version,"
+                f" feature_version, notes FROM {TABLE} WHERE sport = {placeholder}"
                 f" AND status = 'retired' AND version <> {placeholder}"
                 " ORDER BY created_at DESC LIMIT 1",
                 (sport, current["version"]),
@@ -1348,7 +1355,25 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
             row = cur.fetchone()
             if row is None:
                 raise TrainingError(f"no retired {sport} model available to restore.")
-            restored = row[0]
+            candidate = _row_to_artifact(row)
+            if candidate is None:
+                raise TrainingError(f"no retired {sport} model available to restore.")
+            # Fail closed: a football artifact must prove the same verified
+            # regulation-target provenance required by promote() before it can be
+            # restored. Legacy, missing, unsupported or otherwise unverified rows
+            # abort rollback before any status changes.
+            if sport == FOOTBALL:
+                verification = candidate.get("verification") or artifact_verification(candidate)
+                provenance = football_target_provenance(candidate.get("params") or {})
+                if not verification.get("verified") or provenance != FOOTBALL_LIVE_TARGET:
+                    raise TrainingError(
+                        f"version {candidate['version']} is not a verified "
+                        f"{FOOTBALL_LIVE_TARGET}-trained football model "
+                        f"(found {provenance!r}); retrain it before rollback."
+                    )
+            # The restored version is the exact artifact that was verified above,
+            # not a separately reloaded or different row.
+            restored = candidate["version"]
             cur.execute(
                 f"UPDATE {TABLE} SET status = 'retired' WHERE version = {placeholder}",
                 (current["version"],),
