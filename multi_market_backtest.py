@@ -759,6 +759,7 @@ def walk_forward_markets(
     settings: Optional[Dict[str, Any]] = None,
     min_samples: Optional[int] = None,
     probability_floor: Optional[float] = None,
+    include_decision_records: bool = False,
 ) -> Dict[str, Any]:
     if sport != "football":
         return {
@@ -772,8 +773,16 @@ def walk_forward_markets(
 
     raw = vr.load_rows(sport, cutoff)
     settled = vr.terminal_only(sport, raw)
-    dataset = mt.build_dataset(sport, settled, cutoff)
+    raw_rows = vr.load_raw_rows(sport, cutoff)
+    try:
+        dataset = mt.build_dataset(sport, settled, cutoff, raw_rows=raw_rows)
+    except TypeError as exc:
+        # Existing callers inject a three-argument dataset builder in tests.
+        if "raw_rows" not in str(exc):
+            raise
+        dataset = mt.build_dataset(sport, settled, cutoff)
     rows = dataset["rows"]
+    model_version = f"candidate-football-strengths:{str(dataset.get('fingerprint') or '')[:12]}"
     regulation = regulation_score_index(sport, cutoff, settled)
 
     base: Dict[str, Any] = {
@@ -790,7 +799,15 @@ def walk_forward_markets(
         "folds_requested": folds,
         "eval_fraction": eval_fraction,
         "blocked_markets": FOOTBALL_BLOCKED_MARKETS,
-        "model_version": None,
+        "model_version": model_version,
+        "identity_policy_version": dataset.get("identity_policy_version"),
+        "target_policy_version": dataset.get("target_policy_version"),
+        "quarantined_identity_records": dataset["rejected"].get("quarantined_identity", 0),
+        "unresolved_identity_records": dataset["rejected"].get("unresolved_identity", 0),
+        "missing_targets": (
+            dataset["rejected"].get("incomplete_target", 0)
+            + dataset["rejected"].get("contradictory_target", 0)
+        ),
         "settlement_rules": {
             "match_result": "regulation (90 minutes)",
             "double_chance": "regulation (90 minutes)",
@@ -840,6 +857,7 @@ def walk_forward_markets(
     dropped_candidates = 0
     excluded_result_markets = 0
     fold_reports: List[Dict[str, Any]] = []
+    decision_records: List[Dict[str, Any]] = []
 
     for index in range(folds):
         test_start = start + index * block
@@ -860,12 +878,34 @@ def walk_forward_markets(
             )
             continue
         params = mt.fit_football_model(train_rows, settings)
+        fold_id = index + 1
 
         fixtures: List[Dict[str, Any]] = []
         for row in test_rows:
             prediction = mt.predict_football(params, row["home"], row["away"])
             if prediction is None:
                 skipped_unseen += 1
+                if include_decision_records:
+                    decision_records.append(
+                        {
+                            "logical_fixture_key": row["fixture_key"],
+                            "sport": "football",
+                            "competition": str(row.get("league_id")),
+                            "season": row.get("season"),
+                            "kickoff_at": row["kickoff"],
+                            "decision_timestamp": row["kickoff"],
+                            "fold_id": fold_id,
+                            "training_cutoff": boundary,
+                            "model_version": model_version,
+                            "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
+                            "market": "fixture",
+                            "selection": None,
+                            "line": None,
+                            "actual_outcome": None,
+                            "settlement_status": "EXCLUDED",
+                            "exclusion_reason": "UNSEEN_TEAM",
+                        }
+                    )
                 continue
             market_payload = poisson_model.market_probabilities(
                 prediction["expected_home_goals"], prediction["expected_away_goals"]
@@ -873,11 +913,32 @@ def walk_forward_markets(
             all_candidates = mi.extract_candidates("football", market_payload)
             if not all_candidates:
                 skipped_unseen += 1
+                if include_decision_records:
+                    decision_records.append(
+                        {
+                            "logical_fixture_key": row["fixture_key"],
+                            "sport": "football",
+                            "competition": str(row.get("league_id")),
+                            "season": row.get("season"),
+                            "kickoff_at": row["kickoff"],
+                            "decision_timestamp": row["kickoff"],
+                            "fold_id": fold_id,
+                            "training_cutoff": boundary,
+                            "model_version": model_version,
+                            "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
+                            "market": "fixture",
+                            "selection": None,
+                            "line": None,
+                            "actual_outcome": None,
+                            "settlement_status": "EXCLUDED",
+                            "exclusion_reason": "NO_QUALIFYING_MARKET",
+                        }
+                    )
                 continue
 
             parts = str(row["fixture_key"]).split("|")
             source = str(row.get("source") or (parts[1] if len(parts) > 1 else ""))
-            fixture_id = parts[0]
+            fixture_id = row.get("provider_fixture_id") or parts[0]
             status = status_by_key.get((source, fixture_id), "")
             if status in EXTRA_TIME_STATUSES:
                 regulation_goals = reg_by_key.get((source, fixture_id))
@@ -897,8 +958,56 @@ def walk_forward_markets(
                     continue
                 outcome[key] = won
                 candidates.append(candidate)
+            if include_decision_records:
+                for market, pick in _market_pick(candidates).items():
+                    pick_key = (pick["market"], pick["selection"], pick["line"])
+                    won = outcome.get(pick_key)
+                    decision_records.append(
+                        {
+                            "logical_fixture_key": row["fixture_key"],
+                            "sport": "football",
+                            "competition": str(row.get("league_id")),
+                            "season": row.get("season"),
+                            "kickoff_at": row["kickoff"],
+                            "decision_timestamp": row["kickoff"],
+                            "fold_id": fold_id,
+                            "training_cutoff": boundary,
+                            "model_version": model_version,
+                            "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
+                            "market": market,
+                            "selection": pick["selection"],
+                            "line": pick.get("line"),
+                            "probabilities": {pick["selection"]: pick["probability"]},
+                            "actual_outcome": {"won": won},
+                            "settlement_status": "SETTLED" if won is not None else "EXCLUDED",
+                            "exclusion_reason": None if won is not None else "MISSING_SETTLEMENT_TARGET",
+                            "source_provenance": row.get("source_provenance"),
+                            "target_policy_version": dataset.get("target_policy_version"),
+                        }
+                    )
             if not candidates:
                 skipped_unsettleable += 1
+                if include_decision_records:
+                    decision_records.append(
+                        {
+                            "logical_fixture_key": row["fixture_key"],
+                            "sport": "football",
+                            "competition": str(row.get("league_id")),
+                            "season": row.get("season"),
+                            "kickoff_at": row["kickoff"],
+                            "decision_timestamp": row["kickoff"],
+                            "fold_id": fold_id,
+                            "training_cutoff": boundary,
+                            "model_version": model_version,
+                            "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
+                            "market": "fixture",
+                            "selection": None,
+                            "line": None,
+                            "actual_outcome": None,
+                            "settlement_status": "EXCLUDED",
+                            "exclusion_reason": "NO_SETTLEABLE_MARKET",
+                        }
+                    )
                 continue
 
             primary = None
@@ -922,6 +1031,43 @@ def walk_forward_markets(
             )
 
         summary = evaluate_sequence(fixtures, min_samples=threshold, probability_floor=floor)
+
+        if include_decision_records:
+            by_fixture = {fixture["fixture_key"]: fixture for fixture in fixtures}
+            for fixture_key, status, selection in summary["decisions"]:
+                fixture = by_fixture.get(fixture_key) or {}
+                won = (
+                    fixture.get("outcome", {}).get(selection)
+                    if status == "SELECTED" and selection
+                    else None
+                )
+                decision_records.append(
+                    {
+                        "logical_fixture_key": fixture.get("fixture_key"),
+                        "sport": "football",
+                        "competition": fixture.get("competition"),
+                        "season": fixture.get("season"),
+                        "kickoff_at": fixture.get("kickoff"),
+                        "decision_timestamp": fixture.get("kickoff"),
+                        "fold_id": fold_id,
+                        "training_cutoff": boundary,
+                        "model_version": model_version,
+                        "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
+                        "market": "selector",
+                        "selection": "|".join(str(part) for part in selection) if selection else None,
+                        "line": None,
+                        "probabilities": None,
+                        "actual_outcome": {"won": won} if won is not None else None,
+                        "settlement_status": (
+                            "SETTLED"
+                            if status == "SELECTED" and won is not None
+                            else "ABSTAINED"
+                            if status == "ABSTAINED"
+                            else "UNSETTLED"
+                        ),
+                        "abstention_reason": None if status == "SELECTED" else "INSUFFICIENT_EVIDENCE",
+                    }
+                )
 
         for key in ("evaluated", "selected", "correct", "abstained", "unsettleable_selection", "groups", "same_kickoff_groups", "same_kickoff_fixtures"):
             totals[key] += summary[key]
@@ -968,7 +1114,7 @@ def walk_forward_markets(
         mi.wilson_interval(correct, selected) if selected else (0.0, 1.0)
     )
     primary_finished = _finish(totals["primary"])
-    return {
+    result = {
         **base,
         "status": "EVALUATED" if evaluated else "INSUFFICIENT_DATA",
         "evaluated_fixtures": evaluated,
@@ -1041,6 +1187,9 @@ def walk_forward_markets(
             ),
         },
     }
+    if include_decision_records:
+        result["decision_records"] = decision_records
+    return result
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

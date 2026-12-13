@@ -140,7 +140,9 @@ def walk_forward(
     settings = mt._settings(settings)
     raw = vr.load_rows(sport, cutoff)
     settled = vr.terminal_only(sport, raw)
-    dataset = mt.build_dataset(sport, settled, cutoff)
+    dataset = mt.build_dataset(
+        sport, settled, cutoff, raw_rows=vr.load_raw_rows(sport, cutoff)
+    )
     rows = dataset["rows"]
     min_train = int(settings["min_train_samples"])
 

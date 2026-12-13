@@ -199,7 +199,7 @@ def evaluate_sport(
     # Terminal statuses are applied to the source rows, because a frozen dataset
     # row carries the score but no longer carries the provider's status code.
     settled = terminal_only(sport, raw)
-    dataset = mt.build_dataset(sport, settled, cutoff)
+    dataset = mt.build_dataset(sport, settled, cutoff, raw_rows=load_raw_rows(sport, cutoff))
     split = mt.chronological_split(dataset, settings)
 
     if len(split["train"]) < int(settings["min_train_samples"]):

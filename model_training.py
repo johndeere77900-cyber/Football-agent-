@@ -32,8 +32,29 @@ import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import config
+import fixture_identity
+import historical_target_policy
 import poisson_model
 import storage
+
+
+def _normalise_result_label(value: Optional[str], sport: str) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).lower()
+    mapping = {
+        "home_win": "home",
+        "away_win": "away",
+        "draw": "draw",
+        "home": "home",
+        "away": "away",
+    }
+    label = mapping.get(text)
+    if label is None:
+        return None
+    if sport != FOOTBALL and label == "draw":
+        return None
+    return label
 
 FOOTBALL = "football"
 BASKETBALL = "basketball"
@@ -161,18 +182,27 @@ def _team_keys(row: Dict[str, Any], sport: str) -> Tuple[Optional[str], Optional
 
 
 def build_dataset(
-    sport: str, rows: Iterable[Dict[str, Any]], cutoff: str
+    sport: str,
+    rows: Iterable[Dict[str, Any]],
+    cutoff: str,
+    raw_rows: Optional[Dict[Any, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Freeze completed rows strictly before ``cutoff`` into a versioned dataset.
 
     Rows are rejected (and the rejection counted) rather than repaired: a match
     without a usable kickoff, both identities and a completed score is not a
     training example.
+
+    ``raw_rows`` optionally maps ``(source, fixture_id)`` to the stored provider
+    payload. It is used only to recover the regulation score of an AET/PEN
+    fixture and to check the full-match score. A missing payload leaves the
+    regulation target unavailable; it is never guessed.
     """
     if sport not in SUPPORTED_SPORTS:
         raise TrainingError(f"unsupported sport: {sport}")
     cutoff_text = str(cutoff)
     accepted: List[Dict[str, Any]] = []
+    raw_rows = raw_rows or {}
     rejected = {
         "incomplete": 0,
         "no_kickoff": 0,
@@ -181,13 +211,13 @@ def build_dataset(
         "at_or_after_cutoff": 0,
         "duplicate": 0,
         "duplicate_fixture": 0,
+        "quarantined_identity": 0,
+        "unresolved_identity": 0,
+        "incomplete_target": 0,
+        "contradictory_target": 0,
     }
     seen = set()
-    # A match can be stored twice under different provider ids (the same fixture
-    # seen by two acquisition sources). Counting it twice would inflate every
-    # team's sample and let one result influence the fit more than once, so the
-    # same kickoff between the same two teams is kept exactly once.
-    seen_matches = set()
+    candidate_rows: List[Dict[str, Any]] = []
     for row in rows:
         kickoff = _kickoff(row, sport)
         if not kickoff:
@@ -208,11 +238,6 @@ def build_dataset(
         if not home or not away or home == away:
             rejected["no_identity"] += 1
             continue
-        match_key = (kickoff, home, away)
-        if match_key in seen_matches:
-            rejected["duplicate_fixture"] += 1
-            continue
-        seen_matches.add(match_key)
         key = (
             row.get("fixture_id") or row.get("game_id"),
             row.get("source"),
@@ -224,21 +249,83 @@ def build_dataset(
             rejected["duplicate"] += 1
             continue
         seen.add(key)
-        if sport == FOOTBALL:
-            home_score, away_score = int(row["home_goals"]), int(row["away_goals"])
-        else:
-            home_score, away_score = int(row["home_points"]), int(row["away_points"])
-        accepted.append(
+        candidate_rows.append(
             {
-                "fixture_key": "|".join(str(part) for part in key[:2]) + f"|{key[0]}",
+                "fixture_id": row.get("fixture_id") or row.get("game_id"),
+                "source": row.get("source"),
                 "league_id": row.get("league_id"),
                 "season": row.get("season"),
-                "kickoff": kickoff,
-                "home": home,
-                "away": away,
-                "home_score": home_score,
-                "away_score": away_score,
-                "source": row.get("source"),
+                "kickoff_at": kickoff,
+                "status_short": row.get("status_short"),
+                "home_team": row.get("home_team"),
+                "away_team": row.get("away_team"),
+                "home_team_id": row.get("home_team_id"),
+                "away_team_id": row.get("away_team_id"),
+                "canonical_home_id": row.get("canonical_home_id"),
+                "canonical_away_id": row.get("canonical_away_id"),
+                "home_goals": row.get("home_goals"),
+                "away_goals": row.get("away_goals"),
+                "home_points": row.get("home_points"),
+                "away_points": row.get("away_points"),
+                "provider_provenance": row.get("provider_provenance"),
+                "raw_sha256": None,
+            }
+        )
+
+    identity = fixture_identity.deduplicate_logical_fixtures(candidate_rows, sport)
+    rejected["quarantined_identity"] = identity["counts"]["quarantined"]
+    rejected["unresolved_identity"] = identity["counts"]["unresolved"]
+    rejected["duplicate_fixture"] += identity["counts"]["collapsed"]
+
+    for item in identity["accepted"]:
+        raw_key = (str(item.get("source") or ""), str(item.get("fixture_id")))
+        raw_fixture = raw_rows.get(raw_key)
+        targets = historical_target_policy.build_targets(
+            item, sport=sport, raw_fixture=raw_fixture
+        )
+        home_score = targets.get("full_home_score")
+        away_score = targets.get("full_away_score")
+        if home_score is None or away_score is None:
+            if targets.get("target_notes"):
+                rejected["contradictory_target"] += 1
+            else:
+                rejected["incomplete_target"] += 1
+            continue
+        fixture_key = item.get("logical_fixture_key") or (
+            f"{item.get('source')}|{item.get('fixture_id')}"
+        )
+        accepted.append(
+            {
+                "fixture_key": fixture_key,
+                "logical_fixture_key": item.get("logical_fixture_key"),
+                "identity_status": item.get("identity_status"),
+                "identity_policy_version": fixture_identity.LOGICAL_IDENTITY_POLICY_VERSION,
+                "league_id": item.get("league_id"),
+                "season": item.get("season"),
+                "kickoff": item.get("kickoff_at"),
+                "home": (
+                    item.get("canonical_home_id")
+                    or item.get("home_team_id")
+                    or item.get("home_team")
+                ),
+                "away": (
+                    item.get("canonical_away_id")
+                    or item.get("away_team_id")
+                    or item.get("away_team")
+                ),
+                "home_score": int(home_score),
+                "away_score": int(away_score),
+                "source": item.get("source"),
+                "provider_fixture_id": item.get("fixture_id"),
+                "source_provenance": item.get("source_provenance"),
+                "source_records": item.get("source_records") or [],
+                "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
+                "targets": targets,
+                "target_match_result": (
+                    targets.get("match_result")
+                    if sport == FOOTBALL
+                    else targets.get("moneyline")
+                ),
             }
         )
     accepted.sort(key=lambda r: (r["kickoff"], r["fixture_key"]))
@@ -257,6 +344,9 @@ def build_dataset(
         "rows": accepted,
         "row_count": len(accepted),
         "rejected": rejected,
+        "identity": identity["counts"],
+        "identity_policy_version": fixture_identity.LOGICAL_IDENTITY_POLICY_VERSION,
+        "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
         "fingerprint": fingerprint,
     }
 
@@ -606,21 +696,18 @@ def evaluate_model(
     outcomes: List[str] = []
     competitions: Dict[str, List[int]] = {}
     skipped = 0
+    missing_targets = 0
     for row in rows:
         prediction = predict(params, sport, row["home"], row["away"])
         if prediction is None:
             skipped += 1
             continue
-        if sport == FOOTBALL:
-            actual = (
-                "home"
-                if row["home_score"] > row["away_score"]
-                else "draw"
-                if row["home_score"] == row["away_score"]
-                else "away"
-            )
-        else:
-            actual = "home" if row["home_score"] > row["away_score"] else "away"
+        actual = _normalise_result_label(
+            historical_target_policy.target_match_result(row, sport), sport
+        )
+        if actual is None:
+            missing_targets += 1
+            continue
         probabilities.append(prediction)
         outcomes.append(actual)
         competitions.setdefault(str(row.get("league_id")), []).append(len(outcomes) - 1)
@@ -657,6 +744,7 @@ def evaluate_model(
     return {
         "samples": len(probabilities),
         "skipped_unseen_teams": skipped,
+        "missing_targets": missing_targets,
         "accuracy": correct / len(probabilities),
         "log_loss": _log_loss(probabilities, outcomes, labels),
         "brier": _brier(probabilities, outcomes, labels),
@@ -1144,25 +1232,27 @@ def _pick_metrics(params, sport: str, rows: Sequence[Dict[str, Any]]) -> Dict[st
     probabilities: List[Dict[str, float]] = []
     outcomes: List[str] = []
     skipped = 0
+    missing_targets = 0
     for row in rows:
         prediction = predict(params, sport, row["home"], row["away"])
         if prediction is None:
             skipped += 1
             continue
-        if sport == FOOTBALL:
-            actual = (
-                "home"
-                if row["home_score"] > row["away_score"]
-                else "draw"
-                if row["home_score"] == row["away_score"]
-                else "away"
-            )
-        else:
-            actual = "home" if row["home_score"] > row["away_score"] else "away"
+        actual = _normalise_result_label(
+            historical_target_policy.target_match_result(row, sport), sport
+        )
+        if actual is None:
+            missing_targets += 1
+            continue
         probabilities.append(prediction)
         outcomes.append(actual)
     if not probabilities:
-        return {"samples": 0, "skipped_unseen_teams": skipped, "accuracy": None}
+        return {
+            "samples": 0,
+            "skipped_unseen_teams": skipped,
+            "missing_targets": missing_targets,
+            "accuracy": None,
+        }
     correct = sum(
         1
         for probs, actual in zip(probabilities, outcomes)
@@ -1172,6 +1262,7 @@ def _pick_metrics(params, sport: str, rows: Sequence[Dict[str, Any]]) -> Dict[st
     return {
         "samples": len(outcomes),
         "skipped_unseen_teams": skipped,
+        "missing_targets": missing_targets,
         "correct": correct,
         "incorrect": len(outcomes) - correct,
         "accuracy": correct / len(outcomes),

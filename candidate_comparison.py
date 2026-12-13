@@ -579,6 +579,14 @@ def _basketball_block(
         record: Dict[str, Any] = {
             "kickoff": kickoff,
             "competition": str(league_id),
+            "season": game.get("season") if isinstance(game, dict) else None,
+            "game_id": game.get("id"),
+            "home_team_key": entry["home_key"],
+            "away_team_key": entry["away_key"],
+            "fixture_key": (
+                f"basketball|{league_id}|{kickoff}|"
+                + "|".join(sorted((entry["home_key"], entry["away_key"])))
+            ),
             "outcome": _basketball_outcome(game),
             "candidate": None,
             "incumbent": None,
@@ -677,7 +685,9 @@ def compare(
 
     raw = vr.load_rows(sport, cutoff)
     settled = vr.terminal_only(sport, raw)
-    dataset = mt.build_dataset(sport, settled, cutoff)
+    dataset = mt.build_dataset(
+        sport, settled, cutoff, raw_rows=vr.load_raw_rows(sport, cutoff)
+    )
     seasons = _league_seasons(sport)
 
     blocks: List[Dict[str, Any]] = []
