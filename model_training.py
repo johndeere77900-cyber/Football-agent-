@@ -64,6 +64,71 @@ SUPPORTED_SPORTS = (FOOTBALL, BASKETBALL)
 # with new rules never collides with (and silently reuses) an older artefact.
 TRAINING_RULES_VERSION = "r2"
 
+FOOTBALL_ARTIFACT_KIND = "football_poisson_strengths"
+BASKETBALL_ARTIFACT_KIND = "basketball_offence_defence"
+
+# The fitting target the live football path may load. A full-match artifact is a
+# goal-market model and must never serve 1X2 probabilities.
+FOOTBALL_LIVE_TARGET = "regulation"
+DEFAULT_FIT_TARGET = {FOOTBALL: "regulation", BASKETBALL: "final"}
+
+
+def football_target_provenance(params: Any) -> Optional[str]:
+    """The declared, verified fitting target of football parameters, or None.
+
+    Fails closed. A parameter set that does not name its target, names an
+    unsupported target, or was fitted under a different target-policy or
+    model-eligibility policy version is unverified. Its age, version string or
+    the absence of a target is never used to infer one.
+    """
+    if not isinstance(params, dict):
+        return None
+    if params.get("kind") != FOOTBALL_ARTIFACT_KIND:
+        return None
+    target = params.get("training_target")
+    if not isinstance(target, str) or target not in historical_target_policy.FIT_TARGETS:
+        return None
+    if params.get("target_policy_version") != historical_target_policy.TARGET_POLICY_VERSION:
+        return None
+    if (
+        params.get("model_eligibility_policy_version")
+        != fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+    ):
+        return None
+    return target
+
+
+def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Whether a stored artifact is a verified model the running code may use.
+
+    Legacy rows stay readable for audit, but a football row that cannot prove
+    which target it was fitted on is reported unverified and is refused by the
+    prediction and promotion paths. Basketball keeps its existing final-score
+    contract, so no new gate is added for it.
+    """
+    if not isinstance(artifact, dict):
+        return {"verified": False, "training_target": None, "reasons": ["NO_ARTIFACT"]}
+    sport = artifact.get("sport")
+    params = artifact.get("params") or {}
+    if sport == FOOTBALL:
+        target = football_target_provenance(params)
+        if target is None:
+            return {
+                "verified": False,
+                "training_target": None,
+                "reasons": ["UNVERIFIED_TARGET_PROVENANCE"],
+            }
+        return {"verified": True, "training_target": target, "reasons": []}
+    if sport == BASKETBALL:
+        verified = params.get("kind") == BASKETBALL_ARTIFACT_KIND
+        return {
+            "verified": verified,
+            "training_target": params.get("training_target"),
+            "reasons": [] if verified else ["UNSUPPORTED_ARTIFACT_KIND"],
+        }
+    return {"verified": False, "training_target": None, "reasons": ["UNSUPPORTED_SPORT"]}
+
+
 # A competition is only scored by the trained artefact when its teams have
 # enough repeated meetings for a strength estimate to mean anything. Cup and
 # international competitions (few matches per team, 400+ different teams) are
@@ -200,6 +265,94 @@ def model_eligible_rows(
         else:
             excluded["unresolved_identity"] += 1
     return eligible, excluded
+
+
+def target_fingerprint(
+    rows: Iterable[Dict[str, Any]], sport: str, target: str = "regulation"
+) -> str:
+    """Deterministic fingerprint of the rows and scores one target fit uses.
+
+    Only model-eligible rows with an explicit score for ``target`` are hashed,
+    together with the target name and the target-policy, model-eligibility and
+    identity policy versions. A regulation-score change therefore moves only
+    the regulation fingerprint, and a full-match-score change only the
+    full-match one. An unresolved identity contributes nothing.
+    """
+    if sport == FOOTBALL and target not in historical_target_policy.FIT_TARGETS:
+        raise TrainingError(f"unsupported football fitting target: {target}")
+    payload: List[Any] = []
+    for row in rows:
+        if not fixture_identity.is_model_eligible(row, sport):
+            continue
+        if sport == FOOTBALL:
+            scores = historical_target_policy.fitting_scores(row, target, sport)
+        else:
+            try:
+                scores = (int(row["home_score"]), int(row["away_score"]))
+            except (KeyError, TypeError, ValueError):
+                scores = None
+        if scores is None:
+            continue
+        payload.append(
+            [
+                row.get("fixture_key"),
+                row.get("kickoff"),
+                row.get("home"),
+                row.get("away"),
+                int(scores[0]),
+                int(scores[1]),
+            ]
+        )
+    document = {
+        "sport": sport,
+        "target": target,
+        "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
+        "model_eligibility_policy_version": (
+            fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+        ),
+        "identity_policy_version": fixture_identity.LOGICAL_IDENTITY_POLICY_VERSION,
+        "rows": payload,
+    }
+    return hashlib.sha256(
+        json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def dataset_fingerprints(dataset: Dict[str, Any]) -> Dict[str, str]:
+    """Every stored target fingerprint, with a legacy single-value fallback."""
+    stored = dataset.get("fingerprints")
+    if isinstance(stored, dict) and stored:
+        return {str(k): str(v) for k, v in stored.items()}
+    fallback = dataset.get("fingerprint")
+    sport = str(dataset.get("sport") or FOOTBALL)
+    if not fallback:
+        return {}
+    return {DEFAULT_FIT_TARGET.get(sport, "final"): str(fallback)}
+
+
+def fingerprint_for(dataset: Dict[str, Any], target: Optional[str] = None) -> str:
+    """The fingerprint for ``target``. Never borrows another target's value."""
+    sport = str(dataset.get("sport") or FOOTBALL)
+    resolved = target or DEFAULT_FIT_TARGET[sport]
+    value = dataset_fingerprints(dataset).get(resolved)
+    if not value:
+        raise TrainingError(
+            f"dataset has no {resolved}-target fingerprint; cannot version a {sport} model"
+        )
+    return value
+
+
+def artifact_version(sport: str, target: str, cutoff: Any, fingerprint: str) -> str:
+    """Target-aware artifact version identifier.
+
+    The target and its own fingerprint are part of the identifier, so a
+    regulation fit and a full-match fit of the same rows and cutoff can never
+    share a version.
+    """
+    return (
+        f"{sport}-{target}-{str(cutoff)[:10]}-{TRAINING_RULES_VERSION}"
+        f"-{str(fingerprint)[:10]}"
+    )
 
 
 def build_dataset(
@@ -401,17 +554,18 @@ def build_dataset(
         "full_match_fit_rows": len(eligible_for_model)
         - rejected["missing_full_match_target"],
     }
-    # The training fingerprint covers only rows a model may fit on, so adding
-    # an unresolved source row cannot change the identity of the fitted model.
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            [
-                [r["fixture_key"], r["kickoff"], r["home"], r["away"], r["home_score"], r["away_score"]]
-                for r in eligible_for_model
-            ],
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
+    # One fingerprint per fitting target, over the rows and scores that model
+    # actually fits. Only model-eligible rows are hashed, so adding an
+    # unresolved source row cannot change the identity of the fitted model.
+    fingerprints = {
+        target: target_fingerprint(eligible_for_model, sport, target)
+        for target in (
+            historical_target_policy.FIT_TARGETS
+            if sport == FOOTBALL
+            else (DEFAULT_FIT_TARGET[BASKETBALL],)
+        )
+    }
+    fingerprint = fingerprints[DEFAULT_FIT_TARGET[sport]]
     return {
         "sport": sport,
         "cutoff": cutoff_text,
@@ -424,6 +578,7 @@ def build_dataset(
         "eligibility": eligibility,
         "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
         "fingerprint": fingerprint,
+        "fingerprints": fingerprints,
     }
 
 
@@ -732,11 +887,12 @@ def predict_football(params: Dict[str, Any], home: str, away: str) -> Optional[D
     """Regulation-time 1X2 probabilities, or None when a side is unseen.
 
     An unseen team is refused rather than assigned a default strength: a made-up
-    strength is a fabricated prediction input. A parameter set fitted on
-    full-match goals is also refused, because its grid describes a different
-    target from the market being predicted.
+    strength is a fabricated prediction input. The parameter set must prove it
+    was fitted on the regulation score under the current target policy; a
+    legacy set with no target metadata fails closed instead of being treated as
+    regulation-trained.
     """
-    if str(params.get("training_target") or "regulation") != "regulation":
+    if football_target_provenance(params) != FOOTBALL_LIVE_TARGET:
         return None
     expected = _football_expected_goals(params, home, away)
     if expected is None:
@@ -784,10 +940,11 @@ def predict_football_full(
 ) -> Optional[Dict[str, float]]:
     """Expected goals from a full-match-fitted model, for goal markets.
 
-    Refused when the parameters were fitted on regulation scores, so a goal
-    market can never borrow the 1X2 model's target by accident.
+    Refused unless the parameters explicitly prove a full-match fit under the
+    current target policy, so a goal market can never borrow the 1X2 model's
+    target or a legacy artifact's missing metadata.
     """
-    if str(params.get("training_target") or "regulation") != "full":
+    if football_target_provenance(params) != "full":
         return None
     expected = _football_expected_goals(params, home, away)
     if expected is None:
@@ -1072,7 +1229,7 @@ def get_artifact(version: str) -> Optional[Dict[str, Any]]:
 def _row_to_artifact(row) -> Optional[Dict[str, Any]]:
     if not row:
         return None
-    return {
+    artifact = {
         "version": row[0],
         "sport": row[1],
         "status": row[2],
@@ -1085,6 +1242,9 @@ def _row_to_artifact(row) -> Optional[Dict[str, Any]]:
         "feature_version": row[9],
         "notes": row[10],
     }
+    # Every load states whether the row may be used as a verified model.
+    artifact["verification"] = artifact_verification(artifact)
+    return artifact
 
 
 def active_artifact(sport: str) -> Optional[Dict[str, Any]]:
@@ -1129,6 +1289,13 @@ def promote(version: str) -> Dict[str, Any]:
         raise TrainingError(f"unknown model version: {version}")
     if candidate["status"] not in ("candidate", "active", "retired"):
         raise TrainingError(f"version {version} has unusable status {candidate['status']!r}")
+    if candidate["sport"] == FOOTBALL:
+        provenance = football_target_provenance(candidate.get("params") or {})
+        if provenance != FOOTBALL_LIVE_TARGET:
+            raise TrainingError(
+                f"version {version} is not a verified {FOOTBALL_LIVE_TARGET}-trained "
+                f"football model (found {provenance!r}); retrain it before promotion."
+            )
     incumbent = active_artifact(candidate["sport"])
     conn, db_type = _connect()
     try:
@@ -1221,6 +1388,7 @@ def train_candidate(
     settings = _settings(settings)
     if dataset.get("sport") != sport:
         raise TrainingError("dataset sport does not match the training request.")
+    model_target = DEFAULT_FIT_TARGET[sport]
     split = chronological_split(dataset, settings)
     if len(split["train"]) < int(settings["min_train_samples"]):
         return {
@@ -1233,7 +1401,7 @@ def train_candidate(
             },
             "split_sizes": {k: len(v) for k, v in split.items()},
             "eligibility": dataset.get("eligibility"),
-            "training_target": "regulation" if sport == FOOTBALL else "final",
+            "training_target": model_target,
             "required_train_samples": int(settings["min_train_samples"]),
             "candidate": None,
             "decision": {"promote": False, "decision": "insufficient_evidence",
@@ -1261,17 +1429,15 @@ def train_candidate(
         incumbent_metrics = incumbent.get("metrics")
     decision = compare_candidate(validation, incumbent_metrics, settings)
 
-    version = (
-        f"{sport}-{str(dataset['cutoff'])[:10]}-{TRAINING_RULES_VERSION}"
-        f"-{dataset['fingerprint'][:10]}"
-    )
+    dataset_fingerprint = fingerprint_for(dataset, model_target)
+    version = artifact_version(sport, model_target, dataset["cutoff"], dataset_fingerprint)
     artifact = {
         "version": version,
         "sport": sport,
         "status": "candidate",
         "created_at": _now(),
         "training_cutoff": dataset["cutoff"],
-        "dataset_fingerprint": dataset["fingerprint"],
+        "dataset_fingerprint": dataset_fingerprint,
         "params": params,
         "metrics": {
             # The headline figure is the selection period, never a blend of the
@@ -1282,6 +1448,9 @@ def train_candidate(
             "holdout": holdout,
             "holdout_used_for_selection": False,
             "incumbent_on_validation": incumbent_metrics,
+            "incumbent_verification": (
+                artifact_verification(incumbent) if incumbent else None
+            ),
             "dataset_rows": dataset.get("row_count"),
             "train_samples": len(split["train"]),
             "decision": decision["decision"],
@@ -1297,14 +1466,15 @@ def train_candidate(
         "status": "trained",
         "version": version,
         "dataset": {
-            "fingerprint": dataset.get("fingerprint"),
+            "fingerprint": dataset_fingerprint,
+            "fingerprints": dataset_fingerprints(dataset),
             "rows": dataset.get("row_count"),
             "cutoff": dataset.get("cutoff"),
             "rejected": dataset.get("rejected"),
             "eligibility": dataset.get("eligibility"),
         },
         "split_sizes": {k: len(v) for k, v in split.items()},
-        "training_target": "regulation" if sport == FOOTBALL else "final",
+        "training_target": model_target,
         "candidate": saved,
         "metrics": artifact["metrics"],
         "decision": decision,
@@ -1559,6 +1729,12 @@ __all__ = [
     "TrainingError",
     "build_dataset",
     "chronological_split",
+    "target_fingerprint",
+    "dataset_fingerprints",
+    "fingerprint_for",
+    "artifact_version",
+    "football_target_provenance",
+    "artifact_verification",
     "fit_football_model",
     "fit_basketball_model",
     "model_eligible_rows",

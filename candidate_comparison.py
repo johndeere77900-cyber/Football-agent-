@@ -783,6 +783,7 @@ def compare(
             "training_rows": dataset["row_count"],
             "rejected": dataset["rejected"],
             "fingerprint": dataset["fingerprint"],
+            "fingerprints": dataset.get("fingerprints"),
         },
         "per_competition_fixtures": per_competition,
         "primary_market": "match_result_1x2" if sport == "football" else "moneyline",

@@ -161,7 +161,10 @@ def walk_forward(
         "eligibility": dataset.get("eligibility"),
         "training_target": "regulation" if sport == "football" else "final",
         "rejected": dataset["rejected"],
-        "dataset_fingerprint": dataset["fingerprint"],
+        "dataset_fingerprint": mt.fingerprint_for(
+            dataset, "regulation" if sport == "football" else "final"
+        ),
+        "dataset_fingerprints": dataset.get("fingerprints"),
         "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
         "primary_market": "match_result_1x2" if sport == "football" else "moneyline",
         "fold_count_requested": folds,

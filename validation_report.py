@@ -32,6 +32,8 @@ import os
 from typing import Any, Dict, List, Optional, Sequence
 
 import model_training as mt
+import fixture_identity
+import historical_target_policy
 
 # Football and basketball terminal statuses. A fixture that was postponed,
 # abandoned or suspended is never evidence of predictive accuracy.
@@ -156,6 +158,13 @@ def baseline_params(sport: str, train_rows: Sequence[Dict[str, Any]]) -> Dict[st
     if sport == "football":
         params.update(
             kind="football_poisson_strengths",
+            # The baseline is constructed from regulation scores here, so it
+            # declares the same verified provenance a fitted model must carry.
+            training_target="regulation",
+            target_policy_version=historical_target_policy.TARGET_POLICY_VERSION,
+            model_eligibility_policy_version=(
+                fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+            ),
             league_home_goals=sum(r["home_score"] for r in train_rows) / len(train_rows),
             league_away_goals=sum(r["away_score"] for r in train_rows) / len(train_rows),
         )
@@ -244,7 +253,10 @@ def evaluate_sport(
         "date_range": [dataset["rows"][0]["kickoff"], dataset["rows"][-1]["kickoff"]]
         if dataset["rows"]
         else None,
-        "dataset_fingerprint": dataset["fingerprint"],
+        "dataset_fingerprint": mt.fingerprint_for(
+            dataset, "regulation" if sport == "football" else "final"
+        ),
+        "dataset_fingerprints": dataset.get("fingerprints"),
         "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
         "primary_market": "match_result_1x2" if sport == "football" else "moneyline",
         "candidate_params_summary": {
@@ -270,10 +282,16 @@ def evaluate_sport(
     }
 
     if incumbent and isinstance(incumbent.get("params"), dict):
+        verification = mt.artifact_verification(incumbent)
         entry["incumbent"] = {
             "version": incumbent.get("version"),
             "training_cutoff": incumbent.get("training_cutoff"),
             "dataset_fingerprint": incumbent.get("dataset_fingerprint"),
+            # A legacy artefact without verified target provenance scores no
+            # samples and is reported as unverified, never as a valid incumbent.
+            "artifact_verified": verification["verified"],
+            "incumbent_training_target": verification["training_target"],
+            "verification_reasons": verification["reasons"],
             "validation": _cohort(
                 incumbent["params"], sport, split["validation"], "incumbent_validation"
             ),

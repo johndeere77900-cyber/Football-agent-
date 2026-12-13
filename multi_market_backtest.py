@@ -783,7 +783,12 @@ def walk_forward_markets(
         dataset = mt.build_dataset(sport, settled, cutoff)
     all_rows = dataset["rows"]
     rows, _excluded_identity = mt.model_eligible_rows(all_rows, sport)
-    model_version = f"candidate-football-strengths:{str(dataset.get('fingerprint') or '')[:12]}"
+    fingerprints = mt.dataset_fingerprints(dataset)
+    model_version = (
+        "candidate-football-strengths:"
+        f"regulation={str(fingerprints.get('regulation') or '')[:12]}:"
+        f"full={str(fingerprints.get('full') or '')[:12]}"
+    )
     regulation = regulation_score_index(sport, cutoff, settled)
 
     base: Dict[str, Any] = {
@@ -794,6 +799,7 @@ def walk_forward_markets(
         "dataset_rows": len(all_rows),
         "identity_eligible_rows": len(rows),
         "dataset_fingerprint": dataset["fingerprint"],
+        "dataset_fingerprints": fingerprints,
         "rejected": dataset["rejected"],
         "date_range": [rows[0]["kickoff"], rows[-1]["kickoff"]] if rows else None,
         "min_samples": threshold,

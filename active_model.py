@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
+import model_training
+
 _CACHE_TTL_SECONDS = 60.0
 _cache: Dict[str, Dict[str, Any]] = {}
 _lock = threading.Lock()
@@ -122,6 +124,10 @@ def football_features(
         return None
     params = artifact.get("params") or {}
     if params.get("kind") != "football_poisson_strengths":
+        return None
+    # Fail closed: only a verified regulation-trained artifact may feed the 1X2
+    # path. A legacy row with no target metadata is not treated as regulation.
+    if model_training.football_target_provenance(params) != "regulation":
         return None
     if league_id is not None:
         competition = (params.get("competitions") or {}).get(str(league_id))

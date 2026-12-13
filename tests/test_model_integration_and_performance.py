@@ -72,6 +72,13 @@ def _artifact():
         "feature_version": "v3.0.0",
         "params": {
             "kind": "football_poisson_strengths",
+            # A live artifact must prove its regulation target and policy
+            # provenance; a legacy row without it is refused (see P2 tests).
+            "training_target": "regulation",
+            "target_policy_version": mt.historical_target_policy.TARGET_POLICY_VERSION,
+            "model_eligibility_policy_version": (
+                mt.fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+            ),
             "league_home_goals": 1.6,
             "league_away_goals": 1.1,
             "attack": {"arsenal": 1.4, "chelsea": 0.9},

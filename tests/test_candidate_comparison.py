@@ -10,6 +10,8 @@ import math
 
 import calibration_candidates as cc
 import candidate_comparison as comp
+import fixture_identity
+import historical_target_policy
 
 
 def _record(kickoff: str, outcome: str, candidate: dict, incumbent: dict | None = None) -> dict:
@@ -198,6 +200,11 @@ def _artifact_with_competitions(competitions: dict) -> dict:
         "version": "football-test",
         "params": {
             "kind": "football_poisson_strengths",
+            "training_target": "regulation",
+            "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
+            "model_eligibility_policy_version": (
+                fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+            ),
             "league_home_goals": 1.5,
             "league_away_goals": 1.2,
             "attack": {"alpha": 1.1, "bravo": 0.9},
