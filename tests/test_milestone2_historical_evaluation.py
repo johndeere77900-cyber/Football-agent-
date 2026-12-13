@@ -342,6 +342,27 @@ def test_fixture_records_reconcile_with_aggregate_report(temp_db):
     assert report["by_market"]["selector"]["abstained"] == 1
 
 
+def test_incumbent_and_candidate_share_every_scored_fixture():
+    records = [
+        {
+            "outcome": "home",
+            "candidate": {"home": 0.6, "draw": 0.2, "away": 0.2},
+            "incumbent": {"home": 0.5, "draw": 0.3, "away": 0.2},
+        },
+        {
+            "outcome": "away",
+            "candidate": {"home": 0.3, "draw": 0.2, "away": 0.5},
+            "incumbent": {"home": 0.4, "draw": 0.3, "away": 0.3},
+        },
+    ]
+    report = candidate_comparison.summarise(records)
+    assert report["candidate"]["evaluated"] == 2
+    assert report["incumbent"]["evaluated"] == 2
+    assert report["candidate"]["samples"] == 2
+    assert report["incumbent"]["samples"] == 2
+    assert report["paired"]["pairs"] == 2
+
+
 def test_candidate_and_incumbent_are_reported_on_the_same_fixture_population(monkeypatch):
     fake_multi = {
         "status": "EVALUATED",
