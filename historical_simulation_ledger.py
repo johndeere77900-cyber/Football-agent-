@@ -397,16 +397,29 @@ def persist_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def get_records(
-    simulation_run_id: str, *, market: Optional[str] = None, limit: Optional[int] = None
+    simulation_run_id: Optional[str] = None,
+    *,
+    sport: Optional[str] = None,
+    market: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     ensure_schema()
     conn, db_type = storage._connect()
     placeholder = "%s" if db_type == "postgres" else "?"
-    sql = f"SELECT * FROM {TABLE} WHERE simulation_run_id = {placeholder}"
-    params: List[Any] = [simulation_run_id]
-    if market:
-        sql += f" AND market = {placeholder}"
+    conditions: List[str] = []
+    params: List[Any] = []
+    if simulation_run_id is not None:
+        conditions.append(f"simulation_run_id = {placeholder}")
+        params.append(simulation_run_id)
+    if sport is not None:
+        conditions.append(f"sport = {placeholder}")
+        params.append(str(sport).lower())
+    if market is not None:
+        conditions.append(f"market = {placeholder}")
         params.append(market)
+    sql = f"SELECT * FROM {TABLE}"
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
     sql += " ORDER BY logical_fixture_key, market, selection"
     if limit is not None:
         sql += f" LIMIT {int(limit)}"

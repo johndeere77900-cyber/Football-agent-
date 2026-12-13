@@ -585,14 +585,20 @@ def _historical_simulation_record_to_market_row(
             return None
     if settlement not in ("WON", "LOST"):
         return None
-    if model_version is not None and record.get("model_version") not in (None, model_version):
+    record_model_version = record.get("model_version")
+    if record_model_version is None:
         return None
-    if feature_version is not None and record.get("feature_version") not in (None, feature_version):
+    if model_version is not None and record_model_version != model_version:
         return None
-    if settlement_policy_version is not None and record.get("settlement_policy_version") not in (
-        None,
-        settlement_policy_version,
-    ):
+    record_feature_version = record.get("feature_version")
+    if record_feature_version is None:
+        return None
+    if feature_version is not None and record_feature_version != feature_version:
+        return None
+    record_settlement_policy = record.get("settlement_policy_version")
+    if record_settlement_policy is None:
+        return None
+    if settlement_policy_version is not None and record_settlement_policy != settlement_policy_version:
         return None
 
     from time_utils import parse_utc_datetime
@@ -604,11 +610,12 @@ def _historical_simulation_record_to_market_row(
         if cutoff_dt is None or decision_dt is None or not decision_dt < cutoff_dt:
             return None
     training_cutoff = record.get("training_cutoff")
-    if training_cutoff is not None and decision_ts is not None:
-        training_dt = parse_utc_datetime(training_cutoff)
-        decision_dt = parse_utc_datetime(decision_ts)
-        if training_dt is None or decision_dt is None or not training_dt < decision_dt:
-            return None
+    if training_cutoff is None or decision_ts is None:
+        return None
+    training_dt = parse_utc_datetime(training_cutoff)
+    decision_dt = parse_utc_datetime(decision_ts)
+    if training_dt is None or decision_dt is None or not training_dt < decision_dt:
+        return None
 
     probabilities = record.get("probabilities")
     if isinstance(probabilities, str):
@@ -726,13 +733,13 @@ def load_historical_simulation_evidence(
 ) -> List[Dict[str, Any]]:
     if records is None:
         records = kwargs.get("rows") or kwargs.get("historical_rows") or kwargs.get("historical_records")
-    if records is None and simulation_run_id is not None:
-        try:
-            import historical_simulation_ledger
+    if records is None:
+        import historical_simulation_ledger
 
+        if simulation_run_id is not None:
             records = historical_simulation_ledger.get_records(simulation_run_id, market=market)
-        except Exception:
-            records = []
+        elif sport is not None:
+            records = historical_simulation_ledger.get_records(sport=sport, market=market)
     return historical_simulation_records_to_market_rows(
         records or [],
         sport=sport,

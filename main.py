@@ -1904,6 +1904,10 @@ def predict_fixture(
     # probabilities and never changes the grading rules.
     import market_intelligence
 
+    import historical_simulation_ledger
+
+    historical_records = historical_simulation_ledger.get_records(sport="football")
+
     market_intelligence.attach_market_selection(
         result,
         sport="football",
@@ -1912,6 +1916,9 @@ def predict_fixture(
         league_id=league["id"],
         markets=prediction.get("markets") or markets,
         market_analysis=prediction.get("market_analysis"),
+        model_version=prediction.get("model_version"),
+        feature_version=prediction.get("feature_version") or getattr(config, "FEATURE_VERSION", None),
+        historical_simulation_records=historical_records,
     )
     return result
 

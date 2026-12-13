@@ -1760,6 +1760,10 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
             row, RuntimeError(str(reason)), "model_error", max_retries=MAX_PREMATCH_RETRIES
         )
 
+    import historical_simulation_ledger
+
+    historical_records = historical_simulation_ledger.get_records(sport="basketball")
+
     import market_intelligence
 
     market_intelligence.attach_market_selection(
@@ -1769,6 +1773,9 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
         fixture_id=game_id,
         league_id=row.get("league_id"),
         evidence_cutoff=timestamp,
+        model_version=prediction.get("model_version"),
+        feature_version=prediction.get("feature_version") or getattr(config, "FEATURE_VERSION", None),
+        historical_simulation_records=historical_records,
     )
 
     exact_inputs = prediction.get("model_inputs")
@@ -2480,6 +2487,10 @@ def _basketball_inplay_snapshot(
         # Never persist a pre-match view under a LIVE context.
         return None
 
+    import historical_simulation_ledger
+
+    historical_records = historical_simulation_ledger.get_records(sport="basketball")
+
     import market_intelligence
 
     market_intelligence.attach_market_selection(
@@ -2489,6 +2500,9 @@ def _basketball_inplay_snapshot(
         fixture_id=int(row["provider_fixture_id"]),
         league_id=row.get("league_id"),
         evidence_cutoff=timestamp,
+        model_version=prediction.get("model_version"),
+        feature_version=prediction.get("feature_version") or getattr(config, "FEATURE_VERSION", None),
+        historical_simulation_records=historical_records,
     )
 
     bucket = int(live_state["remaining_seconds"]) // (INPLAY_CYCLE_BUCKET_MINUTES * 60)
