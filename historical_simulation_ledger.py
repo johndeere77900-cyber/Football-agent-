@@ -41,6 +41,10 @@ class HistoricalSimulationSchemaMissing(RuntimeError):
     """PostgreSQL lacks the reviewed historical simulation ledger schema."""
 
 
+class HistoricalSimulationConflict(ValueError):
+    """A conflicting historical simulation record already exists."""
+
+
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat()
 
@@ -277,25 +281,87 @@ def _insert(conn, db_type: str, item: Dict[str, Any]) -> bool:
         cur.close()
 
 
+def _record_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """Return True when a stored row carries the same simulation payload."""
+    checks = (
+        ("simulation_run_id", item.get("simulation_run_id"), row.get("simulation_run_id")),
+        ("sport", item.get("sport") or "football", row.get("sport")),
+        ("competition", item.get("competition"), row.get("competition")),
+        ("season", None if item.get("season") is None else str(item.get("season")), row.get("season")),
+        ("logical_fixture_key", item.get("logical_fixture_key") or item.get("fixture_key"), row.get("logical_fixture_key")),
+        ("kickoff_at", item.get("kickoff_at"), row.get("kickoff_at")),
+        ("decision_timestamp", item.get("decision_timestamp"), row.get("decision_timestamp")),
+        ("fold_id", item.get("fold_id"), row.get("fold_id")),
+        ("training_cutoff", item.get("training_cutoff"), row.get("training_cutoff")),
+        ("model_version", item.get("model_version"), row.get("model_version")),
+        ("feature_version", item.get("feature_version"), row.get("feature_version")),
+        ("market", item.get("market"), row.get("market")),
+        ("selection", item.get("selection"), row.get("selection")),
+        ("line", item.get("line"), row.get("line")),
+        ("settlement_status", item.get("settlement_status") or "UNSETTLED", row.get("settlement_status")),
+        ("exclusion_reason", item.get("exclusion_reason"), row.get("exclusion_reason")),
+        ("abstention_reason", item.get("abstention_reason"), row.get("abstention_reason")),
+    )
+    for _name, left, right in checks:
+        if left != right:
+            return False
+    if _json(item.get("probabilities") or item.get("probabilities_json")) != row.get("probabilities_json"):
+        return False
+    if _json(item.get("actual_outcome") or item.get("actual_outcome_json")) != row.get("actual_outcome_json"):
+        return False
+    if _json(item.get("source_provenance") or item.get("source_provenance_json")) != row.get("source_provenance_json"):
+        return False
+    return True
+
+
 def persist_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    """Insert records idempotently and return insertion counts."""
+    """Insert records idempotently and return insertion counts.
+
+    A retry with an identical payload is idempotent. A payload that reuses an
+    existing record key but changes any auditable field is rejected instead of
+    silently overwriting the stored row.
+    """
     items = [_normalise(record) for record in records if isinstance(record, dict)]
     if not items:
         return {"submitted": 0, "inserted": 0, "existing": 0}
     ensure_schema()
     conn, db_type = storage._connect()
     inserted = 0
+    existing = 0
     try:
         for item in items:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    f"SELECT * FROM {TABLE} WHERE record_key = {placeholder}",
+                    (item["record_key"],),
+                )
+                names = [description[0] for description in cur.description]
+                rows = [dict(zip(names, row)) for row in cur.fetchall()]
+            finally:
+                cur.close()
+            if rows:
+                if not _record_matches(item, rows[0]):
+                    raise HistoricalSimulationConflict(
+                        f"conflicting historical simulation record for key {item['record_key']}"
+                    )
+                existing += 1
+                continue
             if _insert(conn, db_type, item):
                 inserted += 1
+            else:
+                existing += 1
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     return {
         "submitted": len(items),
         "inserted": inserted,
-        "existing": len(items) - inserted,
+        "existing": existing,
     }
 
 
@@ -382,6 +448,7 @@ __all__ = [
     "SIMULATION_PREDICTION_KIND",
     "SETTLEMENT_POLICY_VERSION",
     "HistoricalSimulationSchemaMissing",
+    "HistoricalSimulationConflict",
     "record_key",
     "ensure_schema",
     "persist_records",

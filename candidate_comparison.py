@@ -600,6 +600,11 @@ def _basketball_block(
     for entry in selected:
         game = entry["game"]
         kickoff = str(entry["kickoff"])
+        home_score = _basketball_side_score(game, "home")
+        away_score = _basketball_side_score(game, "away")
+        actual_total = None
+        if home_score is not None and away_score is not None:
+            actual_total = home_score + away_score
         record: Dict[str, Any] = {
             "kickoff": kickoff,
             "competition": str(league_id),
@@ -612,8 +617,11 @@ def _basketball_block(
                 + "|".join(sorted((entry["home_key"], entry["away_key"])))
             ),
             "outcome": _basketball_outcome(game),
+            "actual_total": actual_total,
             "candidate": None,
             "incumbent": None,
+            "candidate_total": None,
+            "incumbent_total": None,
         }
         prediction = mt.predict_basketball(params, entry["home_key"], entry["away_key"])
         if record["outcome"] and prediction is not None:
@@ -621,6 +629,14 @@ def _basketball_block(
                 {"home_win": prediction["home_win"], "away_win": prediction["away_win"]},
                 BASKETBALL_LABELS,
             )
+            expected_total = prediction.get("expected_total_points")
+            if expected_total is not None:
+                over_prob = basketball_model._over_probability(
+                    expected_total, basketball_model.TOTAL_LINE
+                )
+                record["candidate_total"] = _normalise_probs(
+                    {"over": over_prob, "under": 1.0 - over_prob}, ("over", "under")
+                )
         # The incumbent's raw moneyline is the production arithmetic on the same
         # point-in-time averages: mean of own scoring and opponent conceding plus
         # the configured home advantage, passed through the engine's own sigmoid.
@@ -635,6 +651,11 @@ def _basketball_block(
             p_home = basketball_model._win_probability(expected_home - expected_away)
             record["incumbent"] = _normalise_probs(
                 {"home_win": p_home, "away_win": 1.0 - p_home}, BASKETBALL_LABELS
+            )
+            total_expected = expected_home + expected_away
+            over_prob = basketball_model._over_probability(total_expected, basketball_model.TOTAL_LINE)
+            record["incumbent_total"] = _normalise_probs(
+                {"over": over_prob, "under": 1.0 - over_prob}, ("over", "under")
             )
             if len(parity_deltas) < 25:
                 try:

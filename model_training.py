@@ -957,17 +957,21 @@ def predict_basketball(params: Dict[str, Any], home: str, away: str) -> Optional
     defence = params.get("defence") or {}
     if home not in offence or away not in offence or home not in defence or away not in defence:
         return None
-    margin = _basketball_margin(
-        offence,
-        defence,
-        params["league_average_points"],
-        params["home_edge"],
-        home,
-        away,
-    )
+    league_avg = float(params["league_average_points"])
+    home_edge = float(params["home_edge"])
+    expected_home = league_avg * offence[home] * defence[away] + home_edge / 2.0
+    expected_away = league_avg * offence[away] * defence[home] - home_edge / 2.0
+    margin = expected_home - expected_away
     std = max(float(params.get("margin_std_dev") or 12.0), 1e-6)
     home_win = 0.5 * (1.0 + math.erf(margin / (std * math.sqrt(2))))
-    return {"home_win": home_win, "away_win": 1.0 - home_win, "expected_margin": margin}
+    return {
+        "home_win": home_win,
+        "away_win": 1.0 - home_win,
+        "expected_margin": margin,
+        "expected_home_points": expected_home,
+        "expected_away_points": expected_away,
+        "expected_total_points": expected_home + expected_away,
+    }
 
 
 def predict(params: Dict[str, Any], sport: str, home: str, away: str) -> Optional[Dict[str, float]]:
