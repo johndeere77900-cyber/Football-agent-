@@ -1918,6 +1918,7 @@ def predict_fixture(
         market_analysis=prediction.get("market_analysis"),
         model_version=prediction.get("model_version"),
         feature_version=prediction.get("feature_version") or getattr(config, "FEATURE_VERSION", None),
+        settlement_policy_version=historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
         historical_simulation_records=historical_records,
     )
     return result

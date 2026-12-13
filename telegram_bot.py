@@ -2525,6 +2525,10 @@ def _simple_entry(prediction, sport="football"):
         "reason": reason,
         "selected": selected_count,
         "abstained": abstained_count,
+        "selection_not_recorded": (not is_selected) and (
+            not selection
+            or status in ("METADATA_MISSING", "UNAVAILABLE", "")
+        ),
     }
 
 
@@ -2545,13 +2549,15 @@ def format_predictions_simple(predictions, sport="football"):
     sport_label = str(sport or "football").upper()
     if sport_label == "FOOTBALL":
         sport_label = "FOOTBALL"
-    lines = [f"{sport_label} — PREDICTIONS", ""]
+    lines = [f"{sport_label} — predictions", ""]
     for index, entry in enumerate(entries, start=1):
-        lines.append(f"{index}. {entry['home']} vs {entry['away']}")
+        lines.append(f"Fixture: {entry['home']} vs {entry['away']}")
         comp_kickoff = " · ".join(part for part in (entry["competition"], entry["kickoff"]) if part)
         if comp_kickoff:
             lines.append(f"   {comp_kickoff}")
         lines.append("")
+        if entry.get("selection_not_recorded"):
+            lines.append("Best Market: SELECTION NOT RECORDED")
         lines.append(f"PICK: {entry['pick']}")
         lines.append(f"Probability: {entry['probability']}")
         lines.append(f"Confidence: {entry['confidence']}")

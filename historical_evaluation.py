@@ -248,8 +248,6 @@ def _basketball_decision_records(
         mv = record.get("model_version")
         if mv is None:
             mv = model_version
-        if mv is None:
-            mv = EVALUATOR_VERSION
         fv = record.get("feature_version")
         if fv is None:
             fv = feature_version_default
@@ -440,8 +438,6 @@ def evaluate_basketball(
     if include_decision_records and include_incumbent:
         decision_records = _basketball_decision_records(
             incumbent.get("records") or [],
-            model_version=None,
-            training_cutoff=None,
             total_line=valid_total_line,
         )
     candidate = walk.get("candidate") or {}
