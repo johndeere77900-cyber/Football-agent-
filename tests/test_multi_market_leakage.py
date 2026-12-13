@@ -279,6 +279,8 @@ def test_walk_forward_reports_leakage_and_settlement_accounting(monkeypatch):
                 "kickoff": (start + datetime.timedelta(hours=6 * index)).isoformat(),
                 "home": teams[index % 8],
                 "away": teams[(index + 1) % 8],
+                "canonical_home_id": f"team_{teams[index % 8]}",
+                "canonical_away_id": f"team_{teams[(index + 1) % 8]}",
                 "home_score": (index * 7 + 3) % 4,
                 "away_score": (index * 5 + 1) % 3,
                 "league_id": "39" if index % 2 else "78",

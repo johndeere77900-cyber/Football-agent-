@@ -34,6 +34,9 @@ def _football_rows(days=60):
                 "status_short": "FT",
                 "home_team": home,
                 "away_team": away,
+                # A football training row needs verified canonical identities.
+                "canonical_home_id": home,
+                "canonical_away_id": away,
                 "home_goals": home_goals,
                 "away_goals": away_goals,
             }
@@ -128,11 +131,29 @@ def test_evaluation_reports_honest_metrics():
     metrics_unseen = mt.evaluate_model(
         params,
         "football",
-        [{"home": "Zero", "away": "One", "home_score": 1, "away_score": 0, "league_id": 39}],
+        [
+            {
+                "home": "Zero",
+                "away": "One",
+                "canonical_home_id": "Zero",
+                "canonical_away_id": "One",
+                "home_score": 1,
+                "away_score": 0,
+                "league_id": 39,
+            }
+        ],
     )
     assert metrics_unseen["samples"] == 0
     assert metrics_unseen["skipped_unseen_teams"] == 1
     assert metrics_unseen["accuracy"] is None
+    # A row without canonical identities is excluded before prediction.
+    metrics_ineligible = mt.evaluate_model(
+        params,
+        "football",
+        [{"home": "Zero", "away": "One", "home_score": 1, "away_score": 0}],
+    )
+    assert metrics_ineligible["samples"] == 0
+    assert metrics_ineligible["excluded_ineligible_identity"] == 1
 
 
 def test_promotion_gate_requires_evidence_and_no_regression():

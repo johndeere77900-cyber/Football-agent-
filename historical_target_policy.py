@@ -32,6 +32,11 @@ TARGET_POLICY_VERSION = "historical-targets-v1"
 FOOTBALL_RESULT_MARKETS = ("match_result", "double_chance")
 FOOTBALL_FULL_MARKETS = ("over_under", "btts", "team_goals", "scoreline")
 
+# The two football fitting targets. A regulation model predicts 1X2 and double
+# chance; a full-match model predicts totals, BTTS and team goals. They are
+# never swapped, because their training and settlement definitions differ.
+FIT_TARGETS = ("regulation", "full")
+
 
 def _pair(value: Any) -> Optional[Tuple[int, int]]:
     if not isinstance(value, (tuple, list)) or len(value) != 2:
@@ -203,6 +208,60 @@ def basketball_targets(
     }
 
 
+def _int_score(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def fitting_scores(
+    row: Dict[str, Any], target: str = "regulation", sport: str = "football"
+) -> Optional[Tuple[int, int]]:
+    """The score pair a target-specific football model may fit on.
+
+    ``regulation`` returns only an explicit 90-minute score. For an AET/PEN row
+    the full-match score is never used as a regulation score, so a row without
+    a stored ``score.fulltime`` is excluded. ``full`` returns the full-match
+    score without shootout goals. Basketball has one target: final points.
+    """
+    if target not in FIT_TARGETS:
+        raise ValueError(f"unknown fitting target: {target}")
+    if str(sport).lower() == "basketball":
+        return _pair((row.get("home_score"), row.get("away_score")))
+
+    targets = row.get("targets")
+    if target == "full":
+        if isinstance(targets, dict):
+            home = _int_score(targets.get("full_home_score"))
+            away = _int_score(targets.get("full_away_score"))
+        else:
+            home = _int_score(row.get("full_home_score"))
+            away = _int_score(row.get("full_away_score"))
+            if home is None or away is None:
+                home = _int_score(row.get("home_score"))
+                away = _int_score(row.get("away_score"))
+        return (home, away) if home is not None and away is not None else None
+
+    if isinstance(targets, dict):
+        home = _int_score(targets.get("regulation_home_score"))
+        away = _int_score(targets.get("regulation_away_score"))
+        return (home, away) if home is not None and away is not None else None
+
+    home = _int_score(row.get("regulation_home_score"))
+    away = _int_score(row.get("regulation_away_score"))
+    if home is not None and away is not None:
+        return home, away
+    # No explicit target record: a row that did not need extra time has one
+    # score, but an AET/PEN row must supply its regulation score explicitly.
+    if _football_status(row) in ("AET", "PEN"):
+        return None
+    return _pair((row.get("home_score"), row.get("away_score")))
+
+
 def build_targets(
     row: Dict[str, Any],
     sport: str = "football",
@@ -241,6 +300,8 @@ def target_match_result(row: Dict[str, Any], sport: str = "football") -> Optiona
 
 __all__ = [
     "TARGET_POLICY_VERSION",
+    "FIT_TARGETS",
+    "fitting_scores",
     "build_targets",
     "football_targets",
     "basketball_targets",

@@ -131,7 +131,20 @@ def evaluate_football(
             "unresolved_identity_records": multi.get(
                 "unresolved_identity_records", 0
             ),
+            "identity_eligible_rows": (multi.get("eligibility") or {}).get(
+                "model_eligible_rows", 0
+            ),
+            "regulation_fit_rows": (multi.get("eligibility") or {}).get(
+                "regulation_fit_rows", 0
+            ),
+            "full_match_fit_rows": (multi.get("eligibility") or {}).get(
+                "full_match_fit_rows", 0
+            ),
         },
+        "training_targets": multi.get("training_targets"),
+        "model_eligibility_policy_version": multi.get(
+            "model_eligibility_policy_version"
+        ),
         "fold_coverage": _fold_coverage(multi),
         "minimum_samples": minimum_samples,
         "sample_sufficient": sample_sufficient,

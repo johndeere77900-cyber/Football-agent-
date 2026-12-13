@@ -199,6 +199,8 @@ def _synthetic_rows(count=400):
                 "kickoff": kickoff,
                 "home": home,
                 "away": away,
+                "canonical_home_id": f"team_{home}",
+                "canonical_away_id": f"team_{away}",
                 "home_score": (index * 7 + 3) % 4,
                 "away_score": (index * 5 + 1) % 3,
                 "league_id": "39" if index % 2 else "78",

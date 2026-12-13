@@ -31,6 +31,7 @@ import json
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 LOGICAL_IDENTITY_POLICY_VERSION = "logical-fixture-identity-v1"
+MODEL_ELIGIBILITY_POLICY_VERSION = "model-eligibility-v1"
 
 
 def _parse_instant(value: Any) -> Optional[_dt.datetime]:
@@ -156,6 +157,45 @@ def logical_fixture_key(record: Dict[str, Any], sport: str = "football") -> Opti
     if not home or not away or home == away or not competition or not kickoff:
         return None
     return (str(sport), competition, kickoff, min(home, away), max(home, away))
+
+
+def model_eligibility(record: Dict[str, Any], sport: str = "football") -> str:
+    """One eligibility rule for every model-fit and prediction entry point.
+
+    Football requires both verified canonical team ids. A provider id or a
+    display name is never accepted as a canonical identity, so a name-only row
+    is reported as ``UNRESOLVED`` and cannot reach a fitted parameter.
+
+    Basketball keeps its existing final-score semantics: a stored team key is
+    enough, because basketball historical rows carry provider team ids and have
+    no canonical identity step in this pipeline.
+    """
+    status = str(record.get("identity_status") or "").strip().upper()
+    if status == "QUARANTINED":
+        return "QUARANTINED"
+    if str(sport).lower() == "basketball":
+        home = (
+            record.get("home")
+            or record.get("home_team_id")
+            or record.get("home_team")
+        )
+        away = (
+            record.get("away")
+            or record.get("away_team_id")
+            or record.get("away_team")
+        )
+        if home is not None and away is not None and str(home) != str(away):
+            return "ELIGIBLE"
+        return "UNRESOLVED"
+    home, away = canonical_teams(record)
+    if not home or not away or home == away:
+        return "UNRESOLVED"
+    return "ELIGIBLE"
+
+
+def is_model_eligible(record: Dict[str, Any], sport: str = "football") -> bool:
+    """True only when the row has the identity the fitted model may use."""
+    return model_eligibility(record, sport) == "ELIGIBLE"
 
 
 def identity_status(record: Dict[str, Any]) -> str:
@@ -392,6 +432,9 @@ def deduplicate_logical_fixtures(
 
 __all__ = [
     "LOGICAL_IDENTITY_POLICY_VERSION",
+    "MODEL_ELIGIBILITY_POLICY_VERSION",
+    "model_eligibility",
+    "is_model_eligible",
     "normalize_kickoff",
     "logical_fixture_key",
     "identity_status",

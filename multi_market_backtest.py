@@ -781,7 +781,8 @@ def walk_forward_markets(
         if "raw_rows" not in str(exc):
             raise
         dataset = mt.build_dataset(sport, settled, cutoff)
-    rows = dataset["rows"]
+    all_rows = dataset["rows"]
+    rows, _excluded_identity = mt.model_eligible_rows(all_rows, sport)
     model_version = f"candidate-football-strengths:{str(dataset.get('fingerprint') or '')[:12]}"
     regulation = regulation_score_index(sport, cutoff, settled)
 
@@ -790,7 +791,8 @@ def walk_forward_markets(
         "cutoff": cutoff,
         "rows_read": len(raw),
         "settled_rows": len(settled),
-        "dataset_rows": len(rows),
+        "dataset_rows": len(all_rows),
+        "identity_eligible_rows": len(rows),
         "dataset_fingerprint": dataset["fingerprint"],
         "rejected": dataset["rejected"],
         "date_range": [rows[0]["kickoff"], rows[-1]["kickoff"]] if rows else None,
@@ -801,7 +803,18 @@ def walk_forward_markets(
         "blocked_markets": FOOTBALL_BLOCKED_MARKETS,
         "model_version": model_version,
         "identity_policy_version": dataset.get("identity_policy_version"),
+        "model_eligibility_policy_version": dataset.get(
+            "model_eligibility_policy_version"
+        ),
         "target_policy_version": dataset.get("target_policy_version"),
+        "training_targets": {
+            "match_result": "regulation (90 minutes)",
+            "double_chance": "regulation (90 minutes)",
+            "over_under": "full match (120 minutes, penalties excluded)",
+            "btts": "full match (120 minutes, penalties excluded)",
+            "team_goals": "full match (120 minutes, penalties excluded)",
+        },
+        "eligibility": dataset.get("eligibility"),
         "quarantined_identity_records": dataset["rejected"].get("quarantined_identity", 0),
         "unresolved_identity_records": dataset["rejected"].get("unresolved_identity", 0),
         "missing_targets": (
@@ -877,13 +890,44 @@ def walk_forward_markets(
                 }
             )
             continue
-        params = mt.fit_football_model(train_rows, settings)
+        # 1X2 / double chance are fitted on the regulation score. Goal markets
+        # are fitted on the full-match score. One parameter set never serves
+        # both, because the two targets differ for an AET/PEN fixture.
+        try:
+            regulation_params = mt.fit_football_model(
+                train_rows, settings, target="regulation"
+            )
+        except mt.TrainingError:
+            regulation_params = None
+        try:
+            full_params = mt.fit_football_model(train_rows, settings, target="full")
+        except mt.TrainingError:
+            full_params = None
+        if regulation_params is None and full_params is None:
+            fold_reports.append(
+                {
+                    "fold": index + 1,
+                    "status": "INSUFFICIENT_DATA",
+                    "train_samples": len(train_rows),
+                    "test_samples": len(test_rows),
+                }
+            )
+            continue
         fold_id = index + 1
 
         fixtures: List[Dict[str, Any]] = []
         for row in test_rows:
-            prediction = mt.predict_football(params, row["home"], row["away"])
-            if prediction is None:
+            prediction = (
+                mt.predict_football(regulation_params, row["home"], row["away"])
+                if regulation_params is not None
+                else None
+            )
+            full_goals = (
+                mt.predict_football_full(full_params, row["home"], row["away"])
+                if full_params is not None
+                else None
+            )
+            if prediction is None and full_goals is None:
                 skipped_unseen += 1
                 if include_decision_records:
                     decision_records.append(
@@ -907,9 +951,22 @@ def walk_forward_markets(
                         }
                     )
                 continue
-            market_payload = poisson_model.market_probabilities(
-                prediction["expected_home_goals"], prediction["expected_away_goals"]
-            )
+            market_payload: Dict[str, Any] = {}
+            if prediction is not None:
+                market_payload.update(
+                    poisson_model.market_probabilities(
+                        prediction["expected_home_goals"],
+                        prediction["expected_away_goals"],
+                    )
+                )
+            if full_goals is not None:
+                full_payload = poisson_model.market_probabilities(
+                    full_goals["expected_home_goals"],
+                    full_goals["expected_away_goals"],
+                )
+                for market in ("over_under", "btts", "team_goals", "scoreline"):
+                    if market in full_payload:
+                        market_payload[market] = full_payload[market]
             all_candidates = mi.extract_candidates("football", market_payload)
             if not all_candidates:
                 skipped_unseen += 1
@@ -944,7 +1001,7 @@ def walk_forward_markets(
                 regulation_goals = reg_by_key.get((source, fixture_id))
             else:
                 regulation_goals = (row["home_score"], row["away_score"])
-            if regulation_goals is None:
+            if regulation_goals is None or prediction is None:
                 excluded_result_markets += 1
 
             graded = graded_for_fixture(row["home_score"], row["away_score"], regulation_goals)

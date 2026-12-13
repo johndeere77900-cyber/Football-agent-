@@ -200,7 +200,16 @@ def evaluate_sport(
     # row carries the score but no longer carries the provider's status code.
     settled = terminal_only(sport, raw)
     dataset = mt.build_dataset(sport, settled, cutoff, raw_rows=load_raw_rows(sport, cutoff))
+    eligible_rows, excluded_identity = mt.model_eligible_rows(dataset["rows"], sport)
     split = mt.chronological_split(dataset, settings)
+    eligibility = {
+        **(dataset.get("eligibility") or {}),
+        "identity_eligible_rows_for_model": len(eligible_rows),
+        "excluded_ineligible_identity": (
+            excluded_identity["unresolved_identity"]
+            + excluded_identity["quarantined_identity"]
+        ),
+    }
 
     if len(split["train"]) < int(settings["min_train_samples"]):
         return {
@@ -210,6 +219,7 @@ def evaluate_sport(
             "rows_read": len(raw),
             "settled_rows": len(settled),
             "rejected": dataset["rejected"],
+            "eligibility": eligibility,
             "split": {k: len(v) for k, v in split.items()},
         }
 
@@ -225,6 +235,11 @@ def evaluate_sport(
         "rows_read": len(raw),
         "settled_rows": len(settled),
         "rejected": dataset["rejected"],
+        "eligibility": eligibility,
+        "model_eligibility_policy_version": dataset.get(
+            "model_eligibility_policy_version"
+        ),
+        "training_target": "regulation" if sport == "football" else "final",
         "split": {k: len(v) for k, v in split.items()},
         "date_range": [dataset["rows"][0]["kickoff"], dataset["rows"][-1]["kickoff"]]
         if dataset["rows"]

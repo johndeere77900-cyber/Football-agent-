@@ -143,7 +143,8 @@ def walk_forward(
     dataset = mt.build_dataset(
         sport, settled, cutoff, raw_rows=vr.load_raw_rows(sport, cutoff)
     )
-    rows = dataset["rows"]
+    all_rows = dataset["rows"]
+    rows, excluded_identity = mt.model_eligible_rows(all_rows, sport)
     min_train = int(settings["min_train_samples"])
 
     base = {
@@ -151,7 +152,14 @@ def walk_forward(
         "cutoff": cutoff,
         "rows_read": len(raw),
         "settled_rows": len(settled),
-        "dataset_rows": len(rows),
+        "dataset_rows": len(all_rows),
+        "identity_eligible_rows": len(rows),
+        "excluded_ineligible_identity": (
+            excluded_identity["unresolved_identity"]
+            + excluded_identity["quarantined_identity"]
+        ),
+        "eligibility": dataset.get("eligibility"),
+        "training_target": "regulation" if sport == "football" else "final",
         "rejected": dataset["rejected"],
         "dataset_fingerprint": dataset["fingerprint"],
         "feature_version": getattr(mt.config, "FEATURE_VERSION", None),

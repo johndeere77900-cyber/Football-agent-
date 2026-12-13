@@ -181,6 +181,27 @@ def _team_keys(row: Dict[str, Any], sport: str) -> Tuple[Optional[str], Optional
     )
 
 
+def model_eligible_rows(
+    rows: Iterable[Dict[str, Any]], sport: str
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Split rows by the shared identity-eligibility rule, with counts.
+
+    Every fitting and predictive-evaluation entry point calls this helper, so a
+    secondary path cannot quietly accept a row the primary builder rejected.
+    """
+    eligible: List[Dict[str, Any]] = []
+    excluded = {"unresolved_identity": 0, "quarantined_identity": 0}
+    for row in rows:
+        status = fixture_identity.model_eligibility(row, sport)
+        if status == "ELIGIBLE":
+            eligible.append(row)
+        elif status == "QUARANTINED":
+            excluded["quarantined_identity"] += 1
+        else:
+            excluded["unresolved_identity"] += 1
+    return eligible, excluded
+
+
 def build_dataset(
     sport: str,
     rows: Iterable[Dict[str, Any]],
@@ -215,6 +236,9 @@ def build_dataset(
         "unresolved_identity": 0,
         "incomplete_target": 0,
         "contradictory_target": 0,
+        "ineligible_model_identity": 0,
+        "missing_regulation_target": 0,
+        "missing_full_match_target": 0,
     }
     seen = set()
     candidate_rows: List[Dict[str, Any]] = []
@@ -283,6 +307,7 @@ def build_dataset(
         targets = historical_target_policy.build_targets(
             item, sport=sport, raw_fixture=raw_fixture
         )
+        eligibility_status = fixture_identity.model_eligibility(item, sport)
         home_score = targets.get("full_home_score")
         away_score = targets.get("full_away_score")
         if home_score is None or away_score is None:
@@ -303,18 +328,40 @@ def build_dataset(
                 "league_id": item.get("league_id"),
                 "season": item.get("season"),
                 "kickoff": item.get("kickoff_at"),
+                # A football model key is a verified canonical id only. A
+                # provider id or a display name stays a display field and is
+                # never a fitting key.
                 "home": (
                     item.get("canonical_home_id")
-                    or item.get("home_team_id")
-                    or item.get("home_team")
+                    if sport == FOOTBALL
+                    else (
+                        item.get("canonical_home_id")
+                        or item.get("home_team_id")
+                        or item.get("home_team")
+                    )
                 ),
                 "away": (
                     item.get("canonical_away_id")
-                    or item.get("away_team_id")
-                    or item.get("away_team")
+                    if sport == FOOTBALL
+                    else (
+                        item.get("canonical_away_id")
+                        or item.get("away_team_id")
+                        or item.get("away_team")
+                    )
+                ),
+                "home_team": item.get("home_team"),
+                "away_team": item.get("away_team"),
+                "canonical_home_id": item.get("canonical_home_id"),
+                "canonical_away_id": item.get("canonical_away_id"),
+                "status_short": item.get("status_short"),
+                "model_eligible": eligibility_status == "ELIGIBLE",
+                "eligibility_reason": (
+                    None if eligibility_status == "ELIGIBLE" else eligibility_status
                 ),
                 "home_score": int(home_score),
                 "away_score": int(away_score),
+                "regulation_home_score": targets.get("regulation_home_score"),
+                "regulation_away_score": targets.get("regulation_away_score"),
                 "source": item.get("source"),
                 "provider_fixture_id": item.get("fixture_id"),
                 "source_provenance": item.get("source_provenance"),
@@ -329,11 +376,38 @@ def build_dataset(
             }
         )
     accepted.sort(key=lambda r: (r["kickoff"], r["fixture_key"]))
+    eligible_for_model = [row for row in accepted if row["model_eligible"]]
+    rejected["ineligible_model_identity"] = len(accepted) - len(eligible_for_model)
+    rejected["missing_regulation_target"] = sum(
+        1
+        for row in eligible_for_model
+        if historical_target_policy.fitting_scores(row, "regulation", sport) is None
+    )
+    rejected["missing_full_match_target"] = sum(
+        1
+        for row in eligible_for_model
+        if historical_target_policy.fitting_scores(row, "full", sport) is None
+    )
+    eligibility = {
+        "model_eligibility_policy_version": fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
+        "source_rows": len(candidate_rows),
+        "identity_eligible_rows": identity["counts"]["accepted"]
+        - identity["counts"]["unresolved"],
+        "unresolved_rows": identity["counts"]["unresolved"],
+        "ambiguous_or_quarantined_rows": identity["counts"]["quarantined"],
+        "model_eligible_rows": len(eligible_for_model),
+        "regulation_fit_rows": len(eligible_for_model)
+        - rejected["missing_regulation_target"],
+        "full_match_fit_rows": len(eligible_for_model)
+        - rejected["missing_full_match_target"],
+    }
+    # The training fingerprint covers only rows a model may fit on, so adding
+    # an unresolved source row cannot change the identity of the fitted model.
     fingerprint = hashlib.sha256(
         json.dumps(
             [
                 [r["fixture_key"], r["kickoff"], r["home"], r["away"], r["home_score"], r["away_score"]]
-                for r in accepted
+                for r in eligible_for_model
             ],
             separators=(",", ":"),
         ).encode("utf-8")
@@ -346,6 +420,8 @@ def build_dataset(
         "rejected": rejected,
         "identity": identity["counts"],
         "identity_policy_version": fixture_identity.LOGICAL_IDENTITY_POLICY_VERSION,
+        "model_eligibility_policy_version": fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
+        "eligibility": eligibility,
         "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
         "fingerprint": fingerprint,
     }
@@ -354,9 +430,16 @@ def build_dataset(
 def chronological_split(
     dataset: Dict[str, Any], settings: Optional[Dict[str, Any]] = None
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Earliest rows train, middle rows select, latest rows are the holdout."""
+    """Earliest rows train, middle rows select, latest rows are the holdout.
+
+    Only identity-eligible rows take part. An unresolved row still exists in
+    the dataset for provenance, but it never occupies a split position, so it
+    cannot shift a chronological boundary or reach a fitted parameter.
+    """
     settings = _settings(settings)
-    rows = dataset["rows"]
+    sport = str(dataset.get("sport") or FOOTBALL)
+    eligible, _excluded = model_eligible_rows(dataset["rows"], sport)
+    rows = eligible
     n = len(rows)
     train_end = int(n * float(settings["train_fraction"]))
     validation_end = train_end + int(n * float(settings["validation_fraction"]))
@@ -396,7 +479,10 @@ def _parse_instant(value: str) -> _dt.datetime:
 
 
 def fit_football_model(
-    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+    rows: Sequence[Dict[str, Any]],
+    settings: Optional[Dict[str, Any]] = None,
+    *,
+    target: str = "regulation",
 ) -> Dict[str, Any]:
     """Fit time-decayed attack/defence strengths and home advantage.
 
@@ -404,10 +490,35 @@ def fit_football_model(
     already uses (``league_average * attack * opponent_defence``), with separate
     home and away base rates so home advantage is learned rather than assumed.
     Updates are damped geometric means, which is stable at small samples.
+
+    ``target`` selects the training score, and the fitted parameters name it:
+
+    * ``regulation`` (default) fits the 90-minute score, so the Poisson grid it
+      produces is a regulation-time 1X2 / double-chance model.
+    * ``full`` fits the full-match goals without shootout goals, for totals,
+      BTTS and team goals.
+
+    Rows without an explicit score for the requested target are excluded and
+    counted. Rows without an eligible canonical identity are excluded before
+    any score is read.
     """
     settings = _settings(settings)
+    if target not in historical_target_policy.FIT_TARGETS:
+        raise TrainingError(f"unsupported football fitting target: {target}")
+    eligible, ineligible = model_eligible_rows(rows, FOOTBALL)
+    fitted: List[Dict[str, Any]] = []
+    missing_target = 0
+    for row in eligible:
+        scores = historical_target_policy.fitting_scores(row, target, FOOTBALL)
+        if scores is None:
+            missing_target += 1
+            continue
+        fitted.append({**row, "home_score": scores[0], "away_score": scores[1]})
+    rows = fitted
     if not rows:
-        raise TrainingError("cannot fit a football model without completed matches.")
+        raise TrainingError(
+            f"cannot fit a football model without eligible {target}-target matches."
+        )
     weights = _decay_weights(rows, float(settings["half_life_days"]))
     home_goals = [r["home_score"] for r in rows]
     away_goals = [r["away_score"] for r in rows]
@@ -454,6 +565,16 @@ def fit_football_model(
 
     params = {
         "kind": "football_poisson_strengths",
+        "training_target": target,
+        "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
+        "model_eligibility_policy_version": (
+            fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+        ),
+        "training_rows": len(rows),
+        "excluded_ineligible_identity": (
+            ineligible["unresolved_identity"] + ineligible["quarantined_identity"]
+        ),
+        "excluded_missing_target": missing_target,
         "league_home_goals": round(league_home, 6),
         "league_away_goals": round(league_away, 6),
         "attack": {k: round(v, 6) for k, v in attack.items()},
@@ -520,6 +641,8 @@ def fit_basketball_model(
     rating difference into a moneyline probability.
     """
     settings = _settings(settings)
+    eligible, ineligible = model_eligible_rows(rows, BASKETBALL)
+    rows = eligible
     if not rows:
         raise TrainingError("cannot fit a basketball model without completed games.")
     weights = _decay_weights(rows, float(settings["half_life_days"]))
@@ -575,6 +698,14 @@ def fit_basketball_model(
 
     return {
         "kind": "basketball_offence_defence",
+        "training_target": "final",
+        "model_eligibility_policy_version": (
+            fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+        ),
+        "training_rows": len(rows),
+        "excluded_ineligible_identity": (
+            ineligible["unresolved_identity"] + ineligible["quarantined_identity"]
+        ),
         "league_average_points": round(league_avg, 6),
         "home_edge": round(home_edge, 6),
         "offence": {k: round(v, 6) for k, v in offence.items()},
@@ -598,17 +729,20 @@ def _basketball_margin(offence, defence, league_avg, home_edge, home, away) -> f
 
 
 def predict_football(params: Dict[str, Any], home: str, away: str) -> Optional[Dict[str, float]]:
-    """1X2 probabilities for a fixture, or None when a side is unseen.
+    """Regulation-time 1X2 probabilities, or None when a side is unseen.
 
     An unseen team is refused rather than assigned a default strength: a made-up
-    strength is a fabricated prediction input.
+    strength is a fabricated prediction input. A parameter set fitted on
+    full-match goals is also refused, because its grid describes a different
+    target from the market being predicted.
     """
-    attack = params.get("attack") or {}
-    defence = params.get("defence") or {}
-    if home not in attack or away not in attack or home not in defence or away not in defence:
+    if str(params.get("training_target") or "regulation") != "regulation":
         return None
-    home_xg = params["league_home_goals"] * attack[home] * defence[away]
-    away_xg = params["league_away_goals"] * attack[away] * defence[home]
+    expected = _football_expected_goals(params, home, away)
+    if expected is None:
+        return None
+    home_xg = expected[0]
+    away_xg = expected[1]
     grid = poisson_model.build_scoreline_grid(home_xg, away_xg)
     home_win = draw = away_win = 0.0
     for h, row in enumerate(grid):
@@ -629,6 +763,36 @@ def predict_football(params: Dict[str, Any], home: str, away: str) -> Optional[D
         "expected_home_goals": home_xg,
         "expected_away_goals": away_xg,
     }
+
+
+def _football_expected_goals(
+    params: Dict[str, Any], home: str, away: str
+) -> Optional[Tuple[float, float]]:
+    """Attack/defence expected goals, or None for an unseen side."""
+    attack = params.get("attack") or {}
+    defence = params.get("defence") or {}
+    if home not in attack or away not in attack or home not in defence or away not in defence:
+        return None
+    return (
+        params["league_home_goals"] * attack[home] * defence[away],
+        params["league_away_goals"] * attack[away] * defence[home],
+    )
+
+
+def predict_football_full(
+    params: Dict[str, Any], home: str, away: str
+) -> Optional[Dict[str, float]]:
+    """Expected goals from a full-match-fitted model, for goal markets.
+
+    Refused when the parameters were fitted on regulation scores, so a goal
+    market can never borrow the 1X2 model's target by accident.
+    """
+    if str(params.get("training_target") or "regulation") != "full":
+        return None
+    expected = _football_expected_goals(params, home, away)
+    if expected is None:
+        return None
+    return {"expected_home_goals": expected[0], "expected_away_goals": expected[1]}
 
 
 def predict_basketball(params: Dict[str, Any], home: str, away: str) -> Optional[Dict[str, float]]:
@@ -697,7 +861,11 @@ def evaluate_model(
     competitions: Dict[str, List[int]] = {}
     skipped = 0
     missing_targets = 0
+    ineligible = 0
     for row in rows:
+        if not fixture_identity.is_model_eligible(row, sport):
+            ineligible += 1
+            continue
         prediction = predict(params, sport, row["home"], row["away"])
         if prediction is None:
             skipped += 1
@@ -716,6 +884,8 @@ def evaluate_model(
         return {
             "samples": 0,
             "skipped_unseen_teams": skipped,
+            "missing_targets": missing_targets,
+            "excluded_ineligible_identity": ineligible,
             "accuracy": None,
             "log_loss": None,
             "brier": None,
@@ -745,6 +915,7 @@ def evaluate_model(
         "samples": len(probabilities),
         "skipped_unseen_teams": skipped,
         "missing_targets": missing_targets,
+        "excluded_ineligible_identity": ineligible,
         "accuracy": correct / len(probabilities),
         "log_loss": _log_loss(probabilities, outcomes, labels),
         "brier": _brier(probabilities, outcomes, labels),
@@ -1061,6 +1232,8 @@ def train_candidate(
                 "cutoff": dataset.get("cutoff"),
             },
             "split_sizes": {k: len(v) for k, v in split.items()},
+            "eligibility": dataset.get("eligibility"),
+            "training_target": "regulation" if sport == FOOTBALL else "final",
             "required_train_samples": int(settings["min_train_samples"]),
             "candidate": None,
             "decision": {"promote": False, "decision": "insufficient_evidence",
@@ -1128,8 +1301,10 @@ def train_candidate(
             "rows": dataset.get("row_count"),
             "cutoff": dataset.get("cutoff"),
             "rejected": dataset.get("rejected"),
+            "eligibility": dataset.get("eligibility"),
         },
         "split_sizes": {k: len(v) for k, v in split.items()},
+        "training_target": "regulation" if sport == FOOTBALL else "final",
         "candidate": saved,
         "metrics": artifact["metrics"],
         "decision": decision,
@@ -1233,7 +1408,11 @@ def _pick_metrics(params, sport: str, rows: Sequence[Dict[str, Any]]) -> Dict[st
     outcomes: List[str] = []
     skipped = 0
     missing_targets = 0
+    ineligible = 0
     for row in rows:
+        if not fixture_identity.is_model_eligible(row, sport):
+            ineligible += 1
+            continue
         prediction = predict(params, sport, row["home"], row["away"])
         if prediction is None:
             skipped += 1
@@ -1251,6 +1430,7 @@ def _pick_metrics(params, sport: str, rows: Sequence[Dict[str, Any]]) -> Dict[st
             "samples": 0,
             "skipped_unseen_teams": skipped,
             "missing_targets": missing_targets,
+            "excluded_ineligible_identity": ineligible,
             "accuracy": None,
         }
     correct = sum(
@@ -1263,6 +1443,7 @@ def _pick_metrics(params, sport: str, rows: Sequence[Dict[str, Any]]) -> Dict[st
         "samples": len(outcomes),
         "skipped_unseen_teams": skipped,
         "missing_targets": missing_targets,
+        "excluded_ineligible_identity": ineligible,
         "correct": correct,
         "incorrect": len(outcomes) - correct,
         "accuracy": correct / len(outcomes),
@@ -1380,7 +1561,9 @@ __all__ = [
     "chronological_split",
     "fit_football_model",
     "fit_basketball_model",
+    "model_eligible_rows",
     "predict",
+    "predict_football_full",
     "evaluate_model",
     "compare_candidate",
     "save_artifact",

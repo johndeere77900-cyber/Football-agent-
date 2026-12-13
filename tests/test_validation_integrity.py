@@ -31,6 +31,8 @@ def _rows(days=90):
                 "status_short": "FT",
                 "home_team": home,
                 "away_team": away,
+                "canonical_home_id": home,
+                "canonical_away_id": away,
                 "home_goals": 2 if day % 3 else 0,
                 "away_goals": 1 if day % 4 else 0,
             }

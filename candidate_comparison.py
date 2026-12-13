@@ -45,8 +45,10 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import backtest
 import basketball_model
 import config
+import fixture_identity
 import historical_basketball_features
 import historical_features
+import historical_match_policy
 import model_training as mt
 import storage
 import validation_report as vr
@@ -265,8 +267,20 @@ def _season_candidates(
 
 
 def _football_outcome(fixture: Dict[str, Any]) -> Optional[str]:
-    goals = backtest._goals(fixture)
-    home, away = goals
+    """1X2 outcome on the same target the candidate model was fitted on.
+
+    For an AET/PEN fixture the full-match score is not the 1X2 settlement
+    score. The explicit 90-minute score is used, and the fixture is excluded
+    when it is not available rather than settled on extra time.
+    """
+    status = historical_match_policy.get_status_short(fixture)
+    if status in ("AET", "PEN"):
+        regulation = historical_match_policy.get_regulation_goals(fixture)
+        if regulation is None:
+            return None
+        home, away = regulation
+    else:
+        home, away = backtest._goals(fixture)
     if home is None or away is None:
         return None
     if home > away:
@@ -304,19 +318,15 @@ def _basketball_outcome(game: Dict[str, Any]) -> Optional[str]:
 
 
 def _football_probe_key(fixture: Dict[str, Any]) -> Optional[str]:
+    """Canonical home id only: a provider id is not a model key."""
     canonical = fixture.get("canonical_home_id")
-    if canonical:
-        return str(canonical)
-    team = (fixture.get("teams") or {}).get("home") or {}
-    return str(team.get("id")) if team.get("id") is not None else None
+    return str(canonical) if canonical else None
 
 
 def _football_opponent_key(fixture: Dict[str, Any]) -> Optional[str]:
+    """Canonical away id only: a provider id is not a model key."""
     canonical = fixture.get("canonical_away_id")
-    if canonical:
-        return str(canonical)
-    team = (fixture.get("teams") or {}).get("away") or {}
-    return str(team.get("id")) if team.get("id") is not None else None
+    return str(canonical) if canonical else None
 
 
 def _basketball_side_score(game: Dict[str, Any], side: str) -> Optional[float]:
@@ -394,6 +404,8 @@ def _football_block(
     if not fixtures:
         return {"league_id": league_id, "season": season, "status": "NO_FIXTURES"}
     fixtures.sort(key=lambda f: str((f.get("fixture") or {}).get("date") or ""))
+    # Candidate and incumbent are scored on one population only: fixtures with
+    # both canonical team ids and a settlement score for the regulation target.
     finished = [
         f
         for f in fixtures
@@ -405,15 +417,23 @@ def _football_block(
             str((f.get("fixture") or {}).get("date") or ""),
             min_prior_matches,
         )
+        and _football_probe_key(f)
+        and _football_opponent_key(f)
+        and _football_outcome(f) is not None
     ]
     if not finished:
         return {"league_id": league_id, "season": season, "status": "NO_GRADEABLE_FIXTURES"}
     eval_fixtures = finished[-per_competition:]
     boundary = str((eval_fixtures[0].get("fixture") or {}).get("date") or "")
-    train_rows = [row for row in dataset_rows if row["kickoff"] < boundary]
+    train_rows = [
+        row
+        for row in dataset_rows
+        if row["kickoff"] < boundary
+        and fixture_identity.is_model_eligible(row, "football")
+    ]
     if not train_rows:
         return {"league_id": league_id, "season": season, "status": "NO_TRAINING_HISTORY"}
-    params = mt.fit_football_model(train_rows, settings)
+    params = mt.fit_football_model(train_rows, settings, target="regulation")
 
     records: List[Dict[str, Any]] = []
     for fixture in eval_fixtures:
@@ -469,6 +489,10 @@ def _football_block(
         "eval_fixtures": len(eval_fixtures),
         "eval_window": [eval_fixtures[0]["fixture"]["date"], eval_fixtures[-1]["fixture"]["date"]],
         "leak_free": leak_free,
+        "training_target": params.get("training_target"),
+        "training_rows": params.get("training_rows"),
+        "excluded_ineligible_identity": params.get("excluded_ineligible_identity"),
+        "excluded_missing_target": params.get("excluded_missing_target"),
         "candidate_params": {
             key: params[key]
             for key in ("league_home_goals", "league_away_goals", "teams_seen", "half_life_days")
