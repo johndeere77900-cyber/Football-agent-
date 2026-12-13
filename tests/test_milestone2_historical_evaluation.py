@@ -12,6 +12,7 @@ import historical_match_policy
 import historical_simulation_ledger
 import historical_target_policy
 import lifecycle_storage
+import market_intelligence
 import model_training as mt
 import multi_market_backtest as mmb
 import storage
@@ -669,3 +670,148 @@ def test_get_records_before_bound_is_strict(temp_db):
         "run-1", before="2025-01-01T15:00:00+00:00"
     )
     assert {row["logical_fixture_key"] for row in rows} == {"early"}
+
+
+def test_load_historical_simulation_evidence_forwards_before_for_run_id(temp_db, monkeypatch):
+    calls = []
+
+    def fake_get_records(*args, **kwargs):
+        calls.append((args, dict(kwargs)))
+        return []
+
+    monkeypatch.setattr(historical_simulation_ledger, "get_records", fake_get_records)
+
+    market_intelligence.load_historical_simulation_evidence(
+        simulation_run_id="run-1",
+        before="2025-01-01T15:00:00+00:00",
+    )
+
+    assert calls
+    _args, kwargs = calls[-1]
+    assert kwargs.get("before") == "2025-01-01T15:00:00+00:00"
+
+
+def test_load_historical_simulation_evidence_forwards_before_for_sport(temp_db, monkeypatch):
+    calls = []
+
+    def fake_get_records(*args, **kwargs):
+        calls.append((args, dict(kwargs)))
+        return []
+
+    monkeypatch.setattr(historical_simulation_ledger, "get_records", fake_get_records)
+
+    market_intelligence.load_historical_simulation_evidence(
+        sport="football",
+        before="2025-01-01T15:00:00+00:00",
+    )
+
+    assert calls
+    _args, kwargs = calls[-1]
+    assert kwargs.get("before") == "2025-01-01T15:00:00+00:00"
+
+
+def test_load_historical_simulation_evidence_forwards_competition_and_limit(temp_db, monkeypatch):
+    calls = []
+
+    def fake_get_records(*args, **kwargs):
+        calls.append((args, dict(kwargs)))
+        return []
+
+    monkeypatch.setattr(historical_simulation_ledger, "get_records", fake_get_records)
+
+    market_intelligence.load_historical_simulation_evidence(
+        sport="football",
+        before="2025-01-01T15:00:00+00:00",
+        competition="39",
+        limit=3,
+    )
+
+    assert calls
+    _args, kwargs = calls[-1]
+    assert kwargs.get("competition") == "39"
+    assert kwargs.get("limit") == 3
+
+
+def test_get_records_before_excludes_exact_cutoff(temp_db):
+    early = _ledger_record(key="early")
+    early["decision_timestamp"] = "2025-01-01T14:59:00+00:00"
+    early["record_key"] = historical_simulation_ledger.record_key(early)
+
+    exact = _ledger_record(key="exact")
+    exact["decision_timestamp"] = "2025-01-01T15:00:00+00:00"
+    exact["record_key"] = historical_simulation_ledger.record_key(exact)
+
+    historical_simulation_ledger.persist_records([early, exact])
+
+    rows = historical_simulation_ledger.get_records(
+        "run-1", before="2025-01-01T15:00:00+00:00"
+    )
+    assert {row["logical_fixture_key"] for row in rows} == {"early"}
+
+
+def test_get_records_competition_and_limit_do_not_bypass_cutoff(temp_db):
+    early = _ledger_record(key="early")
+    early["decision_timestamp"] = "2025-01-01T10:00:00+00:00"
+    early["competition"] = "39"
+    early["record_key"] = historical_simulation_ledger.record_key(early)
+
+    late = _ledger_record(key="late")
+    late["decision_timestamp"] = "2025-01-01T16:00:00+00:00"
+    late["competition"] = "39"
+    late["record_key"] = historical_simulation_ledger.record_key(late)
+
+    historical_simulation_ledger.persist_records([early, late])
+
+    rows = historical_simulation_ledger.get_records(
+        sport="football",
+        before="2025-01-01T15:00:00+00:00",
+        competition="39",
+        limit=10,
+    )
+    assert {row["logical_fixture_key"] for row in rows} == {"early"}
+
+
+def test_get_records_applies_before_in_sql(temp_db, monkeypatch):
+    import storage
+
+    historical_simulation_ledger.get_records()
+
+    real_connect = storage._connect
+    captured = {}
+
+    class CursorWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            captured["sql"] = sql
+            captured["params"] = params
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def connect_wrapper():
+        real_conn, real_db_type = real_connect()
+        class ConnectionWrapper:
+            def cursor(self):
+                return CursorWrapper(real_conn.cursor())
+
+            def close(self):
+                real_conn.close()
+        return ConnectionWrapper(), real_db_type
+
+    monkeypatch.setattr(storage, "_connect", connect_wrapper)
+
+    before = "2025-01-01T15:00:00+00:00"
+    historical_simulation_ledger.get_records(
+        sport="football",
+        before=before,
+        competition="39",
+        limit=2,
+    )
+
+    assert "decision_timestamp <" in captured["sql"]
+    assert before in captured["params"]
+    assert "competition = ?" in captured["sql"] or "competition = %s" in captured["sql"]
+    assert "LIMIT 2" in captured["sql"]

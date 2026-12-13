@@ -1906,7 +1906,9 @@ def predict_fixture(
 
     import historical_simulation_ledger
 
-    historical_records = historical_simulation_ledger.get_records(sport="football")
+    historical_records = historical_simulation_ledger.get_records(
+        sport="football", before=now_utc
+    )
 
     market_intelligence.attach_market_selection(
         result,

@@ -754,20 +754,36 @@ def load_historical_simulation_evidence(
     market: Optional[str] = None,
     *,
     before: Optional[str] = None,
+    competition: Optional[str] = None,
+    limit: Optional[int] = None,
     model_version: Optional[str] = None,
     feature_version: Optional[str] = None,
     settlement_policy_version: Optional[str] = None,
     **kwargs: Any,
 ) -> List[Dict[str, Any]]:
+    before = before if before is not None else kwargs.pop("before", None)
+    competition = competition if competition is not None else kwargs.pop("competition", None)
+    limit = limit if limit is not None else kwargs.pop("limit", None)
     if records is None:
         records = kwargs.get("rows") or kwargs.get("historical_rows") or kwargs.get("historical_records")
     if records is None:
         import historical_simulation_ledger
 
+        retrieval_kwargs: Dict[str, Any] = {}
+        if before is not None:
+            retrieval_kwargs["before"] = before
+        if competition is not None:
+            retrieval_kwargs["competition"] = competition
+        if limit is not None:
+            retrieval_kwargs["limit"] = limit
         if simulation_run_id is not None:
-            records = historical_simulation_ledger.get_records(simulation_run_id, market=market)
+            records = historical_simulation_ledger.get_records(
+                simulation_run_id, market=market, **retrieval_kwargs
+            )
         elif sport is not None:
-            records = historical_simulation_ledger.get_records(sport=sport, market=market)
+            records = historical_simulation_ledger.get_records(
+                sport=sport, market=market, **retrieval_kwargs
+            )
     return historical_simulation_records_to_market_rows(
         records or [],
         sport=sport,
