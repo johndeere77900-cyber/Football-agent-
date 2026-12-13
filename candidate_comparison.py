@@ -92,7 +92,7 @@ def _prob(probabilities: Dict[str, float], label: str) -> float:
     return float(value) if value is not None else 0.0
 
 
-def score_records(records: Sequence[Dict[str, Any]], side: str) -> Dict[str, Any]:
+def score_records(records: Sequence[Dict[str, Any]], side: str, labels: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """Score one model's predictions. ``side`` is ``candidate`` or ``incumbent``.
 
     A record whose ``side`` probabilities are missing is an abstention: it is
@@ -110,7 +110,10 @@ def score_records(records: Sequence[Dict[str, Any]], side: str) -> Dict[str, Any
             "log_loss": None,
             "brier": None,
         }
-    labels = FOOTBALL_LABELS if len(next(iter(usable))[side]) == 3 else BASKETBALL_LABELS
+    if labels is None:
+        labels = FOOTBALL_LABELS if len(next(iter(usable))[side]) == 3 else BASKETBALL_LABELS
+    else:
+        labels = tuple(labels)
     correct = 0
     log_loss = 0.0
     brier = 0.0

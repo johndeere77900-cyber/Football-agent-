@@ -2487,7 +2487,7 @@ def _simple_entry(prediction, sport="football"):
         pick_text = selection.get("selection_label") or selection.get("selection") or "NO PICK"
         probability = selection.get("model_probability")
         prob_text = f"{float(probability):.0%}" if isinstance(probability, (int, float)) and not isinstance(probability, bool) and math.isfinite(float(probability)) else "—"
-        confidence = selection.get("confidence") or "HIGH"
+        confidence = selection.get("confidence") or "—"
         evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
         samples = evidence.get("samples")
         evidence_text = str(int(samples)) if isinstance(samples, (int, float)) and not isinstance(samples, bool) else "—"
@@ -2497,10 +2497,7 @@ def _simple_entry(prediction, sport="football"):
     else:
         pick_text = "NO PICK"
         prob_text = "—"
-        if status in ("INSUFFICIENT_DATA",) or rec.get("insufficient_data"):
-            confidence = "NO PICK"
-        else:
-            confidence = "NO PICK"
+        confidence = selection.get("confidence") or "—"
         evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
         samples = evidence.get("samples")
         evidence_text = str(int(samples)) if isinstance(samples, (int, float)) and not isinstance(samples, bool) else "—"
@@ -2924,15 +2921,16 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
 
     # Default reply is the final prediction only; the full contract is shown
     # when the request asked for details.
-    outputs = [
-        (
+    if show_details:
+        outputs = [
             format_prediction_contract_telegram(item.get("prediction", {}), sport=sport)
-            if show_details
-            else format_prediction_concise(item.get("prediction", {}), sport=sport)
+            for item in results
+        ]
+        text = "\n\n---\n\n".join(outputs)
+    else:
+        text = format_predictions_simple(
+            [item.get("prediction", {}) for item in results], sport=sport
         )
-        for item in results
-    ]
-    text = "\n\n---\n\n".join(outputs)
     status_text = _lifecycle_status_text(sport, diagnostics)
     if status_text:
         # A returned prediction list is never followed by a "no fixtures" line;

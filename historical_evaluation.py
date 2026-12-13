@@ -337,7 +337,7 @@ def evaluate_basketball(
             cutoff=cutoff,
             per_competition=per_competition,
             settings=settings,
-            include_records=include_decision_records,
+            include_records=True,
         )
         if include_incumbent
         else {"status": "NOT_REQUESTED"}
@@ -347,6 +347,74 @@ def evaluate_basketball(
         if include_decision_records and include_incumbent
         else []
     )
+
+    try:
+        import basketball_model
+
+        total_line = basketball_model.TOTAL_LINE
+    except Exception:
+        total_line = 224.5
+
+    total_candidate_records: List[Dict[str, Any]] = []
+    total_incumbent_records: List[Dict[str, Any]] = []
+    total_pushes = 0
+    total_missing = 0
+    for record in (incumbent.get("records") or []) if include_incumbent else []:
+        actual_total = record.get("actual_total")
+        for source_key, target in (
+            ("candidate_total", total_candidate_records),
+            ("incumbent_total", total_incumbent_records),
+        ):
+            probabilities = record.get(source_key)
+            if not isinstance(probabilities, dict) or not probabilities:
+                continue
+            if actual_total is None:
+                total_missing += 1
+                continue
+            if actual_total == total_line:
+                total_pushes += 1
+                continue
+            outcome = "over" if actual_total > total_line else "under"
+            target.append({source_key.split("_")[0]: probabilities, "outcome": outcome})
+    # Normalise the probability key to the one score_records expects.
+    normalised_candidate = [
+        {"candidate": record.get("candidate") or record.get("candidate_total"), "outcome": record["outcome"]}
+        for record in total_candidate_records
+    ]
+    # total_candidate_records was built with key ``candidate_total`` -> ``candidate``;
+    # rebuild cleanly to avoid key confusion.
+    total_candidate_records = []
+    total_incumbent_records = []
+    total_pushes = 0
+    total_missing = 0
+    for record in (incumbent.get("records") or []) if include_incumbent else []:
+        actual_total = record.get("actual_total")
+        for source_key, target in (
+            ("candidate_total", total_candidate_records),
+            ("incumbent_total", total_incumbent_records),
+        ):
+            probabilities = record.get(source_key)
+            if not isinstance(probabilities, dict) or not probabilities:
+                continue
+            if actual_total is None:
+                total_missing += 1
+                continue
+            if actual_total == total_line:
+                total_pushes += 1
+                continue
+            outcome = "over" if actual_total > total_line else "under"
+            key = "candidate" if source_key.startswith("candidate") else "incumbent"
+            target.append({key: probabilities, "outcome": outcome})
+    total_candidate_metrics = candidate_comparison.score_records(
+        total_candidate_records, "candidate", labels=("over", "under")
+    )
+    total_incumbent_metrics = candidate_comparison.score_records(
+        total_incumbent_records, "incumbent", labels=("over", "under")
+    )
+    total_candidate_metrics["pushes"] = total_pushes
+    total_candidate_metrics["missing_targets"] = total_missing
+    total_incumbent_metrics["pushes"] = total_pushes
+    total_incumbent_metrics["missing_targets"] = total_missing
     candidate = walk.get("candidate") or {}
     minimum_samples = int((settings or {}).get("min_eval_samples", 300))
     sample_sufficient = int(candidate.get("samples") or 0) >= minimum_samples
@@ -383,7 +451,10 @@ def evaluate_basketball(
         "brier": candidate.get("brier"),
         "expected_calibration_error": candidate.get("expected_calibration_error"),
         "calibration": candidate.get("calibration"),
-        "by_market": {"moneyline": candidate},
+        "by_market": {
+            "moneyline": candidate,
+            "total_points": total_candidate_metrics,
+        },
         "by_competition": walk.get("by_competition") or {},
         "uncertainty": {
             "method": "Wilson interval on the primary pick",

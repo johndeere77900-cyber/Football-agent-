@@ -314,12 +314,29 @@ def _record_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
     return True
 
 
+def _read_record(conn, db_type: str, record_key: str) -> Optional[Dict[str, Any]]:
+    placeholder = "%s" if db_type == "postgres" else "?"
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            f"SELECT * FROM {TABLE} WHERE record_key = {placeholder}",
+            (record_key,),
+        )
+        names = [description[0] for description in cur.description]
+        rows = [dict(zip(names, row)) for row in cur.fetchall()]
+    finally:
+        cur.close()
+    return rows[0] if rows else None
+
+
 def persist_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     """Insert records idempotently and return insertion counts.
 
     A retry with an identical payload is idempotent. A payload that reuses an
     existing record key but changes any auditable field is rejected instead of
-    silently overwriting the stored row.
+    silently overwriting the stored row. A concurrent insert that loses the
+    unique-key race is re-read and compared in full before it is treated as an
+    identical retry.
     """
     items = [_normalise(record) for record in records if isinstance(record, dict)]
     if not items:
@@ -330,27 +347,41 @@ def persist_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     existing = 0
     try:
         for item in items:
-            placeholder = "%s" if db_type == "postgres" else "?"
-            cur = conn.cursor()
-            try:
-                cur.execute(
-                    f"SELECT * FROM {TABLE} WHERE record_key = {placeholder}",
-                    (item["record_key"],),
-                )
-                names = [description[0] for description in cur.description]
-                rows = [dict(zip(names, row)) for row in cur.fetchall()]
-            finally:
-                cur.close()
-            if rows:
-                if not _record_matches(item, rows[0]):
+            row = _read_record(conn, db_type, item["record_key"])
+            if row is not None:
+                if not _record_matches(item, row):
                     raise HistoricalSimulationConflict(
                         f"conflicting historical simulation record for key {item['record_key']}"
                     )
                 existing += 1
                 continue
-            if _insert(conn, db_type, item):
+            try:
+                was_inserted = _insert(conn, db_type, item)
+            except Exception:
+                # A concurrent writer may have committed between the read and
+                # the insert. Re-read the winning row and compare it completely
+                # before deciding whether this is an identical retry.
+                row = _read_record(conn, db_type, item["record_key"])
+                if row is not None and _record_matches(item, row):
+                    existing += 1
+                    continue
+                if row is not None:
+                    raise HistoricalSimulationConflict(
+                        f"conflicting historical simulation record for key {item['record_key']}"
+                    )
+                raise
+            if was_inserted:
                 inserted += 1
             else:
+                row = _read_record(conn, db_type, item["record_key"])
+                if row is None:
+                    raise RuntimeError(
+                        f"historical simulation insert did not store key {item['record_key']}"
+                    )
+                if not _record_matches(item, row):
+                    raise HistoricalSimulationConflict(
+                        f"conflicting historical simulation record for key {item['record_key']}"
+                    )
                 existing += 1
         conn.commit()
     except Exception:
