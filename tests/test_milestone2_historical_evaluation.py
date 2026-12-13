@@ -587,3 +587,85 @@ def test_ledger_record_matches_detects_all_material_fields():
         changed = dict(base)
         changed[field] = value
         assert historical_simulation_ledger._record_matches(changed, row) is False
+
+
+def test_ledger_rejects_changed_material_payload_under_existing_identity(temp_db):
+    base = _ledger_record()
+    base["model_version"] = "model-v1"
+    base["feature_version"] = "feature-v1"
+    base["source_provenance"] = {"model_family": "production"}
+    base["exclusion_reason"] = "none"
+    base["abstention_reason"] = "none"
+    base["season"] = "2025"
+    base["record_key"] = historical_simulation_ledger.record_key(base)
+    historical_simulation_ledger.persist_records([base])
+
+    variants = [
+        ("sport", "basketball"),
+        ("competition", "40"),
+        ("season", "2026"),
+        ("kickoff_at", "2025-01-02T15:00:00+00:00"),
+        ("decision_timestamp", "2025-01-02T15:00:00+00:00"),
+        ("fold_id", 2),
+        ("training_cutoff", "2025-01-02T15:00:00+00:00"),
+        ("model_version", "model-v2"),
+        ("feature_version", "feature-v2"),
+        ("settlement_policy_version", "other-policy"),
+        ("evaluator_version", "other-evaluator"),
+        ("prediction_kind", "OTHER"),
+        ("settlement_status", "LOST"),
+        ("exclusion_reason", "changed"),
+        ("abstention_reason", "changed"),
+        ("probabilities", {"home_win": 0.9}),
+        ("actual_outcome", {"won": False}),
+        ("source_provenance", {"model_family": "candidate_training"}),
+    ]
+    for field, value in variants:
+        changed = dict(base)
+        changed[field] = value
+        changed["record_key"] = base["record_key"]
+        with pytest.raises(historical_simulation_ledger.HistoricalSimulationConflict):
+            historical_simulation_ledger.persist_records([changed])
+
+
+def test_ledger_market_selection_line_identity_creates_distinct_rows(temp_db):
+    base = _ledger_record()
+    base["model_version"] = "model-v1"
+    base["feature_version"] = "feature-v1"
+    base["source_provenance"] = {"model_family": "production"}
+    base["record_key"] = historical_simulation_ledger.record_key(base)
+    historical_simulation_ledger.persist_records([base])
+
+    for field, value in [
+        ("market", "over_under"),
+        ("selection", "away_win"),
+        ("line", 2.5),
+    ]:
+        changed = dict(base)
+        changed[field] = value
+        changed["record_key"] = historical_simulation_ledger.record_key(changed)
+        result = historical_simulation_ledger.persist_records([changed])
+        assert result["inserted"] == 1
+
+    rows = historical_simulation_ledger.get_records("run-1")
+    assert len(rows) == 4
+
+
+def test_get_records_before_bound_is_strict(temp_db):
+    early = _ledger_record(key="early")
+    early["kickoff_at"] = "2025-01-01T10:00:00+00:00"
+    early["decision_timestamp"] = "2025-01-01T10:00:00+00:00"
+    early["training_cutoff"] = "2025-01-01T10:00:00+00:00"
+    early["record_key"] = historical_simulation_ledger.record_key(early)
+
+    late = _ledger_record(key="late")
+    late["kickoff_at"] = "2025-01-01T16:00:00+00:00"
+    late["decision_timestamp"] = "2025-01-01T16:00:00+00:00"
+    late["training_cutoff"] = "2025-01-01T16:00:00+00:00"
+    late["record_key"] = historical_simulation_ledger.record_key(late)
+
+    historical_simulation_ledger.persist_records([early, late])
+    rows = historical_simulation_ledger.get_records(
+        "run-1", before="2025-01-01T15:00:00+00:00"
+    )
+    assert {row["logical_fixture_key"] for row in rows} == {"early"}

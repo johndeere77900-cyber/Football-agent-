@@ -41,5 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_historical_sim_run
     ON historical_simulation_ledger (simulation_run_id, market);
 CREATE INDEX IF NOT EXISTS idx_historical_sim_fixture
     ON historical_simulation_ledger (logical_fixture_key);
+CREATE INDEX IF NOT EXISTS idx_historical_sim_sport_decision
+    ON historical_simulation_ledger (sport, decision_timestamp);
 CREATE INDEX IF NOT EXISTS idx_historical_sim_status
     ON historical_simulation_ledger (settlement_status);

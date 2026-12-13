@@ -1781,7 +1781,9 @@ def _prematch_basketball(row: Dict[str, Any]) -> Dict[str, Any]:
 
     import historical_simulation_ledger
 
-    historical_records = historical_simulation_ledger.get_records(sport="basketball")
+    historical_records = historical_simulation_ledger.get_records(
+        sport="basketball", before=timestamp
+    )
 
     import market_intelligence
 
@@ -2509,7 +2511,9 @@ def _basketball_inplay_snapshot(
 
     import historical_simulation_ledger
 
-    historical_records = historical_simulation_ledger.get_records(sport="basketball")
+    historical_records = historical_simulation_ledger.get_records(
+        sport="basketball", before=timestamp
+    )
 
     import market_intelligence
 

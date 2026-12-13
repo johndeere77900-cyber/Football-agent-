@@ -65,7 +65,15 @@ def _loads(value: Any) -> Any:
 
 
 def record_key(record: Dict[str, Any]) -> str:
-    """Stable idempotency key for one run/fixture/market/decision."""
+    """Stable idempotency key for one run/fixture/market/decision.
+
+    Identity is intentionally limited to simulation run, logical fixture, market,
+    selection, line and decision. Probabilities, outcomes, model and feature
+    versions, cutoffs, provenance and settlement status are material payload
+    fields compared by ``_record_matches()``; changing one of them under an
+    existing identity is a conflict rather than an overwrite. Changing market,
+    selection or line instead creates a new identity and a new ledger row.
+    """
     line = record.get("line")
     line_text = "" if line is None else str(line)
     payload = "|".join(
@@ -177,6 +185,8 @@ def ensure_schema() -> None:
                     ON {TABLE} (simulation_run_id, market);
                 CREATE INDEX IF NOT EXISTS idx_historical_sim_fixture
                     ON {TABLE} (logical_fixture_key);
+                CREATE INDEX IF NOT EXISTS idx_historical_sim_sport_decision
+                    ON {TABLE} (sport, decision_timestamp);
                 """
             )
         conn.commit()
@@ -417,9 +427,18 @@ def get_records(
     simulation_run_id: Optional[str] = None,
     *,
     sport: Optional[str] = None,
+    competition: Optional[str] = None,
     market: Optional[str] = None,
+    before: Optional[str] = None,
     limit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
+    """Read persisted historical simulation rows.
+
+    ``before`` is a strict upper bound on ``decision_timestamp`` and is the
+    point-in-time bound used by live evidence retrieval. It is applied in the
+    database query so callers do not need to load the whole ledger. The existing
+    converter still re-checks every decision-time and training-cutoff rule.
+    """
     ensure_schema()
     conn, db_type = storage._connect()
     placeholder = "%s" if db_type == "postgres" else "?"
@@ -434,6 +453,12 @@ def get_records(
     if market is not None:
         conditions.append(f"market = {placeholder}")
         params.append(market)
+    if competition is not None:
+        conditions.append(f"competition = {placeholder}")
+        params.append(competition)
+    if before is not None:
+        conditions.append(f"decision_timestamp < {placeholder}")
+        params.append(str(before))
     sql = f"SELECT * FROM {TABLE}"
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)

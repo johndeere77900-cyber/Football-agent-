@@ -1928,3 +1928,82 @@ def test_one_failed_fixture_keeps_a_scanned_population_incomplete(monkeypatch):
     assert result["eligible_population_complete"] is True
     assert result["prediction_coverage_complete"] is False
     assert result["coverage_complete"] is False
+
+
+def test_discovery_local_day_boundary_helper():
+    date_str = "2025-01-15"
+    start, end = time_utils.local_date_bounds_utc(date_str)
+    grace_end = end + dt.timedelta(hours=6)
+    epsilon = dt.timedelta(microseconds=1)
+
+    assert live_lifecycle._in_discovery_local_day(start.isoformat(), date_str) is True
+    assert live_lifecycle._in_discovery_local_day((start - epsilon).isoformat(), date_str) is False
+    assert live_lifecycle._in_discovery_local_day((end - epsilon).isoformat(), date_str) is True
+    assert live_lifecycle._in_discovery_local_day(end.isoformat(), date_str) is True
+    assert live_lifecycle._in_discovery_local_day((grace_end - epsilon).isoformat(), date_str) is True
+    assert live_lifecycle._in_discovery_local_day(grace_end.isoformat(), date_str) is False
+    assert live_lifecycle._in_discovery_local_day((grace_end + dt.timedelta(seconds=1)).isoformat(), date_str) is False
+    assert live_lifecycle._in_discovery_local_day("not-a-timestamp", date_str) is False
+    assert live_lifecycle._in_discovery_local_day(None, date_str) is False
+
+
+def test_football_discovery_call_site_applies_boundary(monkeypatch):
+    date_str = "2025-01-15"
+    _start, end = time_utils.local_date_bounds_utc(date_str)
+    included = end.isoformat()
+    excluded = (end + dt.timedelta(hours=6, seconds=1)).isoformat()
+
+    def fake_discover(*args, **kwargs):
+        return {
+            "fixtures": [
+                {
+                    "fixture": {"id": 1, "date": included},
+                    "league": {"id": 39},
+                    "teams": {"home": {"id": 1, "name": "Home"}, "away": {"id": 2, "name": "Away"}},
+                    "provider_provenance": {"provider": "espn_soccer"},
+                },
+                {
+                    "fixture": {"id": 2, "date": excluded},
+                    "league": {"id": 39},
+                    "teams": {"home": {"id": 3, "name": "Home2"}, "away": {"id": 4, "name": "Away2"}},
+                    "provider_provenance": {"provider": "espn_soccer"},
+                },
+            ],
+            "attempts": [],
+            "merged_count": 0,
+            "unmatched": [],
+            "unmatched_count": 0,
+            "conflicts": [],
+            "errors": [],
+        }
+
+    monkeypatch.setattr("fixture_merger.discover", fake_discover)
+    result = live_lifecycle._football_fixtures_for_date(date_str)
+    assert len(result["fixtures"]) == 1
+    assert (result["fixtures"][0].get("fixture") or {}).get("id") == 1
+
+
+def test_basketball_discovery_call_site_applies_boundary(monkeypatch):
+    date_str = "2025-01-15"
+    _start, end = time_utils.local_date_bounds_utc(date_str)
+    included = end.isoformat()
+    excluded = (end + dt.timedelta(hours=6, seconds=1)).isoformat()
+
+    def fake_discover(*args, **kwargs):
+        return {
+            "fixtures": [
+                {"date": included, "league": {"id": 12}},
+                {"date": excluded, "league": {"id": 12}},
+            ],
+            "attempts": [],
+            "merged_count": 0,
+            "unmatched": [],
+            "unmatched_count": 0,
+            "conflicts": [],
+            "errors": [],
+        }
+
+    monkeypatch.setattr("fixture_merger.discover", fake_discover)
+    result = live_lifecycle._basketball_games_for_date(date_str)
+    assert len(result["games"]) == 1
+    assert result["games"][0].get("date") == included
