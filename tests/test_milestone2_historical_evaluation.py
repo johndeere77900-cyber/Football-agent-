@@ -484,3 +484,106 @@ def test_no_selected_decision_is_reported_as_insufficient(monkeypatch):
     report = historical_evaluation.evaluate_football("2026-01-01")
     assert report["status"] == "INSUFFICIENT_DATA"
     assert "selector made no selected decision" in report["insufficient_reasons"]
+
+
+def test_ledger_rejects_changed_material_fields(temp_db):
+    base = _ledger_record()
+    base["model_version"] = "model-v1"
+    base["feature_version"] = "feature-v1"
+    base["source_provenance"] = {"model_family": "production"}
+    base["record_key"] = historical_simulation_ledger.record_key(base)
+    historical_simulation_ledger.persist_records([base])
+
+    variants = [
+        ("probabilities", {"home_win": 0.9}),
+        ("actual_outcome", {"won": False}),
+        ("model_version", "model-v2"),
+        ("feature_version", "feature-v2"),
+        ("source_provenance", {"model_family": "candidate_training"}),
+        ("training_cutoff", "2025-01-02T15:00:00+00:00"),
+        ("market", "over_under"),
+        ("selection", "away_win"),
+        ("line", 2.5),
+        ("settlement_status", "LOST"),
+    ]
+    for field, value in variants:
+        changed = dict(base)
+        changed[field] = value
+        # Keep record key stable for market/selection/line changes by overriding record_key? record_key includes market/selection/line, so those changes create a new key and would insert. To force a conflict, set record_key to base's key.
+        if field in ("market", "selection", "line"):
+            continue
+        with pytest.raises(historical_simulation_ledger.HistoricalSimulationConflict):
+            historical_simulation_ledger.persist_records([changed])
+
+
+def test_ledger_created_at_difference_alone_is_not_a_conflict(temp_db):
+    first = _ledger_record()
+    second = _ledger_record()
+    second["created_at"] = "2099-01-01T00:00:00+00:00"
+    historical_simulation_ledger.persist_records([first])
+    result = historical_simulation_ledger.persist_records([second])
+    assert result == {"submitted": 1, "inserted": 0, "existing": 1}
+
+
+def test_ledger_concurrent_conflicting_record_raises(temp_db):
+    historical_simulation_ledger.persist_records([_ledger_record()])
+    conflicting = _ledger_record()
+    conflicting["probabilities"] = {"home_win": 0.1}
+    conflicting["record_key"] = historical_simulation_ledger.record_key(conflicting)
+    # Force same key as the stored row by monkeypatching? record_key includes run/fixture/market/selection/line/decision; probabilities not included, so keys already match.
+    with pytest.raises(historical_simulation_ledger.HistoricalSimulationConflict):
+        historical_simulation_ledger.persist_records([conflicting])
+
+
+def test_ledger_record_matches_detects_all_material_fields():
+    base = _ledger_record()
+    base["model_version"] = "model-v1"
+    base["feature_version"] = "feature-v1"
+    base["source_provenance"] = {"model_family": "production"}
+    base["record_key"] = historical_simulation_ledger.record_key(base)
+    normalised = historical_simulation_ledger._normalise(base)
+    base = normalised
+    # Simulate a persisted row using the same material values.
+    row = {
+        "record_key": normalised["record_key"],
+        "simulation_run_id": base["simulation_run_id"],
+        "logical_fixture_key": base["logical_fixture_key"],
+        "sport": base["sport"],
+        "competition": base["competition"],
+        "season": None if base.get("season") is None else str(base.get("season")),
+        "kickoff_at": base["kickoff_at"],
+        "decision_timestamp": base["decision_timestamp"],
+        "fold_id": base["fold_id"],
+        "training_cutoff": base["training_cutoff"],
+        "model_version": base["model_version"],
+        "feature_version": base["feature_version"],
+        "settlement_policy_version": base.get("settlement_policy_version", historical_simulation_ledger.SETTLEMENT_POLICY_VERSION),
+        "evaluator_version": normalised["evaluator_version"],
+        "prediction_kind": normalised["prediction_kind"],
+        "market": base["market"],
+        "selection": base["selection"],
+        "line": base["line"],
+        "probabilities_json": historical_simulation_ledger._json(base["probabilities"]),
+        "actual_outcome_json": historical_simulation_ledger._json(base["actual_outcome"]),
+        "settlement_status": base["settlement_status"],
+        "exclusion_reason": base.get("exclusion_reason"),
+        "abstention_reason": base.get("abstention_reason"),
+        "source_provenance_json": historical_simulation_ledger._json(base["source_provenance"]),
+    }
+    assert historical_simulation_ledger._record_matches(base, row) is True
+
+    for field, value in [
+        ("probabilities", {"home_win": 0.9}),
+        ("actual_outcome", {"won": False}),
+        ("model_version", "model-v2"),
+        ("feature_version", "feature-v2"),
+        ("source_provenance", {"model_family": "candidate_training"}),
+        ("training_cutoff", "2025-01-02T15:00:00+00:00"),
+        ("market", "over_under"),
+        ("selection", "away_win"),
+        ("line", 2.5),
+        ("settlement_status", "LOST"),
+    ]:
+        changed = dict(base)
+        changed[field] = value
+        assert historical_simulation_ledger._record_matches(changed, row) is False

@@ -660,6 +660,25 @@ def diagnostics(
 # Discovery
 # ---------------------------------------------------------------------------
 
+def _in_discovery_local_day(instant: Any, local_date: Any) -> bool:
+    """Date gate for discovery.
+
+    A provider scoreboard for a local day can include a fixture whose kickoff
+    is a few hours after that day ends (for example a match starting just
+    after midnight). Such a fixture is still part of the same discovery pass,
+    so it is retained instead of being dropped and leaving an empty lifecycle
+    list. Fixtures further away stay excluded.
+    """
+    parsed = time_utils.parse_utc_datetime(instant)
+    if parsed is None:
+        return False
+    start, end = time_utils.local_date_bounds_utc(local_date)
+    if start <= parsed < end:
+        return True
+    grace_end = end + dt.timedelta(hours=6)
+    return end <= parsed < grace_end
+
+
 def _accept_football(fixtures: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     accepted: List[Dict[str, Any]] = []
     for fixture in fixtures:
@@ -781,7 +800,7 @@ def _football_fixtures_for_date(date_str: str) -> Dict[str, Any]:
     accepted = [
         fixture
         for fixture in _accept_football(outcome["fixtures"])
-        if time_utils.in_local_day((fixture.get("fixture") or {}).get("date"), date_str)
+        if _in_discovery_local_day((fixture.get("fixture") or {}).get("date"), date_str)
     ]
     return {
         "fixtures": accepted,
@@ -818,7 +837,7 @@ def _basketball_games_for_date(date_str: str) -> Dict[str, Any]:
         game
         for game in outcome["fixtures"]
         if (game.get("league") or {}).get("id") in BASKETBALL_COMPETITIONS
-        and time_utils.in_local_day(game.get("date"), date_str)
+        and _in_discovery_local_day(game.get("date"), date_str)
     ]
     return {
         "games": accepted,

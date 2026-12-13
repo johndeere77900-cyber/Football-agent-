@@ -32,6 +32,22 @@ import config
 
 SELECTOR_VERSION = "market_intelligence.v1"
 
+# Model families that may legitimately support production basketball live-model
+# evidence. Candidate-training records are deliberately excluded.
+_PRODUCTION_BASKETBALL_MODEL_FAMILIES = frozenset(
+    {
+        "production",
+        "production_live",
+        "production_model",
+        "live",
+        "live_model",
+        "live_production",
+        "basketball_live",
+        "basketball_live_model",
+        "basketball_model",
+    }
+)
+
 # --- documented, configurable evidence thresholds -------------------------
 MIN_SAMPLES = int(getattr(config, "MARKET_EVIDENCE_MIN_SAMPLES", 30))
 COMPETITION_MIN_SAMPLES = int(getattr(config, "MARKET_EVIDENCE_COMPETITION_MIN_SAMPLES", 50))
@@ -639,6 +655,18 @@ def _historical_simulation_record_to_market_row(
     source_provenance = record.get("source_provenance")
     if isinstance(source_provenance, str):
         source_provenance = _json(source_provenance)
+
+    # Basketball production evidence is fail-closed on model family: candidate,
+    # missing, malformed, or unknown families cannot become live evidence just
+    # because their version strings match production identifiers.
+    if str(sport).lower() == "basketball":
+        if not isinstance(source_provenance, dict):
+            return None
+        model_family = source_provenance.get("model_family")
+        if not isinstance(model_family, str) or not model_family.strip():
+            return None
+        if model_family.strip() not in _PRODUCTION_BASKETBALL_MODEL_FAMILIES:
+            return None
 
     return {
         "market": str(record.get("market")),
