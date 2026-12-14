@@ -41,10 +41,6 @@ class HistoricalSimulationSchemaMissing(RuntimeError):
     """PostgreSQL lacks the reviewed historical simulation ledger schema."""
 
 
-class HistoricalSimulationConflict(ValueError):
-    """A conflicting historical simulation record already exists."""
-
-
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat()
 
@@ -65,15 +61,7 @@ def _loads(value: Any) -> Any:
 
 
 def record_key(record: Dict[str, Any]) -> str:
-    """Stable idempotency key for one run/fixture/market/decision.
-
-    Identity is intentionally limited to simulation run, logical fixture, market,
-    selection, line and decision. Probabilities, outcomes, model and feature
-    versions, cutoffs, provenance and settlement status are material payload
-    fields compared by ``_record_matches()``; changing one of them under an
-    existing identity is a conflict rather than an overwrite. Changing market,
-    selection or line instead creates a new identity and a new ledger row.
-    """
+    """Stable idempotency key for one run/fixture/market/decision."""
     line = record.get("line")
     line_text = "" if line is None else str(line)
     payload = "|".join(
@@ -185,8 +173,6 @@ def ensure_schema() -> None:
                     ON {TABLE} (simulation_run_id, market);
                 CREATE INDEX IF NOT EXISTS idx_historical_sim_fixture
                     ON {TABLE} (logical_fixture_key);
-                CREATE INDEX IF NOT EXISTS idx_historical_sim_sport_decision
-                    ON {TABLE} (sport, decision_timestamp);
                 """
             )
         conn.commit()
@@ -291,177 +277,39 @@ def _insert(conn, db_type: str, item: Dict[str, Any]) -> bool:
         cur.close()
 
 
-def _record_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
-    """Return True when a stored row carries the same simulation payload."""
-    checks = (
-        ("simulation_run_id", item.get("simulation_run_id"), row.get("simulation_run_id")),
-        ("sport", item.get("sport") or "football", row.get("sport")),
-        ("competition", item.get("competition"), row.get("competition")),
-        ("season", None if item.get("season") is None else str(item.get("season")), row.get("season")),
-        ("logical_fixture_key", item.get("logical_fixture_key") or item.get("fixture_key"), row.get("logical_fixture_key")),
-        ("kickoff_at", item.get("kickoff_at"), row.get("kickoff_at")),
-        ("decision_timestamp", item.get("decision_timestamp"), row.get("decision_timestamp")),
-        ("fold_id", item.get("fold_id"), row.get("fold_id")),
-        ("training_cutoff", item.get("training_cutoff"), row.get("training_cutoff")),
-        ("model_version", item.get("model_version"), row.get("model_version")),
-        ("feature_version", item.get("feature_version"), row.get("feature_version")),
-        ("settlement_policy_version", item.get("settlement_policy_version"), row.get("settlement_policy_version")),
-        ("evaluator_version", item.get("evaluator_version"), row.get("evaluator_version")),
-        ("prediction_kind", item.get("prediction_kind"), row.get("prediction_kind")),
-        ("market", item.get("market"), row.get("market")),
-        ("selection", item.get("selection"), row.get("selection")),
-        ("line", item.get("line"), row.get("line")),
-        ("settlement_status", item.get("settlement_status") or "UNSETTLED", row.get("settlement_status")),
-        ("exclusion_reason", item.get("exclusion_reason"), row.get("exclusion_reason")),
-        ("abstention_reason", item.get("abstention_reason"), row.get("abstention_reason")),
-    )
-    for _name, left, right in checks:
-        if left != right:
-            return False
-    def _normalised_json(value: Any) -> Optional[str]:
-        if value is None:
-            return None
-        if isinstance(value, str):
-            parsed = _loads(value)
-        else:
-            parsed = value
-        if parsed is None:
-            return None
-        try:
-            return json.dumps(parsed, sort_keys=True, default=str)
-        except (TypeError, ValueError):
-            return str(parsed)
-
-    if _normalised_json(item.get("probabilities") or item.get("probabilities_json")) != _normalised_json(row.get("probabilities_json")):
-        return False
-    if _normalised_json(item.get("actual_outcome") or item.get("actual_outcome_json")) != _normalised_json(row.get("actual_outcome_json")):
-        return False
-    if _normalised_json(item.get("source_provenance") or item.get("source_provenance_json")) != _normalised_json(row.get("source_provenance_json")):
-        return False
-    return True
-
-
-def _read_record(conn, db_type: str, record_key: str) -> Optional[Dict[str, Any]]:
-    placeholder = "%s" if db_type == "postgres" else "?"
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            f"SELECT * FROM {TABLE} WHERE record_key = {placeholder}",
-            (record_key,),
-        )
-        names = [description[0] for description in cur.description]
-        rows = [dict(zip(names, row)) for row in cur.fetchall()]
-    finally:
-        cur.close()
-    return rows[0] if rows else None
-
-
 def persist_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    """Insert records idempotently and return insertion counts.
-
-    A retry with an identical payload is idempotent. A payload that reuses an
-    existing record key but changes any auditable field is rejected instead of
-    silently overwriting the stored row. A concurrent insert that loses the
-    unique-key race is re-read and compared in full before it is treated as an
-    identical retry.
-    """
+    """Insert records idempotently and return insertion counts."""
     items = [_normalise(record) for record in records if isinstance(record, dict)]
     if not items:
         return {"submitted": 0, "inserted": 0, "existing": 0}
     ensure_schema()
     conn, db_type = storage._connect()
     inserted = 0
-    existing = 0
     try:
         for item in items:
-            row = _read_record(conn, db_type, item["record_key"])
-            if row is not None:
-                if not _record_matches(item, row):
-                    raise HistoricalSimulationConflict(
-                        f"conflicting historical simulation record for key {item['record_key']}"
-                    )
-                existing += 1
-                continue
-            try:
-                was_inserted = _insert(conn, db_type, item)
-            except Exception:
-                # A concurrent writer may have committed between the read and
-                # the insert. Re-read the winning row and compare it completely
-                # before deciding whether this is an identical retry.
-                row = _read_record(conn, db_type, item["record_key"])
-                if row is not None and _record_matches(item, row):
-                    existing += 1
-                    continue
-                if row is not None:
-                    raise HistoricalSimulationConflict(
-                        f"conflicting historical simulation record for key {item['record_key']}"
-                    )
-                raise
-            if was_inserted:
+            if _insert(conn, db_type, item):
                 inserted += 1
-            else:
-                row = _read_record(conn, db_type, item["record_key"])
-                if row is None:
-                    raise RuntimeError(
-                        f"historical simulation insert did not store key {item['record_key']}"
-                    )
-                if not _record_matches(item, row):
-                    raise HistoricalSimulationConflict(
-                        f"conflicting historical simulation record for key {item['record_key']}"
-                    )
-                existing += 1
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     finally:
         conn.close()
     return {
         "submitted": len(items),
         "inserted": inserted,
-        "existing": existing,
+        "existing": len(items) - inserted,
     }
 
 
 def get_records(
-    simulation_run_id: Optional[str] = None,
-    *,
-    sport: Optional[str] = None,
-    competition: Optional[str] = None,
-    market: Optional[str] = None,
-    before: Optional[str] = None,
-    limit: Optional[int] = None,
+    simulation_run_id: str, *, market: Optional[str] = None, limit: Optional[int] = None
 ) -> List[Dict[str, Any]]:
-    """Read persisted historical simulation rows.
-
-    ``before`` is a strict upper bound on ``decision_timestamp`` and is the
-    point-in-time bound used by live evidence retrieval. It is applied in the
-    database query so callers do not need to load the whole ledger. The existing
-    converter still re-checks every decision-time and training-cutoff rule.
-    """
     ensure_schema()
     conn, db_type = storage._connect()
     placeholder = "%s" if db_type == "postgres" else "?"
-    conditions: List[str] = []
-    params: List[Any] = []
-    if simulation_run_id is not None:
-        conditions.append(f"simulation_run_id = {placeholder}")
-        params.append(simulation_run_id)
-    if sport is not None:
-        conditions.append(f"sport = {placeholder}")
-        params.append(str(sport).lower())
-    if market is not None:
-        conditions.append(f"market = {placeholder}")
+    sql = f"SELECT * FROM {TABLE} WHERE simulation_run_id = {placeholder}"
+    params: List[Any] = [simulation_run_id]
+    if market:
+        sql += f" AND market = {placeholder}"
         params.append(market)
-    if competition is not None:
-        conditions.append(f"competition = {placeholder}")
-        params.append(competition)
-    if before is not None:
-        conditions.append(f"decision_timestamp < {placeholder}")
-        params.append(str(before))
-    sql = f"SELECT * FROM {TABLE}"
-    if conditions:
-        sql += " WHERE " + " AND ".join(conditions)
     sql += " ORDER BY logical_fixture_key, market, selection"
     if limit is not None:
         sql += f" LIMIT {int(limit)}"
@@ -534,7 +382,6 @@ __all__ = [
     "SIMULATION_PREDICTION_KIND",
     "SETTLEMENT_POLICY_VERSION",
     "HistoricalSimulationSchemaMissing",
-    "HistoricalSimulationConflict",
     "record_key",
     "ensure_schema",
     "persist_records",

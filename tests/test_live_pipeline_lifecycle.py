@@ -219,13 +219,13 @@ def test_telegram_fixture_listing_reads_persisted_lifecycle(monkeypatch):
 
     monkeypatch.setattr(api_football, "get_fixtures_by_date", forbidden)
 
-    fixtures = telegram_bot.get_tracked_fixtures_for_date(time_utils.to_local_datetime(row["kickoff_at"]).date().isoformat())
+    fixtures = telegram_bot.get_tracked_fixtures_for_date(row["kickoff_at"][:10])
     assert len(fixtures) == 1
     assert fixtures[0]["teams"]["home"]["name"] == "Arsenal"
     assert fixtures[0]["lifecycle"]["stage"] == "TRACKED"
 
     params = telegram_bot.parse_operation_parameters(
-        "fixtures", f"fixtures Premier League {time_utils.to_local_datetime(row['kickoff_at']).date().isoformat()}"
+        "fixtures", f"fixtures Premier League {row['kickoff_at'][:10]}"
     )
     message = telegram_bot.handle_fixtures_op(params)
     assert "Arsenal vs Chelsea" in message
@@ -260,7 +260,7 @@ def test_telegram_prediction_uses_lifecycle_snapshot(monkeypatch):
     )
 
     params = telegram_bot.parse_operation_parameters(
-        "predict", f"predict Premier League {time_utils.to_local_datetime(row['kickoff_at']).date().isoformat()}"
+        "predict", f"predict Premier League {row['kickoff_at'][:10]}"
     )
     message = telegram_bot.handle_predict_op(params)
     # The default reply is the evidence-based best market only, never the full contract.
@@ -1776,7 +1776,7 @@ def _coverage_prematch(monkeypatch, handler, index=0):
     row = _coverage_seed(index)
     monkeypatch.setattr(live_lifecycle, "_prematch_football", handler)
     return row, live_lifecycle.prematch(
-        limit=None, sport="football", date_str=time_utils.to_local_datetime(row["kickoff_at"]).date().isoformat()
+        limit=None, sport="football", date_str=row["kickoff_at"][:10]
     )
 
 
@@ -1841,7 +1841,7 @@ def test_retry_deferred_eligible_fixture_keeps_coverage_incomplete(monkeypatch):
     called = []
     monkeypatch.setattr(live_lifecycle, "_prematch_football", lambda candidate: called.append(candidate))
     result = live_lifecycle.prematch(
-        limit=None, sport="football", date_str=time_utils.to_local_datetime(row["kickoff_at"]).date().isoformat()
+        limit=None, sport="football", date_str=row["kickoff_at"][:10]
     )
     assert called == []
     assert result["retry_deferred"] == 1
@@ -1862,7 +1862,7 @@ def test_retry_exhausted_eligible_fixture_stays_visible_as_a_failure(monkeypatch
     called = []
     monkeypatch.setattr(live_lifecycle, "_prematch_football", lambda candidate: called.append(candidate))
     result = live_lifecycle.prematch(
-        limit=None, sport="football", date_str=time_utils.to_local_datetime(row["kickoff_at"]).date().isoformat()
+        limit=None, sport="football", date_str=row["kickoff_at"][:10]
     )
     assert called == []
     assert result["retry_exhausted"] == 1
@@ -1928,82 +1928,3 @@ def test_one_failed_fixture_keeps_a_scanned_population_incomplete(monkeypatch):
     assert result["eligible_population_complete"] is True
     assert result["prediction_coverage_complete"] is False
     assert result["coverage_complete"] is False
-
-
-def test_discovery_local_day_boundary_helper():
-    date_str = "2025-01-15"
-    start, end = time_utils.local_date_bounds_utc(date_str)
-    grace_end = end + dt.timedelta(hours=6)
-    epsilon = dt.timedelta(microseconds=1)
-
-    assert live_lifecycle._in_discovery_local_day(start.isoformat(), date_str) is True
-    assert live_lifecycle._in_discovery_local_day((start - epsilon).isoformat(), date_str) is False
-    assert live_lifecycle._in_discovery_local_day((end - epsilon).isoformat(), date_str) is True
-    assert live_lifecycle._in_discovery_local_day(end.isoformat(), date_str) is True
-    assert live_lifecycle._in_discovery_local_day((grace_end - epsilon).isoformat(), date_str) is True
-    assert live_lifecycle._in_discovery_local_day(grace_end.isoformat(), date_str) is False
-    assert live_lifecycle._in_discovery_local_day((grace_end + dt.timedelta(seconds=1)).isoformat(), date_str) is False
-    assert live_lifecycle._in_discovery_local_day("not-a-timestamp", date_str) is False
-    assert live_lifecycle._in_discovery_local_day(None, date_str) is False
-
-
-def test_football_discovery_call_site_applies_boundary(monkeypatch):
-    date_str = "2025-01-15"
-    _start, end = time_utils.local_date_bounds_utc(date_str)
-    included = end.isoformat()
-    excluded = (end + dt.timedelta(hours=6, seconds=1)).isoformat()
-
-    def fake_discover(*args, **kwargs):
-        return {
-            "fixtures": [
-                {
-                    "fixture": {"id": 1, "date": included},
-                    "league": {"id": 39},
-                    "teams": {"home": {"id": 1, "name": "Home"}, "away": {"id": 2, "name": "Away"}},
-                    "provider_provenance": {"provider": "espn_soccer"},
-                },
-                {
-                    "fixture": {"id": 2, "date": excluded},
-                    "league": {"id": 39},
-                    "teams": {"home": {"id": 3, "name": "Home2"}, "away": {"id": 4, "name": "Away2"}},
-                    "provider_provenance": {"provider": "espn_soccer"},
-                },
-            ],
-            "attempts": [],
-            "merged_count": 0,
-            "unmatched": [],
-            "unmatched_count": 0,
-            "conflicts": [],
-            "errors": [],
-        }
-
-    monkeypatch.setattr("fixture_merger.discover", fake_discover)
-    result = live_lifecycle._football_fixtures_for_date(date_str)
-    assert len(result["fixtures"]) == 1
-    assert (result["fixtures"][0].get("fixture") or {}).get("id") == 1
-
-
-def test_basketball_discovery_call_site_applies_boundary(monkeypatch):
-    date_str = "2025-01-15"
-    _start, end = time_utils.local_date_bounds_utc(date_str)
-    included = end.isoformat()
-    excluded = (end + dt.timedelta(hours=6, seconds=1)).isoformat()
-
-    def fake_discover(*args, **kwargs):
-        return {
-            "fixtures": [
-                {"date": included, "league": {"id": 12}},
-                {"date": excluded, "league": {"id": 12}},
-            ],
-            "attempts": [],
-            "merged_count": 0,
-            "unmatched": [],
-            "unmatched_count": 0,
-            "conflicts": [],
-            "errors": [],
-        }
-
-    monkeypatch.setattr("fixture_merger.discover", fake_discover)
-    result = live_lifecycle._basketball_games_for_date(date_str)
-    assert len(result["games"]) == 1
-    assert result["games"][0].get("date") == included

@@ -2462,127 +2462,6 @@ def format_prediction_concise(prediction, sport="football"):
     return "\n".join(lines)
 
 
-
-def _simple_entry(prediction, sport="football"):
-    """Normalise one prediction into the simple Telegram fields."""
-    rec = prediction.get("prediction_record") if isinstance(prediction, dict) and isinstance(prediction.get("prediction_record"), dict) else prediction
-    rec = rec if isinstance(rec, dict) else {}
-    home = rec.get("home_team") or (prediction.get("home_team") if isinstance(prediction, dict) else None) or "Home"
-    away = rec.get("away_team") or (prediction.get("away_team") if isinstance(prediction, dict) else None) or "Away"
-    competition = rec.get("league_name") or rec.get("league") or (prediction.get("league_name") if isinstance(prediction, dict) else None) or (prediction.get("league") if isinstance(prediction, dict) else None)
-    kickoff_raw = rec.get("kickoff_at") or rec.get("date") or (prediction.get("kickoff_at") if isinstance(prediction, dict) else None) or (prediction.get("date") if isinstance(prediction, dict) else None)
-    kickoff = _kickoff_display(kickoff_raw) if kickoff_raw else ""
-    selection = _market_selection_for(prediction, rec) if isinstance(prediction, dict) else {}
-    if not isinstance(selection, dict):
-        selection = {}
-    status = str(selection.get("status") or "").upper()
-    is_selected = (
-        status == "SELECTED"
-        and bool(selection.get("market_label") or selection.get("selection_label"))
-    )
-    if rec.get("insufficient_data"):
-        is_selected = False
-        status = "INSUFFICIENT_DATA"
-    if is_selected:
-        pick_text = selection.get("selection_label") or selection.get("selection") or "NO PICK"
-        probability = selection.get("model_probability")
-        prob_text = f"{float(probability):.0%}" if isinstance(probability, (int, float)) and not isinstance(probability, bool) and math.isfinite(float(probability)) else "—"
-        confidence = selection.get("confidence") or "—"
-        evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
-        samples = evidence.get("samples")
-        evidence_text = str(int(samples)) if isinstance(samples, (int, float)) and not isinstance(samples, bool) else "—"
-        reason = ""
-        selected_count = 1
-        abstained_count = 0
-    else:
-        pick_text = "NO PICK"
-        prob_text = "—"
-        confidence = selection.get("confidence") or "—"
-        evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
-        samples = evidence.get("samples")
-        evidence_text = str(int(samples)) if isinstance(samples, (int, float)) and not isinstance(samples, bool) else "—"
-        reason = selection.get("reason") or selection.get("abstention_reason") or rec.get("reason") or ""
-        if not reason:
-            if status == "NO_STRONG_MARKET":
-                reason = "no market passed the evidence gate"
-            elif status in ("METADATA_MISSING", "UNAVAILABLE"):
-                reason = "selection metadata missing"
-            elif status == "INSUFFICIENT_DATA":
-                reason = "insufficient evidence"
-            else:
-                reason = "no qualifying market"
-        selected_count = 0
-        abstained_count = 1
-    return {
-        "home": home,
-        "away": away,
-        "competition": competition or "",
-        "kickoff": kickoff,
-        "pick": pick_text,
-        "probability": prob_text,
-        "confidence": confidence,
-        "evidence": evidence_text,
-        "reason": reason,
-        "selected": selected_count,
-        "abstained": abstained_count,
-        "selection_not_recorded": (not is_selected) and (
-            not selection
-            or status in ("METADATA_MISSING", "UNAVAILABLE", "")
-        ),
-    }
-
-
-def format_predictions_simple(predictions, sport="football"):
-    """Shared simple prediction format for football and basketball."""
-    if isinstance(predictions, dict):
-        if isinstance(predictions.get("predictions"), list):
-            predictions = predictions["predictions"]
-        elif isinstance(predictions.get("results"), list):
-            predictions = predictions["results"]
-        elif isinstance(predictions.get("items"), list):
-            predictions = predictions["items"]
-        else:
-            predictions = [predictions]
-    if not isinstance(predictions, (list, tuple)):
-        predictions = [predictions]
-    entries = [_simple_entry(item, sport) for item in predictions if isinstance(item, dict)]
-    sport_label = str(sport or "football").upper()
-    if sport_label == "FOOTBALL":
-        sport_label = "FOOTBALL"
-    lines = [f"{sport_label} — predictions", ""]
-    for index, entry in enumerate(entries, start=1):
-        lines.append(f"Fixture: {entry['home']} vs {entry['away']}")
-        comp_kickoff = " · ".join(part for part in (entry["competition"], entry["kickoff"]) if part)
-        if comp_kickoff:
-            lines.append(f"   {comp_kickoff}")
-        lines.append("")
-        if entry.get("selection_not_recorded"):
-            lines.append("Best Market: SELECTION NOT RECORDED")
-        lines.append(f"PICK: {entry['pick']}")
-        lines.append(f"Probability: {entry['probability']}")
-        lines.append(f"Confidence: {entry['confidence']}")
-        lines.append(f"Evidence: {entry['evidence']}")
-        if entry["reason"]:
-            lines.append(f"Reason: {entry['reason']}")
-        lines.append("")
-    lines.append("SUMMARY")
-    lines.append(f"Fixtures analysed: {len(entries)}")
-    lines.append(f"Selections: {sum(e['selected'] for e in entries)}")
-    lines.append(f"Abstentions: {sum(e['abstained'] for e in entries)}")
-    return "\n".join(lines).rstrip()
-
-
-# Aliases for compatibility with callers/tests that use other names.
-format_prediction_simple = format_predictions_simple
-format_simple_prediction = format_predictions_simple
-format_simple_predictions = format_predictions_simple
-format_predictions_telegram = format_predictions_simple
-format_prediction_list = format_predictions_simple
-format_prediction_summary = format_predictions_simple
-format_simple_telegram_predictions = format_predictions_simple
-format_telegram_predictions_simple = format_predictions_simple
-
-
 def format_prediction_contract_telegram(prediction, sport="football"):
     """
     Format authoritative prediction contract into compact phone-friendly Telegram text.
@@ -2927,16 +2806,15 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
 
     # Default reply is the final prediction only; the full contract is shown
     # when the request asked for details.
-    if show_details:
-        outputs = [
+    outputs = [
+        (
             format_prediction_contract_telegram(item.get("prediction", {}), sport=sport)
-            for item in results
-        ]
-        text = "\n\n---\n\n".join(outputs)
-    else:
-        text = format_predictions_simple(
-            [item.get("prediction", {}) for item in results], sport=sport
+            if show_details
+            else format_prediction_concise(item.get("prediction", {}), sport=sport)
         )
+        for item in results
+    ]
+    text = "\n\n---\n\n".join(outputs)
     status_text = _lifecycle_status_text(sport, diagnostics)
     if status_text:
         # A returned prediction list is never followed by a "no fixtures" line;

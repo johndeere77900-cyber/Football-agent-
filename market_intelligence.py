@@ -32,22 +32,6 @@ import config
 
 SELECTOR_VERSION = "market_intelligence.v1"
 
-# Model families that may legitimately support production basketball live-model
-# evidence. Candidate-training records are deliberately excluded.
-_PRODUCTION_BASKETBALL_MODEL_FAMILIES = frozenset(
-    {
-        "production",
-        "production_live",
-        "production_model",
-        "live",
-        "live_model",
-        "live_production",
-        "basketball_live",
-        "basketball_live_model",
-        "basketball_model",
-    }
-)
-
 # --- documented, configurable evidence thresholds -------------------------
 MIN_SAMPLES = int(getattr(config, "MARKET_EVIDENCE_MIN_SAMPLES", 30))
 COMPETITION_MIN_SAMPLES = int(getattr(config, "MARKET_EVIDENCE_COMPETITION_MIN_SAMPLES", 50))
@@ -557,245 +541,6 @@ def _scope_rows(
     return pool, "sport"
 
 
-def _is_historical_simulation_record(row: Any) -> bool:
-    return isinstance(row, dict) and (
-        "simulation_run_id" in row
-        or "record_key" in row
-        or str(row.get("prediction_kind") or "").upper() == "HISTORICAL_SIMULATION"
-    )
-
-
-def _historical_simulation_record_to_market_row(
-    record: Dict[str, Any],
-    sport: str,
-    market: str,
-    *,
-    before: Optional[str] = None,
-    model_version: Optional[str] = None,
-    feature_version: Optional[str] = None,
-    settlement_policy_version: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    """Convert one historical simulation record into a market-intelligence row.
-
-    Compatibility is enforced here: sport, market, settled status, point-in-time
-    cutoff, training cutoff and optional methodology identifiers must match.
-    """
-    if not isinstance(record, dict):
-        return None
-    if str(record.get("sport") or "").lower() != str(sport).lower():
-        return None
-    if str(record.get("market") or "") != str(market):
-        return None
-    actual = record.get("actual_outcome")
-    if isinstance(actual, str):
-        actual = _json(actual)
-    if not isinstance(actual, dict):
-        actual = {}
-    settlement = str(record.get("settlement_status") or "").upper()
-    if settlement == "SETTLED":
-        if actual.get("won") is True:
-            settlement = "WON"
-        elif actual.get("won") is False:
-            settlement = "LOST"
-        else:
-            return None
-    if settlement not in ("WON", "LOST"):
-        return None
-    record_model_version = record.get("model_version")
-    if record_model_version is None:
-        return None
-    if model_version is not None and record_model_version != model_version:
-        return None
-    record_feature_version = record.get("feature_version")
-    if record_feature_version is None:
-        return None
-    if feature_version is not None and record_feature_version != feature_version:
-        return None
-    record_settlement_policy = record.get("settlement_policy_version")
-    if record_settlement_policy is None:
-        return None
-    if settlement_policy_version is not None and record_settlement_policy != settlement_policy_version:
-        return None
-
-    from time_utils import parse_utc_datetime
-
-    decision_ts = record.get("decision_timestamp") or record.get("kickoff_at")
-    if before is not None:
-        cutoff_dt = parse_utc_datetime(before)
-        decision_dt = parse_utc_datetime(decision_ts)
-        if cutoff_dt is None or decision_dt is None or not decision_dt < cutoff_dt:
-            return None
-    training_cutoff = record.get("training_cutoff")
-    if training_cutoff is None or decision_ts is None:
-        return None
-    training_dt = parse_utc_datetime(training_cutoff)
-    decision_dt = parse_utc_datetime(decision_ts)
-    if training_dt is None or decision_dt is None or not training_dt <= decision_dt:
-        return None
-
-    probabilities = record.get("probabilities")
-    if isinstance(probabilities, str):
-        probabilities = _json(probabilities)
-    if not isinstance(probabilities, dict):
-        probabilities = {}
-    selection = record.get("selection")
-    probability = _number(probabilities.get(selection)) if selection is not None else None
-    line = record.get("line")
-    parsed_line = line if isinstance(line, (int, float)) and not isinstance(line, bool) else _parse_line(line)
-
-    total_value = actual.get("total_points")
-    total_goals = None
-    if isinstance(total_value, (int, float)) and not isinstance(total_value, bool):
-        total_goals = (float(total_value), 0.0)
-    actual_result = actual.get("outcome")
-    if actual_result not in ("home_win", "draw", "away_win", "home", "away"):
-        actual_result = None
-
-    logical_key = record.get("logical_fixture_key") or record.get("fixture_key")
-    source_provenance = record.get("source_provenance")
-    if isinstance(source_provenance, str):
-        source_provenance = _json(source_provenance)
-
-    # Basketball production evidence is fail-closed on model family: candidate,
-    # missing, malformed, or unknown families cannot become live evidence just
-    # because their version strings match production identifiers.
-    if str(sport).lower() == "basketball":
-        if not isinstance(source_provenance, dict):
-            return None
-        model_family = source_provenance.get("model_family")
-        if not isinstance(model_family, str) or not model_family.strip():
-            return None
-        if model_family.strip() not in _PRODUCTION_BASKETBALL_MODEL_FAMILIES:
-            return None
-
-    return {
-        "market": str(record.get("market")),
-        "settlement_status": settlement,
-        "selection": selection,
-        "probability": probability,
-        "line": parsed_line,
-        "graded_at": str(decision_ts or ""),
-        "snapshot_id": None,
-        "fixture_id": logical_key,
-        "sport": str(sport).lower(),
-        "prediction_context": "PRE_MATCH",
-        "prediction_timestamp": str(decision_ts or ""),
-        "league_id": record.get("competition"),
-        "season": record.get("season"),
-        "markets": probabilities,
-        "home_team": None,
-        "away_team": None,
-        "result_goals": None,
-        "total_goals": total_goals,
-        "actual_result": actual_result,
-        "evidence_source": "historical_simulation",
-        "logical_fixture_key": logical_key,
-        "model_version": record.get("model_version"),
-        "feature_version": record.get("feature_version"),
-        "training_cutoff": record.get("training_cutoff"),
-        "source_provenance": source_provenance,
-        "simulation_run_id": record.get("simulation_run_id"),
-    }
-
-
-def historical_simulation_records_to_market_rows(
-    records: Optional[Sequence[Any]] = None,
-    sport: Optional[str] = None,
-    market: Optional[str] = None,
-    *,
-    before: Optional[str] = None,
-    model_version: Optional[str] = None,
-    feature_version: Optional[str] = None,
-    settlement_policy_version: Optional[str] = None,
-    **kwargs: Any,
-) -> List[Dict[str, Any]]:
-    """Convert compatible historical simulation records into market rows."""
-    if records is None:
-        records = kwargs.get("rows") or kwargs.get("simulation_records") or kwargs.get("ledger_rows") or []
-    out: List[Dict[str, Any]] = []
-    for record in records or []:
-        if _is_historical_simulation_record(record):
-            target_sport = sport if sport is not None else record.get("sport")
-            target_market = market if market is not None else record.get("market")
-            if target_sport is None or target_market is None:
-                continue
-            row = _historical_simulation_record_to_market_row(
-                record,
-                str(target_sport).lower(),
-                str(target_market),
-                before=before,
-                model_version=model_version,
-                feature_version=feature_version,
-                settlement_policy_version=settlement_policy_version,
-            )
-            if row is not None:
-                out.append(row)
-        elif isinstance(record, dict) and record.get("evidence_source") == "historical_simulation":
-            if sport is not None and str(record.get("sport") or "").lower() != str(sport).lower():
-                continue
-            if market is not None and str(record.get("market") or "") != str(market):
-                continue
-            out.append(dict(record))
-    return out
-
-
-# Aliases for callers/tests that use other names.
-historical_simulation_to_market_rows = historical_simulation_records_to_market_rows
-convert_historical_simulation_records = historical_simulation_records_to_market_rows
-historical_simulation_evidence = historical_simulation_records_to_market_rows
-historical_simulation_rows = historical_simulation_records_to_market_rows
-historical_evidence_rows = historical_simulation_records_to_market_rows
-
-
-def load_historical_simulation_evidence(
-    simulation_run_id: Optional[str] = None,
-    records: Optional[Sequence[Any]] = None,
-    sport: Optional[str] = None,
-    market: Optional[str] = None,
-    *,
-    before: Optional[str] = None,
-    competition: Optional[str] = None,
-    limit: Optional[int] = None,
-    model_version: Optional[str] = None,
-    feature_version: Optional[str] = None,
-    settlement_policy_version: Optional[str] = None,
-    **kwargs: Any,
-) -> List[Dict[str, Any]]:
-    before = before if before is not None else kwargs.pop("before", None)
-    competition = competition if competition is not None else kwargs.pop("competition", None)
-    limit = limit if limit is not None else kwargs.pop("limit", None)
-    if records is None:
-        records = kwargs.get("rows") or kwargs.get("historical_rows") or kwargs.get("historical_records")
-    if records is None:
-        import historical_simulation_ledger
-
-        retrieval_kwargs: Dict[str, Any] = {}
-        if before is not None:
-            retrieval_kwargs["before"] = before
-        if competition is not None:
-            retrieval_kwargs["competition"] = competition
-        if limit is not None:
-            retrieval_kwargs["limit"] = limit
-        if simulation_run_id is not None:
-            records = historical_simulation_ledger.get_records(
-                simulation_run_id, market=market, **retrieval_kwargs
-            )
-        elif sport is not None:
-            records = historical_simulation_ledger.get_records(
-                sport=sport, market=market, **retrieval_kwargs
-            )
-    return historical_simulation_records_to_market_rows(
-        records or [],
-        sport=sport,
-        market=market,
-        before=before,
-        model_version=model_version,
-        feature_version=feature_version,
-        settlement_policy_version=settlement_policy_version,
-        **kwargs,
-    )
-
-
 def market_evidence(
     sport: str,
     market: str,
@@ -808,77 +553,12 @@ def market_evidence(
     league_id: Any = None,
     min_samples: Optional[int] = None,
     rows: Optional[Sequence[Dict[str, Any]]] = None,
-    historical_rows: Optional[Sequence[Any]] = None,
-    historical_records: Optional[Sequence[Any]] = None,
-    historical_simulation_rows: Optional[Sequence[Any]] = None,
-    historical_simulation_records: Optional[Sequence[Any]] = None,
-    historical: Optional[Sequence[Any]] = None,
-    historical_simulations: Optional[Sequence[Any]] = None,
-    model_version: Optional[str] = None,
-    feature_version: Optional[str] = None,
-    settlement_policy_version: Optional[str] = None,
-    **kwargs: Any,
 ) -> Dict[str, Any]:
     """Settled evidence for one market/selection/line as of ``before``."""
     sport = str(sport).lower()
     context = str(context or "PRE_MATCH").upper()
     threshold = int(min_samples if min_samples is not None else MIN_SAMPLES)
-    live_rows = list(_load_settled_rows() if rows is None else rows)
-    for row in live_rows:
-        if isinstance(row, dict) and "evidence_source" not in row:
-            row["evidence_source"] = "live_grading"
-
-    historical_input = []
-    for candidate in (
-        historical_rows,
-        historical_records,
-        historical_simulation_rows,
-        historical_simulation_records,
-        historical,
-        historical_simulations,
-        kwargs.get("historical_rows"),
-        kwargs.get("historical_records"),
-        kwargs.get("historical_simulation_rows"),
-        kwargs.get("historical_simulation_records"),
-        kwargs.get("historical"),
-        kwargs.get("historical_simulations"),
-        kwargs.get("records"),
-    ):
-        if candidate is not None:
-            historical_input.extend(list(candidate))
-
-    historical_market_rows = historical_simulation_records_to_market_rows(
-        historical_input,
-        sport=sport,
-        market=market,
-        before=before,
-        model_version=model_version,
-        feature_version=feature_version,
-        settlement_policy_version=settlement_policy_version,
-    )
-
-    # Logical fixtures may appear in both live grading and historical simulation.
-    # Live grading is real evidence and takes precedence; a fixture never counts
-    # twice across sources.
-    seen_fixtures: set = set()
-    merged_rows: List[Dict[str, Any]] = []
-    source_counts = {"live_grading": 0, "historical_simulation": 0}
-    for row in list(live_rows) + historical_market_rows:
-        if not isinstance(row, dict):
-            continue
-        fixture_key = row.get("logical_fixture_key") or row.get("fixture_id")
-        dedupe_key = (str(row.get("sport") or sport), str(row.get("market") or market), str(fixture_key))
-        if fixture_key is not None and dedupe_key in seen_fixtures:
-            continue
-        if fixture_key is not None:
-            seen_fixtures.add(dedupe_key)
-        source = str(row.get("evidence_source") or "live_grading")
-        if source not in source_counts:
-            source_counts[source] = 0
-        source_counts[source] += 1
-        merged_rows.append(row)
-
-    all_rows = merged_rows
+    all_rows = list(_load_settled_rows() if rows is None else rows)
 
     scoped, scope = _scope_rows(
         all_rows,
@@ -912,10 +592,6 @@ def market_evidence(
         "evidence_cutoff": graded_at[-1] if graded_at else None,
         **metrics,
         "confidence": grade,
-        "source_counts": source_counts,
-        "live_samples": source_counts.get("live_grading", 0),
-        "historical_samples": source_counts.get("historical_simulation", 0),
-        "evidence_sources": sorted(source_counts),
     }
 
 
@@ -1506,16 +1182,7 @@ def select_best_market(
     market_analysis: Optional[Dict[str, Any]] = None,
     min_samples: Optional[int] = None,
     rows: Optional[Sequence[Dict[str, Any]]] = None,
-    historical_rows: Optional[Sequence[Any]] = None,
-    historical_records: Optional[Sequence[Any]] = None,
-    historical_simulation_rows: Optional[Sequence[Any]] = None,
-    historical_simulation_records: Optional[Sequence[Any]] = None,
-    historical: Optional[Sequence[Any]] = None,
-    historical_simulations: Optional[Sequence[Any]] = None,
     model_version: Optional[str] = None,
-    feature_version: Optional[str] = None,
-    settlement_policy_version: Optional[str] = None,
-    **kwargs: Any,
 ) -> Dict[str, Any]:
     """Evaluate every valid market and return at most one recommendation."""
     sport = str(sport).lower()
@@ -1586,16 +1253,6 @@ def select_best_market(
             league_id=league_id,
             min_samples=threshold,
             rows=rows,
-            historical_rows=historical_rows,
-            historical_records=historical_records,
-            historical_simulation_rows=historical_simulation_rows,
-            historical_simulation_records=historical_simulation_records,
-            historical=historical,
-            historical_simulations=historical_simulations,
-            model_version=model_version,
-            feature_version=feature_version,
-            settlement_policy_version=settlement_policy_version,
-            **kwargs,
         )
         gated.append(
             {
@@ -1690,16 +1347,6 @@ def attach_market_selection(
     market_analysis: Optional[Dict[str, Any]] = None,
     min_samples: Optional[int] = None,
     rows: Optional[Sequence[Dict[str, Any]]] = None,
-    historical_rows: Optional[Sequence[Any]] = None,
-    historical_records: Optional[Sequence[Any]] = None,
-    historical_simulation_rows: Optional[Sequence[Any]] = None,
-    historical_simulation_records: Optional[Sequence[Any]] = None,
-    historical: Optional[Sequence[Any]] = None,
-    historical_simulations: Optional[Sequence[Any]] = None,
-    model_version: Optional[str] = None,
-    feature_version: Optional[str] = None,
-    settlement_policy_version: Optional[str] = None,
-    **kwargs: Any,
 ) -> Dict[str, Any]:
     """Attach the authoritative selection to a prediction/contract in memory.
 
@@ -1728,16 +1375,7 @@ def attach_market_selection(
             market_analysis=market_analysis if market_analysis is not None else record.get("market_analysis"),
             min_samples=min_samples,
             rows=rows,
-            historical_rows=historical_rows,
-            historical_records=historical_records,
-            historical_simulation_rows=historical_simulation_rows,
-            historical_simulation_records=historical_simulation_records,
-            historical=historical,
-            historical_simulations=historical_simulations,
-            model_version=model_version if model_version is not None else (record.get("model_version") or prediction.get("model_version")),
-            feature_version=feature_version,
-            settlement_policy_version=settlement_policy_version,
-            **kwargs,
+            model_version=record.get("model_version") or prediction.get("model_version"),
         )
     except Exception as exc:  # never fail a prediction because evidence is unreadable
         selection = {
