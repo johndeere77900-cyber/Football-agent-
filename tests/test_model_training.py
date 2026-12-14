@@ -2,6 +2,7 @@
 
 import pytest
 
+import model_activation
 import model_training as mt
 
 SPEED = {"min_train_samples": 20, "min_eval_samples": 10, "iterations": 25}
@@ -214,6 +215,60 @@ def test_training_promotion_and_rollback_are_versioned_and_reversible():
 
     with pytest.raises(mt.TrainingError, match="changed"):
         mt.rollback("football", "stale expectation", expected_active_version=second["version"])
+
+
+def test_promotion_and_rollback_append_activation_history():
+    football = mt.build_dataset("football", _football_rows(), "2026-01-01")
+    first = mt.train_candidate("football", football, settings=SPEED)
+    promoted_first = mt.promote(first["version"])
+    first_start = promoted_first["promoted_at"]
+    assert first_start is not None
+
+    second_dataset = mt.build_dataset("football", _football_rows(), "2026-01-02")
+    second = mt.train_candidate(
+        "football",
+        second_dataset,
+        settings=SPEED,
+        incumbent=mt.active_artifact("football"),
+    )
+    promoted_second = mt.promote(second["version"])
+
+    first_intervals = model_activation.list_activations(
+        sport="football", version=first["version"]
+    )
+    assert len(first_intervals) == 1
+    # Replacement closes the interval but never rewrites when it started.
+    assert first_intervals[0]["activated_at"] == first_start
+    assert first_intervals[0]["deactivated_at"] == promoted_second["promoted_at"]
+
+    second_intervals = model_activation.list_activations(
+        sport="football", version=second["version"]
+    )
+    assert len(second_intervals) == 1
+    assert second_intervals[0]["activated_at"] == promoted_second["promoted_at"]
+    assert second_intervals[0]["deactivated_at"] is None
+
+    rollback = mt.rollback(
+        "football", "candidate degraded", expected_active_version=second["version"]
+    )
+    second_after = model_activation.list_activations(
+        sport="football", version=second["version"]
+    )
+    assert second_after[0]["deactivated_at"] == rollback["restored_at"]
+
+    first_after = model_activation.list_activations(
+        sport="football", version=first["version"]
+    )
+    assert first_after[0]["activated_at"] == first_start
+    assert len(first_after) == 2
+    assert first_after[-1]["activated_at"] == rollback["restored_at"]
+    assert first_after[-1]["deactivated_at"] is None
+
+
+def test_artifacts_without_activation_history_are_not_assumed_active():
+    # No promotion has happened in this isolated database, so nothing may be
+    # reported as having been active.
+    assert model_activation.list_activations(sport="basketball") == []
 
 
 def test_run_training_reports_insufficient_data_without_writing():

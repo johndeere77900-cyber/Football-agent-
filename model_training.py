@@ -34,6 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import config
 import fixture_identity
 import historical_target_policy
+import model_activation
 import poisson_model
 import storage
 
@@ -1336,6 +1337,9 @@ def promote(version: str) -> Dict[str, Any]:
                 f"football model (found {provenance!r}); retrain it before promotion."
             )
     incumbent = active_artifact(candidate["sport"])
+    # The instant the incumbent stops being production and the candidate starts.
+    # It is recorded as an activation interval, never inferred later from status.
+    promoted_at = _now()
     conn, db_type = _connect()
     try:
         with contextlib.closing(conn.cursor()) as cur:
@@ -1352,10 +1356,29 @@ def promote(version: str) -> Dict[str, Any]:
         conn.commit()
     finally:
         conn.close()
+    deactivation = None
+    if incumbent is not None:
+        # Closed first so a re-promotion of the same version closes its previous
+        # interval instead of the one opened below.
+        deactivation = model_activation.record_deactivation(
+            incumbent["version"],
+            candidate["sport"],
+            deactivated_at=promoted_at,
+            reason=f"superseded by {version}",
+        )
+    activation = model_activation.record_activation(
+        version,
+        candidate["sport"],
+        activated_at=promoted_at,
+        reason="promote",
+    )
     return {
         "promoted": version,
         "previous_active": incumbent["version"] if incumbent else None,
         "sport": candidate["sport"],
+        "promoted_at": promoted_at,
+        "activation": activation,
+        "previous_deactivation": deactivation,
     }
 
 
@@ -1408,6 +1431,7 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
             # The restored version is the exact artifact that was verified above,
             # not a separately reloaded or different row.
             restored = candidate["version"]
+            restored_at = _now()
             cur.execute(
                 f"UPDATE {TABLE} SET status = 'retired' WHERE version = {placeholder}",
                 (current["version"],),
@@ -1419,11 +1443,28 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
         conn.commit()
     finally:
         conn.close()
+    # A rollback is a genuine activation change, so it is added to the same
+    # append-only history instead of rewriting the previous promotion.
+    deactivation = model_activation.record_deactivation(
+        current["version"],
+        sport,
+        deactivated_at=restored_at,
+        reason=f"rollback to {restored}: {reason}",
+    )
+    activation = model_activation.record_activation(
+        restored,
+        sport,
+        activated_at=restored_at,
+        reason=f"rollback: {reason}",
+    )
     return {
         "sport": sport,
         "rolled_back_from": current["version"],
         "restored": restored,
         "reason": reason,
+        "restored_at": restored_at,
+        "activation": activation,
+        "previous_deactivation": deactivation,
     }
 
 

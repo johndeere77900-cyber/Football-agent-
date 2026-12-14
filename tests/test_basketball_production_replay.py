@@ -74,6 +74,8 @@ def _artifact(
     *,
     status: str = "active",
     sport: str = "basketball",
+    activated_at: str | None = None,
+    deactivated_at: str | None = None,
 ):
     return {
         "version": version,
@@ -81,6 +83,10 @@ def _artifact(
         "status": status,
         "created_at": created_at,
         "training_cutoff": training_cutoff,
+        # Activation history is stored separately in production; the tests keep
+        # it beside the row so each case states the interval it means.
+        "activated_at": activated_at or created_at,
+        "deactivated_at": deactivated_at,
         "dataset_fingerprint": f"fp-{version}",
         "feature_version": "basketball-features-v1",
         "params": {
@@ -94,6 +100,21 @@ def _artifact(
         },
         "metrics": {},
     }
+
+
+def _activation(artifact, *, activated_at=None, deactivated_at=None):
+    return {
+        "version": artifact["version"],
+        "sport": artifact["sport"],
+        "activated_at": activated_at or artifact.get("activated_at"),
+        "deactivated_at": (
+            deactivated_at if deactivated_at is not None else artifact.get("deactivated_at")
+        ),
+    }
+
+
+def _activations(*artifacts):
+    return [_activation(artifact) for artifact in artifacts]
 
 
 def _target_records(report, market=None):
@@ -175,63 +196,164 @@ def test_ot_final_total_above_line_settles_over():
 
 
 def test_future_created_artifact_is_rejected():
-    decision = TARGET_KICKOFF
+    artifact = _artifact(
+        "future",
+        "2025-02-01T00:00:00+00:00",
+        "2025-01-01T00:00:00+00:00",
+    )
     result = replay_mod.resolve_as_of_artifact(
-        decision,
-        artifacts=[
-            _artifact(
-                "future",
-                "2025-02-01T00:00:00+00:00",
-                "2025-01-01T00:00:00+00:00",
-            )
-        ],
+        TARGET_KICKOFF, artifacts=[artifact], activations=_activations(artifact)
     )
     assert result["artifact"] is None
+    assert result["resolution_status"] == "fallback"
     assert result["model_source"] == "builtin_fallback"
     assert result["rejections"]["future_created_at"] == 1
 
 
 def test_future_training_cutoff_artifact_is_rejected():
+    artifact = _artifact(
+        "future-cutoff",
+        "2025-01-01T00:00:00+00:00",
+        "2025-02-01T00:00:00+00:00",
+    )
     result = replay_mod.resolve_as_of_artifact(
-        TARGET_KICKOFF,
-        artifacts=[
-            _artifact(
-                "future-cutoff",
-                "2025-01-01T00:00:00+00:00",
-                "2025-02-01T00:00:00+00:00",
-            )
-        ],
+        TARGET_KICKOFF, artifacts=[artifact], activations=_activations(artifact)
     )
     assert result["artifact"] is None
     assert result["rejections"]["future_training_cutoff"] == 1
 
 
-def test_eligible_retired_artifact_is_selected_over_future_candidate_and_active():
-    old = _artifact(
-        "v-old",
+def test_artifact_promoted_before_the_decision_is_eligible():
+    artifact = _artifact(
+        "v-active",
+        "2024-12-01T00:00:00+00:00",
+        "2024-11-15T00:00:00+00:00",
+        activated_at="2024-12-02T00:00:00+00:00",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF, artifacts=[artifact], activations=_activations(artifact)
+    )
+    assert result["artifact"]["version"] == "v-active"
+    assert result["model_source"] == "trained_artifact"
+    assert result["resolution_status"] == "resolved"
+    assert result["activation_interval"]["activated_at"] == "2024-12-02T00:00:00+00:00"
+
+
+def test_artifact_promoted_after_the_decision_is_rejected():
+    artifact = _artifact(
+        "v-late",
+        "2024-12-01T00:00:00+00:00",
+        "2024-11-15T00:00:00+00:00",
+        activated_at="2025-01-14T00:00:00+00:00",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF, artifacts=[artifact], activations=_activations(artifact)
+    )
+    assert result["artifact"] is None
+    assert result["model_source"] == "builtin_fallback"
+    assert result["rejections"]["not_active_at_decision"] == 1
+
+
+def test_retired_artifact_is_eligible_only_inside_its_activation_interval():
+    retired = _artifact(
+        "v-retired",
         "2024-12-01T00:00:00+00:00",
         "2024-11-15T00:00:00+00:00",
         status="retired",
+        activated_at="2024-12-02T00:00:00+00:00",
+        deactivated_at="2025-02-01T00:00:00+00:00",
     )
-    future_active = _artifact(
-        "v-future",
-        "2025-01-20T00:00:00+00:00",
-        "2025-01-10T00:00:00+00:00",
-        status="active",
+    inside = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF, artifacts=[retired], activations=_activations(retired)
     )
-    candidate = _artifact(
-        "v-candidate",
-        "2024-12-10T00:00:00+00:00",
+    # A currently retired row is still the model that was in production then.
+    assert inside["artifact"]["version"] == "v-retired"
+
+    after = replay_mod.resolve_as_of_artifact(
+        "2025-02-02T00:00:00+00:00",
+        artifacts=[retired],
+        activations=_activations(retired),
+    )
+    assert after["artifact"] is None
+    assert after["rejections"]["not_active_at_decision"] == 1
+
+
+def test_replaced_artifacts_resolve_to_their_own_activation_interval():
+    first = _artifact(
+        "v-first",
+        "2024-11-01T00:00:00+00:00",
+        "2024-10-15T00:00:00+00:00",
+        status="retired",
+        activated_at="2024-11-02T00:00:00+00:00",
+        deactivated_at="2024-12-15T00:00:00+00:00",
+    )
+    second = _artifact(
+        "v-second",
+        "2024-12-14T00:00:00+00:00",
         "2024-12-01T00:00:00+00:00",
-        status="candidate",
+        activated_at="2024-12-15T00:00:00+00:00",
+    )
+    before = replay_mod.resolve_as_of_artifact(
+        "2024-12-10T00:00:00+00:00",
+        artifacts=[first, second],
+        activations=_activations(first, second),
+    )
+    assert before["artifact"]["version"] == "v-first"
+
+    after = replay_mod.resolve_as_of_artifact(
+        "2025-01-13T00:00:00+00:00",
+        artifacts=[first, second],
+        activations=_activations(first, second),
+    )
+    assert after["artifact"]["version"] == "v-second"
+    assert after["activation_interval"]["activated_at"] == "2024-12-15T00:00:00+00:00"
+
+
+def test_missing_activation_history_fails_closed():
+    artifact = _artifact(
+        "v-unknown", "2024-12-01T00:00:00+00:00", "2024-11-15T00:00:00+00:00"
     )
     result = replay_mod.resolve_as_of_artifact(
-        TARGET_KICKOFF, artifacts=[old, future_active, candidate]
+        TARGET_KICKOFF, artifacts=[artifact], activations=[]
     )
-    assert result["artifact"]["version"] == "v-old"
-    assert result["model_source"] == "trained_artifact"
-    assert result["rejections"]["future_created_at"] == 1
-    assert result["rejections"]["not_promoted"] == 1
+    assert result["artifact"] is None
+    assert result["rejections"]["missing_activation_history"] == 1
+    # The registry was read successfully, so the documented fallback applies.
+    assert result["model_source"] == "builtin_fallback"
+    assert result["resolution_status"] == "fallback"
+
+
+def test_ambiguous_activation_history_fails_closed():
+    artifact = _artifact(
+        "v-double", "2024-12-01T00:00:00+00:00", "2024-11-15T00:00:00+00:00"
+    )
+    activations = [
+        _activation(artifact, activated_at="2024-12-02T00:00:00+00:00"),
+        _activation(artifact, activated_at="2025-01-01T00:00:00+00:00"),
+    ]
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF, artifacts=[artifact], activations=activations
+    )
+    assert result["artifact"] is None
+    assert result["rejections"]["ambiguous_activation_history"] == 1
+
+
+def test_two_artifacts_active_at_one_instant_are_not_used_as_evidence():
+    first = _artifact(
+        "v-a", "2024-12-01T00:00:00+00:00", "2024-11-15T00:00:00+00:00"
+    )
+    second = _artifact(
+        "v-b", "2024-12-02T00:00:00+00:00", "2024-11-15T00:00:00+00:00"
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[first, second],
+        activations=_activations(first, second),
+    )
+    assert result["artifact"] is None
+    assert result["resolution_status"] == "inconsistent"
+    assert result["model_source"] == "unresolved"
+    assert result["rejections"]["multiple_active_artifacts"] == 2
 
 
 def test_unverified_or_wrong_sport_artifact_is_rejected():
@@ -241,11 +363,28 @@ def test_unverified_or_wrong_sport_artifact_is_rejected():
     bad_kind = _artifact("bad-kind", "2024-12-01T00:00:00+00:00", "2024-11-01T00:00:00+00:00")
     bad_kind["params"] = {"kind": "something_else"}
     result = replay_mod.resolve_as_of_artifact(
-        TARGET_KICKOFF, artifacts=[wrong_sport, bad_kind]
+        TARGET_KICKOFF,
+        artifacts=[wrong_sport, bad_kind],
+        activations=_activations(wrong_sport, bad_kind),
     )
     assert result["artifact"] is None
     assert result["rejections"]["sport_mismatch"] == 1
     assert result["rejections"]["unverified_integrity"] == 1
+
+
+def test_candidate_artifacts_are_never_used_for_production_replay():
+    candidate = _artifact(
+        "v-candidate",
+        "2024-12-10T00:00:00+00:00",
+        "2024-12-01T00:00:00+00:00",
+        status="candidate",
+        activated_at="2024-12-11T00:00:00+00:00",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF, artifacts=[candidate], activations=_activations(candidate)
+    )
+    assert result["artifact"] is None
+    assert result["rejections"]["not_promoted"] == 1
 
 
 def test_builtin_fallback_is_explicitly_identified():
@@ -258,6 +397,11 @@ def test_builtin_fallback_is_explicitly_identified():
     )
     assert report["model_source_counts"]["trained_artifact"] == 0
     assert report["model_source_counts"]["builtin_fallback"] >= 1
+    # A successfully read, genuinely empty registry is the documented fallback,
+    # not an incomplete replay.
+    assert report["evidence_status"] == "COMPLETE"
+    assert report["artifact_registry"] == {"status": "ok", "error": None}
+    assert report["activation_history"] == {"status": "ok", "error": None}
     record = _target_records(report, "moneyline")[0]
     provenance = record["source_provenance"]
     assert provenance["model_family"] == "production"
@@ -275,7 +419,11 @@ def test_replay_uses_predict_game_and_the_resolved_artifact(monkeypatch):
         return {
             "raw_probabilities": {
                 "moneyline": {"home_win": 0.8, "away_win": 0.2},
-                "total_points": {"over": 0.25, "under": 0.75, "line": 240.0},
+                "total_points": {
+                    "over": 0.25,
+                    "under": 0.75,
+                    "line": kwargs.get("total_line"),
+                },
             },
             "model_version": "artifact-version-7",
             "feature_version": "basketball-features-v1",
@@ -296,6 +444,7 @@ def test_replay_uses_predict_game_and_the_resolved_artifact(monkeypatch):
         [SEASON],
         games=_history() + [_target()],
         artifacts=[artifact],
+        activations=_activations(artifact),
         include_records=True,
     )
     moneyline = _target_records(report, "moneyline")[0]
@@ -451,3 +600,121 @@ def test_write_requires_a_run_id():
             artifacts=[],
             dry_run=False,
         )
+
+
+# --------------------------------------------------- registry failure handling
+
+
+def _broken_registry(*args, **kwargs):
+    raise RuntimeError("registry offline")
+
+
+def test_registry_failure_is_reported_and_is_not_a_builtin_fallback(monkeypatch):
+    monkeypatch.setattr(replay_mod.model_training, "list_artifacts", _broken_registry)
+    report = replay_mod.replay(
+        LEAGUE, [SEASON], games=_history() + [_target()], include_records=True
+    )
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["artifact_registry"]["status"] == "unavailable"
+    assert "registry offline" in report["artifact_registry"]["error"]
+    assert report["model_source_counts"] == {"trained_artifact": 0, "builtin_fallback": 0}
+    assert report["expected_ledger_rows"] == 0
+    assert report.get("records") == []
+    assert report["exclusions"]["artifact_resolution_unavailable"] == len(_history()) + 1
+
+
+def test_resolver_reports_registry_failure_instead_of_falling_back(monkeypatch):
+    monkeypatch.setattr(replay_mod.model_training, "list_artifacts", _broken_registry)
+    result = replay_mod.resolve_as_of_artifact(TARGET_KICKOFF)
+    assert result["artifact"] is None
+    assert result["model_source"] == "registry_unavailable"
+    assert result["resolution_status"] == "registry_unavailable"
+    assert "registry offline" in result["registry_error"]
+
+
+def test_activation_history_failure_is_reported_as_incomplete(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("activation store offline")
+
+    monkeypatch.setattr(replay_mod.model_activation, "list_activations", broken)
+    report = replay_mod.replay(
+        LEAGUE, [SEASON], games=_history() + [_target()], include_records=True
+    )
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["activation_history"]["status"] == "unavailable"
+    assert "activation store offline" in report["activation_history"]["error"]
+    assert report["expected_ledger_rows"] == 0
+
+
+def test_invalid_registry_response_fails_closed(monkeypatch):
+    monkeypatch.setattr(replay_mod.model_training, "list_artifacts", lambda sport: {"a": 1})
+    with pytest.raises(replay_mod.ArtifactRegistryError):
+        replay_mod.replay(LEAGUE, [SEASON], games=_history() + [_target()])
+
+    monkeypatch.setattr(replay_mod.model_training, "list_artifacts", lambda sport: [1, 2])
+    with pytest.raises(replay_mod.ArtifactRegistryError):
+        replay_mod.replay(LEAGUE, [SEASON], games=_history() + [_target()])
+
+
+def test_registry_unavailable_replay_cannot_be_written_as_evidence(monkeypatch):
+    monkeypatch.setattr(replay_mod.model_training, "list_artifacts", _broken_registry)
+    with pytest.raises(replay_mod.ArtifactRegistryError):
+        replay_mod.replay(
+            LEAGUE,
+            [SEASON],
+            games=_history() + [_target()],
+            simulation_run_id="incomplete-run",
+            dry_run=False,
+        )
+
+
+# ------------------------------------------------------------ total line unity
+
+
+def test_replay_predicts_and_settles_on_the_same_custom_line():
+    report = replay_mod.replay(
+        LEAGUE,
+        [SEASON],
+        games=_history() + [_target()],
+        artifacts=[],
+        total_line=150.0,
+        include_records=True,
+    )
+    total = _target_records(report, "total_points")[0]
+    assert report["total_line"] == 150.0
+    assert total["line"] == 150.0
+    assert total["source_provenance"]["total_line"] == 150.0
+    assert total["actual_outcome"]["total_points"] == 217
+    assert total["actual_outcome"]["over_under"] == "over"
+    # Against a 150.5-style global line of 224.5 the predictor would have
+    # selected under and this fixture would be recorded as a loss.
+    assert total["selection"] == "over"
+    assert total["actual_outcome"]["won"] is True
+
+
+def test_a_prediction_made_on_another_line_is_rejected(monkeypatch):
+    def wrong_line(*args, **kwargs):
+        return {
+            "raw_probabilities": {
+                "moneyline": {"home_win": 0.8, "away_win": 0.2},
+                "total_points": {
+                    "over": 0.2,
+                    "under": 0.8,
+                    "line": basketball_model.TOTAL_LINE,
+                },
+            },
+            "model_inputs": {"model_source": "builtin_fallback"},
+        }
+
+    monkeypatch.setattr(basketball_model, "predict_game", wrong_line)
+    report = replay_mod.replay(
+        LEAGUE,
+        [SEASON],
+        games=_history() + [_target()],
+        artifacts=[],
+        total_line=150.0,
+        include_records=True,
+    )
+    assert report["exclusions"]["total_line_mismatch"] >= 1
+    assert _target_records(report) == []
+    assert report["expected_ledger_rows"] == 0

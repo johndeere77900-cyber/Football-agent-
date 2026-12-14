@@ -15,10 +15,14 @@ Point-in-time rules
 * The model artefact is resolved as of the decision timestamp. An artefact is
   used only when it genuinely existed then: its ``created_at`` and its
   ``training_cutoff`` must both be at or before the decision instant, it must
-  be a verified basketball artefact, and it must have been promoted (``active``
-  or ``retired``). A candidate artefact is refused.
-* When no eligible artefact exists, the built-in production model is used, and
-  the provenance records that fallback explicitly.
+  be a verified basketball artefact, it must have been promoted (``active`` or
+  ``retired``), and a recorded activation interval must prove it was active at
+  the decision instant. A candidate artefact is refused, and a retired row is
+  used only inside the interval when it was really active.
+* When the registry was read successfully and no eligible artefact exists, the
+  built-in production model is used, and the provenance records that fallback
+  explicitly. A registry or activation-history read failure is reported as
+  incomplete evidence and is never called a built-in fallback.
 
 Settlement
 ----------
@@ -36,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import basketball_model
@@ -44,6 +49,7 @@ import fixture_identity
 import historical_basketball_features
 import historical_match_policy
 import historical_simulation_ledger
+import model_activation
 import model_training
 import storage
 import time_utils
@@ -51,7 +57,7 @@ import time_utils
 SPORT = "basketball"
 MODEL_FAMILY = "production"
 IMPLEMENTATION = "basketball_production_replay"
-REPLAY_VERSION = "basketball-production-replay-v1"
+REPLAY_VERSION = "basketball-production-replay-v2"
 
 _PROMOTED_STATUSES = ("active", "retired")
 
@@ -97,46 +103,136 @@ def logical_fixture_key(game: Dict[str, Any], competition: Any) -> Optional[str]
     return f"{SPORT}|{competition}|{kickoff}|{low}|{high}"
 
 
+class ArtifactRegistryError(RuntimeError):
+    """Raised when the artefact registry cannot support replay evidence."""
+
+
+def _validated_rows(rows: Any, what: str) -> List[Dict[str, Any]]:
+    """A registry read is either a usable list of rows or a hard failure."""
+    if not isinstance(rows, (list, tuple)):
+        raise ArtifactRegistryError(f"{what} returned an invalid response")
+    items = list(rows)
+    for item in items:
+        if not isinstance(item, dict):
+            raise ArtifactRegistryError(f"{what} returned a malformed row")
+    return items
+
+
+def _covering_interval(
+    artifact: Dict[str, Any],
+    activations: Sequence[Dict[str, Any]],
+    decision: Any,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The one recorded activation interval that covers ``decision``.
+
+    Returns ``(interval, None)`` when exactly one interval covers the decision,
+    or ``(None, reason)`` when the history is missing, does not cover the
+    decision, or is ambiguous. Nothing is inferred from the current status.
+    """
+    version = str(artifact.get("version") or "")
+    sport = str(artifact.get("sport") or "").lower()
+    parsed: List[Tuple[Any, Any, Dict[str, Any]]] = []
+    for item in activations:
+        if str(item.get("version") or "") != version:
+            continue
+        if str(item.get("sport") or "").lower() != sport:
+            continue
+        start = _parse(item.get("activated_at"))
+        if start is None:
+            continue
+        raw_end = item.get("deactivated_at")
+        end = _parse(raw_end) if raw_end else None
+        if raw_end and end is None:
+            continue
+        parsed.append((start, end, item))
+    if not parsed:
+        return None, "missing_activation_history"
+    covering = [
+        (start, end, item)
+        for start, end, item in parsed
+        if start <= decision and (end is None or decision < end)
+    ]
+    if not covering:
+        return None, "not_active_at_decision"
+    if len(covering) > 1:
+        return None, "ambiguous_activation_history"
+    return covering[0][2], None
+
+
 def resolve_as_of_artifact(
     decision_timestamp: Any,
     *,
     artifacts: Optional[Sequence[Dict[str, Any]]] = None,
+    activations: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Resolve the model artefact that genuinely existed at ``decision``.
+    """Resolve the model artefact that was genuinely active at ``decision``.
 
-    Returns the eligible artefact (or ``None`` for the built-in fallback) with
-    its identity, plus per-artefact rejection counts. A registry read failure is
-    reported and falls back explicitly instead of hiding the failure.
+    An artefact is eligible only when every existing check passes *and* a
+    recorded activation interval proves it was active at the decision instant.
+    A registry or activation-history read failure is reported as such; it is
+    never turned into an empty registry or a normal built-in fallback.
     """
     decision = _parse(decision_timestamp)
     result: Dict[str, Any] = {
         "decision_timestamp": decision_timestamp,
         "artifact": None,
-        "model_source": "builtin_fallback",
+        "model_source": "unresolved",
+        "resolution_status": "unresolved",
         "artifact_version": None,
         "artifact_status": None,
         "artifact_created_at": None,
         "artifact_training_cutoff": None,
         "artifact_feature_version": None,
         "artifact_dataset_fingerprint": None,
+        "activation_interval": None,
         "rejections": {},
         "registry_error": None,
+        "activation_error": None,
     }
     if decision is None:
         result["rejections"]["invalid_decision_timestamp"] = 1
         return result
 
+    def unavailable(error: Optional[str]) -> Dict[str, Any]:
+        result["model_source"] = "registry_unavailable"
+        result["resolution_status"] = "registry_unavailable"
+        result["registry_error"] = error
+        return result
+
     if artifacts is None:
         try:
-            artifacts = model_training.list_artifacts(SPORT)
-        except Exception as exc:  # registry unavailable is reported, not hidden
-            result["registry_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-            artifacts = []
+            artifacts = _validated_rows(
+                model_training.list_artifacts(SPORT), "artifact registry"
+            )
+        except Exception as exc:  # never disguised as an empty registry
+            return unavailable(f"{type(exc).__name__}: {str(exc)[:200]}")
+    else:
+        try:
+            artifacts = _validated_rows(artifacts, "artifact registry")
+        except ArtifactRegistryError as exc:
+            return unavailable(str(exc))
 
-    eligible: List[Tuple[Any, Dict[str, Any]]] = []
+    if activations is None:
+        try:
+            activations = _validated_rows(
+                model_activation.list_activations(sport=SPORT),
+                "activation history",
+            )
+        except Exception as exc:
+            result["activation_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            return unavailable(result["activation_error"])
+    else:
+        try:
+            activations = _validated_rows(activations, "activation history")
+        except ArtifactRegistryError as exc:
+            result["activation_error"] = str(exc)
+            return unavailable(str(exc))
+
+    eligible: List[Tuple[Any, Dict[str, Any], Dict[str, Any]]] = []
     rejections: Dict[str, int] = {}
     for artifact in artifacts:
-        if not isinstance(artifact, dict):
+        version = artifact.get("version")
+        if not isinstance(version, str) or not version.strip():
             rejections["malformed_artifact"] = rejections.get("malformed_artifact", 0) + 1
             continue
         if str(artifact.get("sport") or "").lower() != SPORT:
@@ -171,24 +267,47 @@ def resolve_as_of_artifact(
                 rejections.get("unverified_integrity", 0) + 1
             )
             continue
-        eligible.append((created, artifact))
+        interval, reason = _covering_interval(artifact, activations, decision)
+        if interval is None:
+            rejections[reason] = rejections.get(reason, 0) + 1
+            continue
+        eligible.append((created, artifact, interval))
 
     result["rejections"] = rejections
     if not eligible:
+        # The registry was read successfully and the historical rules show no
+        # active artefact, so the documented built-in fallback applies.
+        result["model_source"] = "builtin_fallback"
+        result["resolution_status"] = "fallback"
+        return result
+
+    versions = {str(item[1].get("version")) for item in eligible}
+    if len(versions) > 1:
+        # Two artefacts claim the same instant: the activation history is not a
+        # trustworthy basis for evidence, so nothing is selected.
+        rejections["multiple_active_artifacts"] = len(eligible)
+        result["rejections"] = rejections
+        result["model_source"] = "unresolved"
+        result["resolution_status"] = "inconsistent"
         return result
 
     eligible.sort(key=lambda item: (item[0], str(item[1].get("version") or "")))
-    chosen = eligible[-1][1]
+    chosen_created, chosen, interval = eligible[-1]
     result.update(
         {
             "artifact": chosen,
             "model_source": "trained_artifact",
+            "resolution_status": "resolved",
             "artifact_version": chosen.get("version"),
             "artifact_status": chosen.get("status"),
             "artifact_created_at": chosen.get("created_at"),
             "artifact_training_cutoff": chosen.get("training_cutoff"),
             "artifact_feature_version": chosen.get("feature_version"),
             "artifact_dataset_fingerprint": chosen.get("dataset_fingerprint"),
+            "activation_interval": {
+                "activated_at": interval.get("activated_at"),
+                "deactivated_at": interval.get("deactivated_at"),
+            },
         }
     )
     return result
@@ -222,6 +341,13 @@ def _provenance(
         "artifact_training_cutoff": resolution["artifact_training_cutoff"],
         "artifact_feature_version": resolution["artifact_feature_version"],
         "artifact_dataset_fingerprint": resolution["artifact_dataset_fingerprint"],
+        "artifact_activated_at": (resolution.get("activation_interval") or {}).get(
+            "activated_at"
+        ),
+        "artifact_deactivated_at": (resolution.get("activation_interval") or {}).get(
+            "deactivated_at"
+        ),
+        "artifact_resolution_status": resolution.get("resolution_status"),
         "decision_timestamp": kickoff,
         "data_cutoff_timestamp": kickoff,
         "training_cutoff": training_cutoff,
@@ -245,7 +371,8 @@ def _replay_fixture(
     minimum_matches: int,
     total_line: float,
     simulation_run_id: Optional[str],
-    registry: Sequence[Dict[str, Any]],
+    registry: Optional[Sequence[Dict[str, Any]]],
+    activations: Optional[Sequence[Dict[str, Any]]],
 ) -> Dict[str, Any]:
     """Score one fixture. Returns a result dict with ``status`` and records."""
     outcome: Dict[str, Any] = {
@@ -253,6 +380,7 @@ def _replay_fixture(
         "reason": None,
         "records": [],
         "model_source": None,
+        "resolution_status": None,
         "rejections": {},
     }
     kickoff = _kickoff(game)
@@ -296,8 +424,20 @@ def _replay_fixture(
         outcome["reason"] = "MISSING_TARGET"
         return outcome
 
-    resolution = resolve_as_of_artifact(kickoff, artifacts=registry)
+    resolution = resolve_as_of_artifact(
+        kickoff, artifacts=registry, activations=activations
+    )
     outcome["rejections"] = resolution.get("rejections") or {}
+    outcome["resolution_status"] = resolution.get("resolution_status")
+    if resolution.get("resolution_status") not in ("resolved", "fallback"):
+        # The registry or the activation history could not establish a basis for
+        # evidence. This fixture produces no record and is never called a
+        # legitimate built-in fallback.
+        outcome["reason"] = "ARTIFACT_RESOLUTION_UNAVAILABLE"
+        outcome["error"] = resolution.get("registry_error") or (
+            resolution.get("activation_error")
+        )
+        return outcome
 
     try:
         prediction = basketball_model.predict_game(
@@ -308,6 +448,7 @@ def _replay_fixture(
             data_cutoff_timestamp=kickoff,
             prediction_timestamp=kickoff,
             model_artifact=resolution["artifact"],
+            total_line=total_line,
         )
     except Exception as exc:
         outcome["reason"] = "PREDICTION_UNAVAILABLE"
@@ -332,6 +473,20 @@ def _replay_fixture(
         for value in numbers
     ):
         outcome["reason"] = "PREDICTION_UNAVAILABLE"
+        return outcome
+
+    # The line the predictor actually used must be the line this replay settles
+    # against. A silent substitution of the global constant is a hard failure.
+    reported_line = total_market.get("line")
+    try:
+        reported_line_value = float(reported_line)
+    except (TypeError, ValueError):
+        reported_line_value = None
+    if reported_line_value is None or abs(reported_line_value - total_line) > 1e-9:
+        outcome["reason"] = "TOTAL_LINE_MISMATCH"
+        outcome["error"] = (
+            f"prediction line {reported_line!r} differs from replay line {total_line!r}"
+        )
         return outcome
 
     model_inputs = prediction.get("model_inputs") or {}
@@ -469,18 +624,22 @@ def replay(
     dry_run: bool = True,
     games: Optional[Sequence[Dict[str, Any]]] = None,
     artifacts: Optional[Sequence[Dict[str, Any]]] = None,
+    activations: Optional[Sequence[Dict[str, Any]]] = None,
     include_records: bool = False,
 ) -> Dict[str, Any]:
     """Replay eligible basketball fixtures in chronological order.
 
     Dry run is the default and never touches the ledger. A write requires
-    ``dry_run=False`` and a non-empty ``simulation_run_id``.
+    ``dry_run=False`` and a non-empty ``simulation_run_id``, and is refused when
+    the artefact registry or its activation history could not be read.
     """
     seasons = list(seasons)
     line = total_line if total_line is not None else basketball_model.TOTAL_LINE
     if isinstance(line, bool) or not isinstance(line, (int, float)):
         raise ValueError("total_line must be a finite number")
     line = float(line)
+    if not math.isfinite(line) or line <= 0:
+        raise ValueError("total_line must be a positive finite number")
     minimum = (
         int(minimum_matches)
         if minimum_matches is not None
@@ -493,13 +652,33 @@ def replay(
     all_games = [game for game in all_games if isinstance(game, dict)]
     all_games.sort(key=lambda game: _kickoff(game))
 
+    # A registry read that fails is not an empty registry: it is reported and
+    # the replay cannot claim complete production evidence.
+    registry: Optional[Sequence[Dict[str, Any]]] = None
+    registry_error: Optional[str] = None
     if artifacts is None:
         try:
-            registry: Sequence[Dict[str, Any]] = model_training.list_artifacts(SPORT)
-        except Exception:
-            registry = []
+            registry_rows = model_training.list_artifacts(SPORT)
+        except Exception as exc:
+            registry_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        else:
+            # A registry that answers with the wrong shape is a hard error, not
+            # an empty registry and not a fallback.
+            registry = _validated_rows(registry_rows, "artifact registry")
     else:
-        registry = list(artifacts)
+        registry = _validated_rows(artifacts, "artifact registry")
+
+    activation_rows: Optional[Sequence[Dict[str, Any]]] = None
+    activation_error: Optional[str] = None
+    if activations is None:
+        try:
+            rows = model_activation.list_activations(sport=SPORT)
+        except Exception as exc:
+            activation_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        else:
+            activation_rows = _validated_rows(rows, "activation history")
+    else:
+        activation_rows = _validated_rows(activations, "activation history")
 
     report: Dict[str, Any] = {
         "implementation": IMPLEMENTATION,
@@ -521,6 +700,16 @@ def replay(
             "missing_target": 0,
             "prediction_unavailable": 0,
             "unresolved_kickoff": 0,
+            "artifact_resolution_unavailable": 0,
+            "total_line_mismatch": 0,
+        },
+        "evidence_status": "COMPLETE",
+        "artifact_registry": {"status": "ok", "error": None},
+        "activation_history": {"status": "ok", "error": None},
+        "activation_history_coverage": {
+            "artifacts": 0,
+            "with_activation": 0,
+            "without_activation": 0,
         },
         "artifact_rejections": {},
         "future_artifact_rejections": 0,
@@ -532,6 +721,42 @@ def replay(
         "ledger": None,
         "errors": [],
     }
+
+    versions = {
+        str(artifact.get("version")) for artifact in (registry or []) if artifact.get("version")
+    }
+    activated_versions = {
+        str(item.get("version")) for item in (activation_rows or []) if item.get("version")
+    }
+    report["activation_history_coverage"] = {
+        "artifacts": len(versions),
+        "with_activation": len(versions & activated_versions),
+        "without_activation": len(versions - activated_versions),
+    }
+
+    if registry_error or activation_error:
+        report["evidence_status"] = "INCOMPLETE"
+        report["artifact_registry"] = {
+            "status": "unavailable" if registry_error else "ok",
+            "error": registry_error,
+        }
+        report["activation_history"] = {
+            "status": "unavailable" if activation_error else "ok",
+            "error": activation_error,
+        }
+        report["exclusions"]["artifact_resolution_unavailable"] = sum(
+            1
+            for game in all_games
+            if historical_match_policy.is_finished_match(game, sport=SPORT)
+        )
+        if include_records:
+            report["records"] = []
+        if not dry_run:
+            raise ArtifactRegistryError(
+                "artefact registry or activation history unavailable; refusing to "
+                "write incomplete replay evidence"
+            )
+        return report
 
     records: List[Dict[str, Any]] = []
     for game in all_games:
@@ -548,6 +773,7 @@ def replay(
             total_line=line,
             simulation_run_id=simulation_run_id,
             registry=registry,
+            activations=activation_rows,
         )
         for reason, count in (result.get("rejections") or {}).items():
             report["artifact_rejections"][reason] = (
@@ -564,6 +790,8 @@ def replay(
                 "MISSING_TARGET": "missing_target",
                 "PREDICTION_UNAVAILABLE": "prediction_unavailable",
                 "UNRESOLVED_KICKOFF": "unresolved_kickoff",
+                "ARTIFACT_RESOLUTION_UNAVAILABLE": "artifact_resolution_unavailable",
+                "TOTAL_LINE_MISMATCH": "total_line_mismatch",
             }.get(result.get("reason"))
             if key:
                 report["exclusions"][key] += 1
@@ -585,10 +813,21 @@ def replay(
             elif record["market"] == "total_points":
                 report["total_points_decisions"] += 1
 
+    if report["exclusions"]["artifact_resolution_unavailable"]:
+        report["evidence_status"] = "INCOMPLETE"
+        report["artifact_registry"] = {
+            "status": "inconsistent",
+            "error": report["errors"][0]["error"] if report["errors"] else None,
+        }
+
     report["expected_ledger_rows"] = len(records)
     if include_records:
         report["records"] = records
     if not dry_run:
+        if report["evidence_status"] != "COMPLETE":
+            raise ArtifactRegistryError(
+                "replay evidence is incomplete; refusing to write it to the ledger"
+            )
         prepared = []
         for record in records:
             item = dict(record)
@@ -632,6 +871,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 __all__ = [
+    "ArtifactRegistryError",
     "IMPLEMENTATION",
     "MODEL_FAMILY",
     "REPLAY_VERSION",
