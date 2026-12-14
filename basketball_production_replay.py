@@ -178,6 +178,7 @@ def _activation_evidence(
     artifact: Dict[str, Any],
     activations: Sequence[Dict[str, Any]],
     decision: Any,
+    sport: str = SPORT,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
     """The recorded activation history for one artefact.
 
@@ -189,12 +190,14 @@ def _activation_evidence(
     is inferred from the current status or from the creation time.
     """
     version = str(artifact.get("version") or "")
-    sport = str(artifact.get("sport") or "").lower()
+    artifact_sport = str(artifact.get("sport") or "").lower()
+    target_sport = str(sport).lower()
     rows = [
         item
         for item in activations
         if str(item.get("version") or "") == version
-        and str(item.get("sport") or "").lower() == sport
+        and str(item.get("sport") or "").lower() == artifact_sport
+        and artifact_sport == target_sport
     ]
     if not rows:
         return None, "missing_activation_history", False
@@ -236,6 +239,7 @@ def _activation_evidence(
 def resolve_as_of_artifact(
     decision_timestamp: Any,
     *,
+    sport: str = SPORT,
     artifacts: Optional[Sequence[Dict[str, Any]]] = None,
     activations: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
@@ -275,10 +279,11 @@ def resolve_as_of_artifact(
         result["registry_error"] = error
         return result
 
+    target_sport = str(sport).lower()
     if artifacts is None:
         try:
             artifacts = _validated_rows(
-                model_training.list_artifacts(SPORT), "artifact registry"
+                model_training.list_artifacts(target_sport), "artifact registry"
             )
         except Exception as exc:  # never disguised as an empty registry
             return unavailable(f"{type(exc).__name__}: {str(exc)[:200]}")
@@ -291,7 +296,7 @@ def resolve_as_of_artifact(
     if activations is None:
         try:
             activations = _validated_rows(
-                model_activation.list_activations(sport=SPORT),
+                model_activation.list_activations(sport=target_sport),
                 "activation history",
             )
         except Exception as exc:
@@ -312,7 +317,8 @@ def resolve_as_of_artifact(
         if not isinstance(version, str) or not version.strip():
             rejections["malformed_artifact"] = rejections.get("malformed_artifact", 0) + 1
             continue
-        if str(artifact.get("sport") or "").lower() != SPORT:
+        target_sport = str(sport).lower()
+        if str(artifact.get("sport") or "").lower() != target_sport:
             rejections["sport_mismatch"] = rejections.get("sport_mismatch", 0) + 1
             continue
         if str(artifact.get("status") or "").lower() not in _PROMOTED_STATUSES:
@@ -331,7 +337,7 @@ def resolve_as_of_artifact(
         # recorded interval is what says whether it was deployed at all.
         timeline_reason, timeline_excluded = _timeline_evidence(artifact, decision)
         interval, reason, conclusive = _activation_evidence(
-            artifact, activations, decision
+            artifact, activations, decision, sport=target_sport
         )
         if timeline_excluded:
             rejections[timeline_reason] = rejections.get(timeline_reason, 0) + 1
