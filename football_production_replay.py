@@ -223,6 +223,8 @@ def _replay_fixture(
         "total_goals_exclusion_detail": None,
         "logical_fixture_key": None,
     }
+    match_result_settled = False
+    total_goals_settled = False
     kickoff = _kickoff(fixture)
     if not kickoff:
         outcome["reason"] = "UNRESOLVED_KICKOFF"
@@ -485,6 +487,7 @@ def _replay_fixture(
                 "source_provenance": provenance,
             }
         )
+        match_result_settled = True
 
     # total goals record (uses full-match goals, excluding penalty shootout kicks)
     total = total_goals_score
@@ -493,6 +496,7 @@ def _replay_fixture(
         actual_total = total_home + total_away
         if actual_total == total_line:
             outcome["push"] = True
+            total_goals_settled = True
     if total is not None and over_prob is not None and under_prob is not None:
         total_home, total_away = total
         actual_total = total_home + total_away
@@ -531,6 +535,7 @@ def _replay_fixture(
                     "source_provenance": provenance,
                 }
             )
+            total_goals_settled = True
 
     # Preserve explicit total-goals market exclusion information even when the
     # fixture still has other settleable markets.
@@ -542,11 +547,10 @@ def _replay_fixture(
         outcome["total_goals_excluded"] = False
         outcome["total_goals_exclusion_reason"] = None
 
-    if outcome["records"]:
-        if total_goals_excluded:
-            outcome["status"] = "PARTIALLY_SETTLED"
-        else:
-            outcome["status"] = "SETTLED"
+    if match_result_settled and total_goals_settled:
+        outcome["status"] = "SETTLED"
+    elif match_result_settled or total_goals_settled:
+        outcome["status"] = "PARTIALLY_SETTLED"
     else:
         outcome["reason"] = "NO_SETTLABLE_MARKETS"
         outcome["status"] = "EXCLUDED"

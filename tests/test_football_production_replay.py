@@ -629,3 +629,263 @@ def test_leakage_future_and_simultaneous_never_affect_target():
         polluted, 1, 2, TARGET_KICKOFF, minimum_matches=0,
     )
     assert clean_snap == polluted_snap
+
+
+# --------------------------------------------------------------- trained artifact feature exception
+
+def test_trained_artifact_features_exception_fails_closed(monkeypatch):
+    art = _artifact("v-art-exc", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    act = _activation(art)
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("active_model.football_features", boom)
+    report = _base_report(artifacts=[art], activations=[act], dry_run=True, include_records=True)
+    assert report["eligible_fixtures"] == 0
+    assert report["exclusions"]["prediction_unavailable"] >= 1
+    assert report["model_source_counts"].get("builtin_fallback", 0) == 0
+    # direct outcome preserves trained identity
+    res = replay_mod._replay_fixture(
+        _target(), _history() + [_target()], competition=str(LEAGUE), season=SEASON,
+        minimum_matches=0, total_line=2.5, simulation_run_id=None,
+        registry=[art], activations=[act],
+    )
+    assert res["reason"] == "PREDICTION_UNAVAILABLE"
+    assert res["model_source"] == "trained_artifact"
+    assert res["artifact_version"] == art["version"]
+    assert res["resolution_status"] == "resolved"
+
+
+# --------------------------------------------------------------- total-goals exclusions
+
+def _mutate_over_under(monkeypatch, over_under):
+    import backtest
+
+    original = backtest._historical_prediction_for_fixture
+
+    def fake_hist(fixtures, fixture, *a, **k):
+        base = original(fixtures, fixture, *a, **k)
+        if base and isinstance(base.get("prediction"), dict):
+            pred = base["prediction"]
+            markets = pred.get("markets") or {}
+            markets["over_under"] = over_under
+            pred["markets"] = markets
+            base["prediction"] = pred
+        return base
+
+    monkeypatch.setattr("backtest._historical_prediction_for_fixture", fake_hist)
+
+
+def test_total_goals_missing_over_probability(monkeypatch):
+    _mutate_over_under(monkeypatch, {"over_2_5": None, "under_2_5": 0.55})
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+    mrs = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    assert len(mrs) == 1
+    assert report["exclusions"]["total_goals_excluded"] >= 1
+    assert report["exclusions"]["total_goals_probability_missing"] >= 1
+    assert report["partially_settled_fixtures"] >= 1
+    me = [e for e in report["market_exclusions"] if e.get("reason") == "TOTAL_GOALS_PROBABILITY_MISSING_SIDE"]
+    assert len(me) >= 1
+    assert me[0]["detail"]["over_key"] == "over_2_5"
+
+
+def test_total_goals_missing_under_probability(monkeypatch):
+    _mutate_over_under(monkeypatch, {"over_2_5": 0.45, "under_2_5": None})
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+    assert report["exclusions"]["total_goals_probability_missing"] >= 1
+    me = [e for e in report["market_exclusions"] if e.get("reason") == "TOTAL_GOALS_PROBABILITY_MISSING_SIDE"]
+    assert len(me) >= 1
+
+
+def test_total_goals_invalid_probability_values(monkeypatch):
+    _mutate_over_under(monkeypatch, {"over_2_5": float("nan"), "under_2_5": 0.55})
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+    assert report["exclusions"]["total_goals_probability_invalid"] >= 1
+    me = [e for e in report["market_exclusions"] if e.get("reason") == "TOTAL_GOALS_PROBABILITY_INVALID"]
+    assert len(me) >= 1
+
+
+def test_total_goals_requested_line_unavailable_other_present(monkeypatch):
+    _mutate_over_under(monkeypatch, {"over_2_5": 0.45, "under_2_5": 0.55})
+    report = _base_report(total_line=1.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+    assert report["exclusions"]["total_goals_probability_missing"] >= 1
+    me = [e for e in report["market_exclusions"] if e.get("reason") in ("TOTAL_GOALS_PROBABILITY_MISSING", "TOTAL_GOALS_PROBABILITY_MISSING_SIDE")]
+    assert len(me) >= 1
+    assert me[0]["detail"]["available_keys"] == ["over_2_5", "under_2_5"]
+
+
+def test_total_goals_exclusion_diagnostic_detail(monkeypatch):
+    _mutate_over_under(monkeypatch, {"over_2_5": None, "under_2_5": None})
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    me = report["market_exclusions"]
+    assert len(me) >= 1
+    detail = me[0]["detail"]
+    assert detail["market"] == "total_goals"
+    assert detail["requested_line"] == 2.5
+    assert detail["over_key"] == "over_2_5"
+    assert detail["under_key"] == "under_2_5"
+    assert detail["reason"] == "TOTAL_GOALS_PROBABILITY_MISSING"
+
+
+def test_match_result_remains_eligible_when_total_excluded(monkeypatch):
+    _mutate_over_under(monkeypatch, {"over_2_5": None, "under_2_5": None})
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    mrs = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    assert len(mrs) == 1
+    assert mrs[0]["settlement_status"] == "SETTLED"
+    assert not any(r["market"] == "total_goals" for r in report["records"] if r["logical_fixture_key"] == key)
+
+
+def test_missing_total_target_not_fully_settled():
+    art = _artifact("v-miss", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    act = _activation(art)
+    fx2 = _fixture(2001, TARGET_KICKOFF, 1, 2, 2, 1)
+    fx2["goals"] = {"home": None, "away": None}
+    fx2["score"] = {"fulltime": {"home": 2, "away": 1}}
+    report = _base_report(fixtures=_history() + [fx2], artifacts=[art], activations=[act], dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(fx2, str(LEAGUE))
+    mrs = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    tots = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert len(mrs) == 1
+    assert tots == []
+    assert report["partially_settled_fixtures"] >= 1
+
+
+def test_exact_requested_line_produces_total_record():
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert len(totals) == 1
+    assert totals[0]["line"] == 2.5
+
+
+# --------------------------------------------------------------- leakage scenarios (separate)
+
+def test_leakage_three_scenarios_builtin_feature_inputs_and_predictions():
+    import backtest
+    import unittest.mock as mock
+
+    prior = _history()
+    target = _target()
+    base = prior + [target]
+    same_kickoff_polluted = prior + [
+        _fixture(3001, TARGET_KICKOFF, 1, 3, 9, 0),
+        target,
+    ]
+    future_polluted = prior + [
+        _fixture(3002, "2025-01-13T01:00:00+00:00", 1, 4, 9, 0),
+        target,
+    ]
+
+    captured = {"A": {}, "B": {}, "C": {}}
+
+    def make_wrapper(bucket):
+        original = backtest._historical_prediction_for_fixture
+
+        def wrapper(fixtures, fixture, *a, **k):
+            result = original(fixtures, fixture, *a, **k)
+            if result is not None and fixture.get("fixture", {}).get("id") == 2001:
+                bucket["snapshot"] = result.get("historical_snapshot")
+                bucket["recent"] = result.get("recent_snapshot")
+                bucket["prediction"] = result.get("prediction")
+            return result
+
+        return wrapper
+
+    for label, fixtures in (("A", base), ("B", same_kickoff_polluted), ("C", future_polluted)):
+        wrapper = make_wrapper(captured[label])
+        with mock.patch("backtest._historical_prediction_for_fixture", side_effect=wrapper):
+            report = replay_mod.replay(
+                LEAGUE, [SEASON], fixtures=fixtures, artifacts=[], activations=[],
+                minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
+            )
+        captured[label]["report"] = report
+
+    # Feature inputs identical
+    assert captured["A"]["snapshot"] == captured["B"]["snapshot"]
+    assert captured["A"]["snapshot"] == captured["C"]["snapshot"]
+    assert captured["A"]["recent"] == captured["B"]["recent"]
+    assert captured["A"]["recent"] == captured["C"]["recent"]
+
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    for label in ("A", "B", "C"):
+        mr = [r for r in captured[label]["report"]["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"][0]
+        captured[label]["mr_prob"] = mr["probabilities"]
+    assert captured["A"]["mr_prob"] == captured["B"]["mr_prob"]
+    assert captured["A"]["mr_prob"] == captured["C"]["mr_prob"]
+
+    for label in ("A", "B", "C"):
+        pred = captured[label]["prediction"]
+        probs = pred.get("markets", {}).get("match_result", {}) or pred.get("raw_markets", {}).get("match_result", {})
+        captured[label]["pred_prob"] = probs
+    assert captured["A"]["pred_prob"] == captured["B"]["pred_prob"]
+    assert captured["A"]["pred_prob"] == captured["C"]["pred_prob"]
+
+
+def test_leakage_three_scenarios_trained_artifact_feature_path():
+    import unittest.mock as mock
+
+    art = _artifact("v-leak", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    act = _activation(art)
+
+    prior = _history()
+    target = _target()
+    base = prior + [target]
+    same_kickoff_polluted = prior + [
+        _fixture(3001, TARGET_KICKOFF, 1, 3, 9, 0),
+        target,
+    ]
+    future_polluted = prior + [
+        _fixture(3002, "2025-01-13T01:00:00+00:00", 1, 4, 9, 0),
+        target,
+    ]
+
+    captured = {"A": {}, "B": {}, "C": {}}
+
+    for label, fixtures in (("A", base), ("B", same_kickoff_polluted), ("C", future_polluted)):
+        feats_seen = {}
+
+        def make_pred_wrapper(bucket):
+            original = None
+            import prediction_engine
+            orig = prediction_engine.predict_from_features
+
+            def wrapper(features, *a, **k):
+                bucket["features"] = features
+                return orig(features, *a, **k)
+
+            return wrapper, orig
+
+        wrapper, orig = make_pred_wrapper(captured[label])
+        with mock.patch("prediction_engine.predict_from_features", side_effect=wrapper):
+            report = replay_mod.replay(
+                LEAGUE, [SEASON], fixtures=fixtures, artifacts=[art], activations=[act],
+                minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
+            )
+        captured[label]["report"] = report
+        # restore not needed (patch context)
+
+    # Feature inputs identical (trained features don't depend on fixtures, but capture confirms)
+    assert captured["A"]["features"] == captured["B"]["features"]
+    assert captured["A"]["features"] == captured["C"]["features"]
+
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    for label in ("A", "B", "C"):
+        mr = [r for r in captured[label]["report"]["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"][0]
+        captured[label]["mr_prob"] = mr["probabilities"]
+    assert captured["A"]["mr_prob"] == captured["B"]["mr_prob"]
+    assert captured["A"]["mr_prob"] == captured["C"]["mr_prob"]
