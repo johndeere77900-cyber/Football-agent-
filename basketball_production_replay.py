@@ -19,10 +19,13 @@ Point-in-time rules
   ``retired``), and a recorded activation interval must prove it was active at
   the decision instant. A candidate artefact is refused, and a retired row is
   used only inside the interval when it was really active.
-* When the registry was read successfully and no eligible artefact exists, the
-  built-in production model is used, and the provenance records that fallback
-  explicitly. A registry or activation-history read failure is reported as
-  incomplete evidence and is never called a built-in fallback.
+* The built-in production model is used only when the registry is genuinely
+  empty, and the provenance records that fallback explicitly. When artefacts
+  exist but activation history is missing, ambiguous, unreadable or does not
+  identify the model active at the decision instant, the fixture is reported
+  INCOMPLETE, is excluded with a specific reason, and never enters the ledger.
+  A registry or activation-history read failure is also incomplete evidence and
+  is never called a built-in fallback.
 
 Settlement
 ----------
@@ -57,7 +60,7 @@ import time_utils
 SPORT = "basketball"
 MODEL_FAMILY = "production"
 IMPLEMENTATION = "basketball_production_replay"
-REPLAY_VERSION = "basketball-production-replay-v2"
+REPLAY_VERSION = "basketball-production-replay-v3"
 
 _PROMOTED_STATUSES = ("active", "retired")
 
@@ -185,6 +188,7 @@ def resolve_as_of_artifact(
         "artifact_feature_version": None,
         "artifact_dataset_fingerprint": None,
         "activation_interval": None,
+        "resolution_reason": None,
         "rejections": {},
         "registry_error": None,
         "activation_error": None,
@@ -275,10 +279,28 @@ def resolve_as_of_artifact(
 
     result["rejections"] = rejections
     if not eligible:
-        # The registry was read successfully and the historical rules show no
-        # active artefact, so the documented built-in fallback applies.
-        result["model_source"] = "builtin_fallback"
-        result["resolution_status"] = "fallback"
+        if not artifacts:
+            # A genuinely empty registry is the only case where the documented
+            # built-in fallback applies.
+            result["model_source"] = "builtin_fallback"
+            result["resolution_status"] = "fallback"
+            return result
+        # Artefacts exist, so the built-in model cannot stand in for them: the
+        # model in production at the decision instant is unknown, not built-in.
+        # The fixture stays unresolved with a specific reason and cannot become
+        # production evidence.
+        activation_reasons = (
+            "missing_activation_history",
+            "not_active_at_decision",
+            "ambiguous_activation_history",
+        )
+        result["model_source"] = "unresolved"
+        result["resolution_status"] = "activation_unresolved"
+        result["resolution_reason"] = (
+            "ACTIVATION_HISTORY_UNESTABLISHED"
+            if any(rejections.get(reason) for reason in activation_reasons)
+            else "NO_ELIGIBLE_ARTIFACT"
+        )
         return result
 
     versions = {str(item[1].get("version")) for item in eligible}
@@ -430,6 +452,15 @@ def _replay_fixture(
     outcome["rejections"] = resolution.get("rejections") or {}
     outcome["resolution_status"] = resolution.get("resolution_status")
     if resolution.get("resolution_status") not in ("resolved", "fallback"):
+        if resolution.get("resolution_status") == "activation_unresolved":
+            # Artefacts exist but their activation history cannot establish which
+            # model was in production. The fixture is incomplete evidence and
+            # must never be replaced by the built-in model.
+            outcome["reason"] = "ARTIFACT_ACTIVATION_UNRESOLVED"
+            outcome["error"] = "activation evidence unresolved: " + str(
+                resolution.get("resolution_reason")
+            )
+            return outcome
         # The registry or the activation history could not establish a basis for
         # evidence. This fixture produces no record and is never called a
         # legitimate built-in fallback.
@@ -701,6 +732,7 @@ def replay(
             "prediction_unavailable": 0,
             "unresolved_kickoff": 0,
             "artifact_resolution_unavailable": 0,
+            "artifact_activation_unresolved": 0,
             "total_line_mismatch": 0,
         },
         "evidence_status": "COMPLETE",
@@ -791,6 +823,7 @@ def replay(
                 "PREDICTION_UNAVAILABLE": "prediction_unavailable",
                 "UNRESOLVED_KICKOFF": "unresolved_kickoff",
                 "ARTIFACT_RESOLUTION_UNAVAILABLE": "artifact_resolution_unavailable",
+                "ARTIFACT_ACTIVATION_UNRESOLVED": "artifact_activation_unresolved",
                 "TOTAL_LINE_MISMATCH": "total_line_mismatch",
             }.get(result.get("reason"))
             if key:
@@ -818,6 +851,19 @@ def replay(
         report["artifact_registry"] = {
             "status": "inconsistent",
             "error": report["errors"][0]["error"] if report["errors"] else None,
+        }
+
+    if report["exclusions"]["artifact_activation_unresolved"]:
+        # The registry itself was read, but it cannot prove which artefact was
+        # active. That is incomplete evidence, not a fallback and not an empty
+        # registry, so a write must be refused below.
+        report["evidence_status"] = "INCOMPLETE"
+        report["activation_history"] = {
+            "status": "insufficient",
+            "error": (
+                "artifacts exist but their activation history does not establish "
+                "the model active at the decision timestamp"
+            ),
         }
 
     report["expected_ledger_rows"] = len(records)

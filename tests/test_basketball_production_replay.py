@@ -205,8 +205,10 @@ def test_future_created_artifact_is_rejected():
         TARGET_KICKOFF, artifacts=[artifact], activations=_activations(artifact)
     )
     assert result["artifact"] is None
-    assert result["resolution_status"] == "fallback"
-    assert result["model_source"] == "builtin_fallback"
+    # A non-empty registry cannot be replaced by the built-in model.
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["model_source"] == "unresolved"
+    assert result["resolution_reason"] == "NO_ELIGIBLE_ARTIFACT"
     assert result["rejections"]["future_created_at"] == 1
 
 
@@ -250,7 +252,9 @@ def test_artifact_promoted_after_the_decision_is_rejected():
         TARGET_KICKOFF, artifacts=[artifact], activations=_activations(artifact)
     )
     assert result["artifact"] is None
-    assert result["model_source"] == "builtin_fallback"
+    assert result["model_source"] == "unresolved"
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["resolution_reason"] == "ACTIVATION_HISTORY_UNESTABLISHED"
     assert result["rejections"]["not_active_at_decision"] == 1
 
 
@@ -318,9 +322,11 @@ def test_missing_activation_history_fails_closed():
     )
     assert result["artifact"] is None
     assert result["rejections"]["missing_activation_history"] == 1
-    # The registry was read successfully, so the documented fallback applies.
-    assert result["model_source"] == "builtin_fallback"
-    assert result["resolution_status"] == "fallback"
+    # The registry is not empty, so the built-in model is not a valid
+    # substitute for the unknown historical production model.
+    assert result["model_source"] == "unresolved"
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["resolution_reason"] == "ACTIVATION_HISTORY_UNESTABLISHED"
 
 
 def test_ambiguous_activation_history_fails_closed():
@@ -336,6 +342,8 @@ def test_ambiguous_activation_history_fails_closed():
     )
     assert result["artifact"] is None
     assert result["rejections"]["ambiguous_activation_history"] == 1
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["model_source"] == "unresolved"
 
 
 def test_two_artifacts_active_at_one_instant_are_not_used_as_evidence():
@@ -598,6 +606,65 @@ def test_write_requires_a_run_id():
             [SEASON],
             games=_history() + [_target()],
             artifacts=[],
+            dry_run=False,
+        )
+
+
+def test_registry_with_artifacts_but_no_activation_history_is_incomplete():
+    artifact = _artifact(
+        "v-unknown", "2024-12-01T00:00:00+00:00", "2024-11-15T00:00:00+00:00"
+    )
+    report = replay_mod.replay(
+        LEAGUE,
+        [SEASON],
+        games=_history() + [_target()],
+        artifacts=[artifact],
+        activations=[],
+        include_records=True,
+    )
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["activation_history"]["status"] == "insufficient"
+    assert report["artifact_registry"]["status"] == "ok"
+    assert report["model_source_counts"] == {"trained_artifact": 0, "builtin_fallback": 0}
+    assert report["exclusions"]["artifact_activation_unresolved"] >= 1
+    assert report["artifact_rejections"]["missing_activation_history"] >= 1
+    assert report["expected_ledger_rows"] == 0
+    assert report.get("records") == []
+
+
+def test_ambiguous_activation_history_is_incomplete_evidence():
+    artifact = _artifact(
+        "v-double", "2024-12-01T00:00:00+00:00", "2024-11-15T00:00:00+00:00"
+    )
+    activations = [
+        _activation(artifact, activated_at="2024-12-02T00:00:00+00:00"),
+        _activation(artifact, activated_at="2025-01-01T00:00:00+00:00"),
+    ]
+    report = replay_mod.replay(
+        LEAGUE,
+        [SEASON],
+        games=_history() + [_target()],
+        artifacts=[artifact],
+        activations=activations,
+        include_records=True,
+    )
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["exclusions"]["artifact_activation_unresolved"] >= 1
+    assert report["expected_ledger_rows"] == 0
+
+
+def test_unresolved_activation_fixture_cannot_be_written_to_the_ledger():
+    artifact = _artifact(
+        "v-unknown", "2024-12-01T00:00:00+00:00", "2024-11-15T00:00:00+00:00"
+    )
+    with pytest.raises(replay_mod.ArtifactRegistryError):
+        replay_mod.replay(
+            LEAGUE,
+            [SEASON],
+            games=_history() + [_target()],
+            artifacts=[artifact],
+            activations=[],
+            simulation_run_id="incomplete-activation-run",
             dry_run=False,
         )
 

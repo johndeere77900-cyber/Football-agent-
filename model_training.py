@@ -1340,6 +1340,10 @@ def promote(version: str) -> Dict[str, Any]:
     # The instant the incumbent stops being production and the candidate starts.
     # It is recorded as an activation interval, never inferred later from status.
     promoted_at = _now()
+    ensure_schema()
+    # On PostgreSQL a missing activation table fails here, before any status
+    # change, so a promotion never claims history it cannot durably write.
+    model_activation.ensure_schema()
     conn, db_type = _connect()
     try:
         with contextlib.closing(conn.cursor()) as cur:
@@ -1353,25 +1357,73 @@ def promote(version: str) -> Dict[str, Any]:
                 f"UPDATE {TABLE} SET status = 'active' WHERE version = {placeholder}",
                 (version,),
             )
+            deactivation = None
+            if incumbent is not None:
+                # Closed first so a re-promotion of the same version closes its
+                # previous interval instead of the one opened below.
+                open_interval = model_activation.open_interval(
+                    cur, db_type, incumbent["version"], candidate["sport"]
+                )
+                deactivation = model_activation.record_deactivation(
+                    incumbent["version"],
+                    candidate["sport"],
+                    deactivated_at=promoted_at,
+                    reason=f"superseded by {version}",
+                    connection=(conn, db_type),
+                )
+                if not deactivation.get("persisted"):
+                    raise TrainingError(
+                        "incumbent deactivation was not persisted; promotion aborted"
+                    )
+                if deactivation["closed"]:
+                    if open_interval is None or not model_activation.interval_is_closed(
+                        cur, db_type, open_interval["activation_id"], promoted_at
+                    ):
+                        raise TrainingError(
+                            "incumbent deactivation was not verified; promotion aborted"
+                        )
+                elif open_interval is not None or model_activation.has_history(
+                    cur, db_type, incumbent["version"], candidate["sport"]
+                ):
+                    # An open interval or older history exists but nothing was
+                    # closed: the registry and its history disagree.
+                    raise TrainingError(
+                        "incumbent had activation history that could not be closed; "
+                        "promotion aborted"
+                    )
+            activation = model_activation.record_activation(
+                version,
+                candidate["sport"],
+                activated_at=promoted_at,
+                reason="promote",
+                connection=(conn, db_type),
+            )
+            if not model_activation.activation_is_persisted(
+                cur, db_type, activation["activation_id"]
+            ):
+                raise TrainingError(
+                    "activation history was not persisted; promotion aborted"
+                )
+            cur.execute(
+                f"SELECT COUNT(*) FROM {TABLE} WHERE sport = {placeholder}"
+                " AND status = 'active'",
+                (candidate["sport"],),
+            )
+            active_count = int(cur.fetchone()[0])
+            if active_count != 1:
+                raise TrainingError(
+                    f"promotion would leave {active_count} active "
+                    f"{candidate['sport']} models"
+                )
         conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
-    deactivation = None
-    if incumbent is not None:
-        # Closed first so a re-promotion of the same version closes its previous
-        # interval instead of the one opened below.
-        deactivation = model_activation.record_deactivation(
-            incumbent["version"],
-            candidate["sport"],
-            deactivated_at=promoted_at,
-            reason=f"superseded by {version}",
-        )
-    activation = model_activation.record_activation(
-        version,
-        candidate["sport"],
-        activated_at=promoted_at,
-        reason="promote",
-    )
     return {
         "promoted": version,
         "previous_active": incumbent["version"] if incumbent else None,
@@ -1397,6 +1449,7 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
             f"active {sport} model changed: expected {expected_active_version}, found {current['version']}."
         )
     ensure_schema()
+    model_activation.ensure_schema()
     conn, db_type = _connect()
     try:
         with contextlib.closing(conn.cursor()) as cur:
@@ -1440,23 +1493,70 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
                 f"UPDATE {TABLE} SET status = 'active' WHERE version = {placeholder}",
                 (restored,),
             )
+            # A rollback is a genuine activation change, so it is added to the
+            # same append-only history instead of rewriting the previous
+            # promotion. Both writes share this transaction: a failure leaves
+            # the status exactly as it was.
+            open_interval = model_activation.open_interval(
+                cur, db_type, current["version"], sport
+            )
+            deactivation = model_activation.record_deactivation(
+                current["version"],
+                sport,
+                deactivated_at=restored_at,
+                reason=f"rollback to {restored}: {reason}",
+                connection=(conn, db_type),
+            )
+            if not deactivation.get("persisted"):
+                raise TrainingError(
+                    "incumbent deactivation was not persisted; rollback aborted"
+                )
+            if deactivation["closed"]:
+                if open_interval is None or not model_activation.interval_is_closed(
+                    cur, db_type, open_interval["activation_id"], restored_at
+                ):
+                    raise TrainingError(
+                        "incumbent deactivation was not verified; rollback aborted"
+                    )
+            elif open_interval is not None or model_activation.has_history(
+                cur, db_type, current["version"], sport
+            ):
+                raise TrainingError(
+                    "incumbent had activation history that could not be closed; "
+                    "rollback aborted"
+                )
+            activation = model_activation.record_activation(
+                restored,
+                sport,
+                activated_at=restored_at,
+                reason=f"rollback: {reason}",
+                connection=(conn, db_type),
+            )
+            if not model_activation.activation_is_persisted(
+                cur, db_type, activation["activation_id"]
+            ):
+                raise TrainingError(
+                    "restored activation history was not persisted; rollback aborted"
+                )
+            cur.execute(
+                f"SELECT COUNT(*) FROM {TABLE} WHERE sport = {placeholder}"
+                " AND status = 'active'",
+                (sport,),
+            )
+            active_count = int(cur.fetchone()[0])
+            if active_count != 1:
+                raise TrainingError(
+                    f"rollback would leave {active_count} active {sport} models"
+                )
         conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
-    # A rollback is a genuine activation change, so it is added to the same
-    # append-only history instead of rewriting the previous promotion.
-    deactivation = model_activation.record_deactivation(
-        current["version"],
-        sport,
-        deactivated_at=restored_at,
-        reason=f"rollback to {restored}: {reason}",
-    )
-    activation = model_activation.record_activation(
-        restored,
-        sport,
-        activated_at=restored_at,
-        reason=f"rollback: {reason}",
-    )
     return {
         "sport": sport,
         "rolled_back_from": current["version"],
