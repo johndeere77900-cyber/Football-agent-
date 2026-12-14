@@ -135,14 +135,130 @@ def test_match_result_settles_on_final_score():
 
 
 def test_push_skips_total_row():
-    fixtures = _history() + [_fixture(2001, TARGET_KICKOFF, 1, 2, 2, 0)]  # total 2 != 2.5, not push
-    # make total equal line 2.5 impossible with ints; use line 3.0 and total 3
     fixtures = _history() + [_fixture(2001, TARGET_KICKOFF, 1, 2, 2, 1)]  # total 3
-    report = _base_report(fixtures=fixtures, total_line=3.0, dry_run=True)
+    # provide valid requested-line probabilities so push is a settled market
+    import backtest
+
+    original = backtest._historical_prediction_for_fixture
+
+    def fake_hist(fixtures, fixture, *a, **k):
+        base = original(fixtures, fixture, *a, **k)
+        if base and isinstance(base.get("prediction"), dict):
+            pred = base["prediction"]
+            markets = pred.get("markets") or {}
+            markets["over_under"] = {"over_3_0": 0.5, "under_3_0": 0.5}
+            pred["markets"] = markets
+            base["prediction"] = pred
+        return base
+
+    import unittest.mock as mock
+
+    with mock.patch("backtest._historical_prediction_for_fixture", side_effect=fake_hist):
+        report = replay_mod.replay(
+            LEAGUE, [SEASON], fixtures=fixtures, artifacts=[], activations=[],
+            minimum_matches=0, total_line=3.0, include_records=True, dry_run=True,
+        )
     assert report["pushes"] == 1
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    # _target has total 3 too but different fixture id? use target with total 3
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+
+
+# --------------------------------------------------------------- integer-line push settlement
+
+def test_integer_push_missing_probabilities_excluded():
+    fixtures = _history() + [_fixture(2001, TARGET_KICKOFF, 1, 2, 2, 1)]  # total 3
+    report = _base_report(fixtures=fixtures, total_line=3.0, dry_run=True, include_records=True)
     key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
     totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
     assert totals == []
+    mrs = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    assert len(mrs) == 1
+    assert report["exclusions"]["total_goals_probability_missing"] >= 1
+    assert report["partially_settled_fixtures"] >= 1
+    assert report["pushes"] == 0
+    res = replay_mod._replay_fixture(
+        _target(), fixtures, competition=str(LEAGUE), season=SEASON,
+        minimum_matches=0, total_line=3.0, simulation_run_id=None,
+        registry=[], activations=[],
+    )
+    assert res["status"] == "PARTIALLY_SETTLED"
+    assert res["status"] != "SETTLED"
+
+
+def test_integer_push_invalid_probabilities_excluded(monkeypatch):
+    import backtest
+
+    original = backtest._historical_prediction_for_fixture
+
+    def fake_hist(fixtures, fixture, *a, **k):
+        base = original(fixtures, fixture, *a, **k)
+        if base and isinstance(base.get("prediction"), dict):
+            pred = base["prediction"]
+            markets = pred.get("markets") or {}
+            markets["over_under"] = {"over_3_0": float("nan"), "under_3_0": 0.5}
+            pred["markets"] = markets
+            base["prediction"] = pred
+        return base
+
+    import unittest.mock as mock
+
+    fixtures = _history() + [_fixture(2001, TARGET_KICKOFF, 1, 2, 2, 1)]  # total 3
+    with mock.patch("backtest._historical_prediction_for_fixture", side_effect=fake_hist):
+        report = replay_mod.replay(
+            LEAGUE, [SEASON], fixtures=fixtures, artifacts=[], activations=[],
+            minimum_matches=0, total_line=3.0, include_records=True, dry_run=True,
+        )
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+    mrs = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    assert len(mrs) == 1
+    assert report["exclusions"]["total_goals_probability_invalid"] >= 1
+    assert report["partially_settled_fixtures"] >= 1
+    assert report["pushes"] == 0
+    me = [e for e in report["market_exclusions"] if e.get("reason") == "TOTAL_GOALS_PROBABILITY_INVALID"]
+    assert len(me) >= 1
+    assert report["partially_settled_fixtures"] >= 1
+
+
+def test_integer_push_valid_probabilities_push(monkeypatch):
+    import backtest
+
+    original = backtest._historical_prediction_for_fixture
+
+    def fake_hist(fixtures, fixture, *a, **k):
+        base = original(fixtures, fixture, *a, **k)
+        if base and isinstance(base.get("prediction"), dict):
+            pred = base["prediction"]
+            markets = pred.get("markets") or {}
+            markets["over_under"] = {"over_3_0": 0.5, "under_3_0": 0.5}
+            pred["markets"] = markets
+            base["prediction"] = pred
+        return base
+
+    import unittest.mock as mock
+
+    fixtures = _history() + [_fixture(2001, TARGET_KICKOFF, 1, 2, 2, 1)]  # total 3
+    with mock.patch("backtest._historical_prediction_for_fixture", side_effect=fake_hist):
+        report = replay_mod.replay(
+            LEAGUE, [SEASON], fixtures=fixtures, artifacts=[], activations=[],
+            minimum_matches=0, total_line=3.0, include_records=True, dry_run=True,
+        )
+        res = replay_mod._replay_fixture(
+            _target(), fixtures, competition=str(LEAGUE), season=SEASON,
+            minimum_matches=0, total_line=3.0, simulation_run_id=None,
+            registry=[], activations=[],
+        )
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+    mrs = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    assert len(mrs) == 1
+    assert report["pushes"] == 1
+    assert report["partially_settled_fixtures"] == 0
+    assert res["status"] == "SETTLED"
 
 
 def test_invalid_scores_excluded():

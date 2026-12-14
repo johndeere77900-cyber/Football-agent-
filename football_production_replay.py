@@ -491,7 +491,7 @@ def _replay_fixture(
 
     # total goals record (uses full-match goals, excluding penalty shootout kicks)
     total = total_goals_score
-    if total is not None:
+    if total is not None and over_prob is not None and under_prob is not None:
         total_home, total_away = total
         actual_total = total_home + total_away
         if actual_total == total_line:
