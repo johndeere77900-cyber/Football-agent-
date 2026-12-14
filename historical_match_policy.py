@@ -122,8 +122,11 @@ def get_regulation_goals(fixture: Dict[str, Any]) -> Optional[Tuple[int, int]]:
             if fh is not None and fh >= 0 and fa is not None and fa >= 0:
                 return fh, fa
 
-    # If status is AET or PEN, we MUST NOT fall back to total match goals
-    if status in ("AET", "PEN"):
+    # If the status carries ambiguous regulation-time scoring (extra time or a
+    # penalty shootout), we MUST NOT fall back to the full-match goals: the
+    # final score is not a verifiable 90-minute score. ESPN reports these as
+    # "FT-Pens" when the regulation score is not independently recoverable.
+    if str(status or "").strip().upper() in ("AET", "PEN", "FT-PENS"):
         return None
 
     return get_football_match_goals(fixture)
