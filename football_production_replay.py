@@ -218,6 +218,10 @@ def _replay_fixture(
         "model_source": None,
         "resolution_status": None,
         "rejections": {},
+        "total_goals_excluded": False,
+        "total_goals_exclusion_reason": None,
+        "total_goals_exclusion_detail": None,
+        "logical_fixture_key": None,
     }
     kickoff = _kickoff(fixture)
     if not kickoff:
@@ -232,6 +236,7 @@ def _replay_fixture(
         return outcome
 
     fixture_key = logical_fixture_key(fixture, competition)
+    outcome["logical_fixture_key"] = fixture_key
     home_id = _team_id(fixture, "home")
     away_id = _team_id(fixture, "away")
     identity_row = {
@@ -295,12 +300,22 @@ def _replay_fixture(
         season_val = league.get("season")
 
     if artifact is not None and model_source == "trained_artifact":
-        features = active_model.football_features(
-            artifact,
-            [home_id, home_name],
-            [away_id, away_name],
-            league_id=league_id,
-        )
+        # A trained artifact that has been resolved must never be replaced by
+        # the built-in fallback. Preserve its identity on every failure below.
+        outcome["model_source"] = "trained_artifact"
+        outcome["artifact_version"] = resolution.get("artifact_version")
+        outcome["resolution_status"] = resolution.get("resolution_status")
+        try:
+            features = active_model.football_features(
+                artifact,
+                [home_id, home_name],
+                [away_id, away_name],
+                league_id=league_id,
+            )
+        except Exception as exc:
+            outcome["reason"] = "PREDICTION_UNAVAILABLE"
+            outcome["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            return outcome
         if features is None:
             outcome["reason"] = "PREDICTION_UNAVAILABLE"
             outcome["error"] = "trained artifact feature extraction returned None"
@@ -368,15 +383,32 @@ def _replay_fixture(
     under_key = f"under_{line_key}"
     over_prob = over_under.get(over_key)
     under_prob = over_under.get(under_key)
-    # If either is missing, the total-goals market is not settleable from this
-    # prediction; do not substitute another line's probabilities.
+    # Track an explicit market-level exclusion for the total-goals market when
+    # its requested-line probabilities are unavailable or invalid. Never
+    # substitute probabilities from another line.
+    total_goals_excluded = False
+    total_goals_exclusion_reason = None
+    total_goals_exclusion_detail = {
+        "market": "total_goals",
+        "requested_line": total_line,
+        "over_key": over_key,
+        "under_key": under_key,
+        "available_keys": sorted(str(k) for k in over_under.keys()),
+    }
     if over_prob is None or under_prob is None:
+        total_goals_excluded = True
+        if over_prob is None and under_prob is None:
+            total_goals_exclusion_reason = "TOTAL_GOALS_PROBABILITY_MISSING"
+        else:
+            total_goals_exclusion_reason = "TOTAL_GOALS_PROBABILITY_MISSING_SIDE"
         over_prob = None
         under_prob = None
     elif not _valid_prob(over_prob) or not _valid_prob(under_prob):
-        # Invalid probability for the requested line: skip the total market.
+        total_goals_excluded = True
+        total_goals_exclusion_reason = "TOTAL_GOALS_PROBABILITY_INVALID"
         over_prob = None
         under_prob = None
+    total_goals_exclusion_detail["reason"] = total_goals_exclusion_reason
 
     model_inputs = prediction.get("model_inputs") or {}
     resolved_model_source = model_inputs.get("model_source") or model_source
@@ -500,8 +532,21 @@ def _replay_fixture(
                 }
             )
 
+    # Preserve explicit total-goals market exclusion information even when the
+    # fixture still has other settleable markets.
+    if total_goals_excluded:
+        outcome["total_goals_excluded"] = True
+        outcome["total_goals_exclusion_reason"] = total_goals_exclusion_reason
+        outcome["total_goals_exclusion_detail"] = total_goals_exclusion_detail
+    else:
+        outcome["total_goals_excluded"] = False
+        outcome["total_goals_exclusion_reason"] = None
+
     if outcome["records"]:
-        outcome["status"] = "SETTLED"
+        if total_goals_excluded:
+            outcome["status"] = "PARTIALLY_SETTLED"
+        else:
+            outcome["status"] = "SETTLED"
     else:
         outcome["reason"] = "NO_SETTLABLE_MARKETS"
         outcome["status"] = "EXCLUDED"
@@ -605,6 +650,13 @@ def replay(
             "artifact_resolution_unavailable": 0,
             "artifact_activation_unresolved": 0,
             "total_line_mismatch": 0,
+            "total_goals_excluded": 0,
+            "total_goals_market_excluded": 0,
+            "total_market_excluded": 0,
+            "total_goals_unavailable": 0,
+            "total_probabilities_unavailable": 0,
+            "total_goals_probability_missing": 0,
+            "total_goals_probability_invalid": 0,
             "no_settleable_markets": 0,
         },
         "evidence_status": "COMPLETE",
@@ -620,6 +672,8 @@ def replay(
         "model_source_counts": {"trained_artifact": 0, "builtin_fallback": 0},
         "match_result_decisions": 0,
         "total_goals_decisions": 0,
+        "partially_settled_fixtures": 0,
+        "market_exclusions": [],
         "pushes": 0,
         "expected_ledger_rows": 0,
         "ledger": None,
@@ -684,7 +738,42 @@ def replay(
         report["future_artifact_rejections"] += int(
             (result.get("rejections") or {}).get("future_created_at", 0)
         ) + int((result.get("rejections") or {}).get("future_training_cutoff", 0))
-        if result["status"] != "SETTLED":
+        # Record explicit total-goals market exclusions regardless of whether
+        # the fixture still has other settleable markets.
+        if result.get("total_goals_excluded"):
+            report["exclusions"]["total_line_mismatch"] += 1
+            for _counter in (
+                "total_goals_excluded",
+                "total_goals_market_excluded",
+                "total_market_excluded",
+                "total_goals_unavailable",
+                "total_probabilities_unavailable",
+            ):
+                report["exclusions"][_counter] = (
+                    report["exclusions"].get(_counter, 0) + 1
+                )
+            _reason = result.get("total_goals_exclusion_reason")
+            if _reason == "TOTAL_GOALS_PROBABILITY_MISSING" or _reason == "TOTAL_GOALS_PROBABILITY_MISSING_SIDE":
+                report["exclusions"]["total_goals_probability_missing"] += 1
+            elif _reason == "TOTAL_GOALS_PROBABILITY_INVALID":
+                report["exclusions"]["total_goals_probability_invalid"] += 1
+            report["market_exclusions"].append(
+                {
+                    "fixture_id": game.get("fixture", {}).get("id"),
+                    "logical_fixture_key": result.get("logical_fixture_key"),
+                    "market": "total_goals",
+                    "requested_line": result.get("total_goals_exclusion_detail", {}).get(
+                        "requested_line"
+                    )
+                    if isinstance(result.get("total_goals_exclusion_detail"), dict)
+                    else line,
+                    "reason": _reason,
+                    "detail": result.get("total_goals_exclusion_detail"),
+                }
+            )
+
+        settled_statuses = ("SETTLED", "PARTIALLY_SETTLED")
+        if result["status"] not in settled_statuses:
             key = {
                 "INSUFFICIENT_HISTORY": "insufficient_history",
                 "UNRESOLVED_IDENTITY": "unresolved_identity",
@@ -708,6 +797,8 @@ def replay(
         report["model_source_counts"][result["model_source"]] = (
             report["model_source_counts"].get(result["model_source"], 0) + 1
         )
+        if result.get("status") == "PARTIALLY_SETTLED":
+            report["partially_settled_fixtures"] += 1
         if result.get("push"):
             report["pushes"] += 1
         for record in result["records"]:

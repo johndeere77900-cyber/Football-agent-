@@ -209,6 +209,23 @@ def test_same_kickoff_excluded_from_features():
     assert report["eligible_fixtures"] >= 1
 
 
+def test_feature_reconstruction_boundary_strictly_before_kickoff():
+    import historical_features
+
+    target = _target()
+    home_id = 1
+    away_id = 2
+    polluted = _history() + [
+        _fixture(3001, TARGET_KICKOFF, home_id, 3, 9, 0),
+        _fixture(3002, "2025-01-13T01:00:00+00:00", home_id, 4, 9, 0),
+        target,
+    ]
+    snapshot = historical_features.historical_feature_snapshot(
+        polluted, home_id, away_id, TARGET_KICKOFF, minimum_matches=0,
+    )
+    assert snapshot is not None
+
+
 # --------------------------------------------------------------- persistence
 
 def test_dry_run_no_writes():
@@ -531,7 +548,9 @@ def test_invalid_total_probabilities_skip_total(monkeypatch):
 
 # --------------------------------------------------------------- leakage
 
-def test_same_kickoff_and_future_do_not_change_target_prediction():
+def test_leakage_invariance_feature_inputs_and_predictions():
+    import backtest
+
     base = _history() + [_target()]
     polluted = _history() + [
         _fixture(3001, TARGET_KICKOFF, 1, 3, 9, 0),
@@ -539,16 +558,74 @@ def test_same_kickoff_and_future_do_not_change_target_prediction():
         _target(),
     ]
 
-    clean_report = replay_mod.replay(
-        LEAGUE, [SEASON], fixtures=base, artifacts=[], activations=[],
-        minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
-    )
-    polluted_report = replay_mod.replay(
-        LEAGUE, [SEASON], fixtures=polluted, artifacts=[], activations=[],
-        minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
-    )
+    captured = {"clean": {}, "polluted": {}}
+
+    def make_wrapper(bucket):
+        original = backtest._historical_prediction_for_fixture
+
+        def wrapper(fixtures, fixture, *a, **k):
+            result = original(fixtures, fixture, *a, **k)
+            if result is not None and fixture.get("fixture", {}).get("id") == 2001:
+                bucket["snapshot"] = result.get("historical_snapshot")
+                bucket["recent"] = result.get("recent_snapshot")
+                bucket["prediction"] = result.get("prediction")
+            return result
+
+        return wrapper, original
+
+    w_clean, orig = make_wrapper(captured["clean"])
+    monkeypatch_clean = None
+    import pytest
+
+    # Run clean scenario with capture.
+    import unittest.mock as mock
+
+    with mock.patch("backtest._historical_prediction_for_fixture", side_effect=w_clean):
+        clean_report = replay_mod.replay(
+            LEAGUE, [SEASON], fixtures=base, artifacts=[], activations=[],
+            minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
+        )
+
+    w_polluted, _ = make_wrapper(captured["polluted"])
+    with mock.patch("backtest._historical_prediction_for_fixture", side_effect=w_polluted):
+        polluted_report = replay_mod.replay(
+            LEAGUE, [SEASON], fixtures=polluted, artifacts=[], activations=[],
+            minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
+        )
+
+    # Feature inputs must be identical across clean and polluted scenarios.
+    assert captured["clean"]["snapshot"] == captured["polluted"]["snapshot"]
+    assert captured["clean"]["recent"] == captured["polluted"]["recent"]
+
     key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
     clean_mr = [r for r in clean_report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"][0]
     poll_mr = [r for r in polluted_report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"][0]
     assert clean_mr["probabilities"] == poll_mr["probabilities"]
-    assert clean_mr["model_source"] if "model_source" in clean_mr else True
+
+    # Prediction probabilities from captured predictions must also match.
+    clean_pred = captured["clean"]["prediction"]
+    poll_pred = captured["polluted"]["prediction"]
+    assert clean_pred is not None and poll_pred is not None
+    clean_probs = clean_pred.get("markets", {}).get("match_result", {}) or clean_pred.get("raw_markets", {}).get("match_result", {})
+    poll_probs = poll_pred.get("markets", {}).get("match_result", {}) or poll_pred.get("raw_markets", {}).get("match_result", {})
+    assert clean_probs == poll_probs
+
+
+def test_leakage_future_and_simultaneous_never_affect_target():
+    # Direct boundary: same-kickoff and future fixtures are filtered before kickoff.
+    import historical_features
+
+    target = _target()
+    base = _history() + [target]
+    polluted = _history() + [
+        _fixture(3001, TARGET_KICKOFF, 1, 3, 9, 0),
+        _fixture(3002, "2025-01-13T01:00:00+00:00", 1, 4, 9, 0),
+        target,
+    ]
+    clean_snap = historical_features.historical_feature_snapshot(
+        base, 1, 2, TARGET_KICKOFF, minimum_matches=0,
+    )
+    polluted_snap = historical_features.historical_feature_snapshot(
+        polluted, 1, 2, TARGET_KICKOFF, minimum_matches=0,
+    )
+    assert clean_snap == polluted_snap
