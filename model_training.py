@@ -1276,6 +1276,36 @@ def active_artifact(sport: str) -> Optional[Dict[str, Any]]:
     return _row_to_artifact(row)
 
 
+def list_artifacts(sport: str) -> List[Dict[str, Any]]:
+    """Every stored artefact row for a sport, newest creation first.
+
+    Point-in-time replay needs the whole registry, not only the active row: a
+    retired artefact that already existed at a past decision time is still the
+    model that was in production then. The caller verifies each row.
+    """
+    ensure_schema()
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(
+                f"SELECT version, sport, status, created_at, training_cutoff,"
+                f" dataset_fingerprint, params_json, metrics_json, parent_version,"
+                f" feature_version, notes FROM {TABLE}"
+                f" WHERE sport = {placeholder}"
+                " ORDER BY created_at DESC, version DESC",
+                (sport,),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    return [
+        artifact
+        for artifact in (_row_to_artifact(row) for row in rows)
+        if artifact is not None
+    ]
+
+
 def _set_status(version: str, status: str) -> None:
     ensure_schema()
     conn, db_type = _connect()

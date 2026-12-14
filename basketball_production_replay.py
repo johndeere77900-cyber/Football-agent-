@@ -1,0 +1,646 @@
+"""Genuine production basketball historical simulation replay.
+
+This module replays finished basketball fixtures through the authoritative
+production engine, ``basketball_model.predict_game``. It is not the candidate
+comparison: a candidate artefact is never scored here, and no candidate row is
+relabelled as production.
+
+Point-in-time rules
+-------------------
+* Feature history comes only from ``historical_basketball_features``, which
+  keeps completed games strictly before the fixture's kickoff. A simultaneous
+  game and every later game are excluded from that fixture's features.
+* The minimum-history and identity checks of the existing basketball pipeline
+  are preserved.
+* The model artefact is resolved as of the decision timestamp. An artefact is
+  used only when it genuinely existed then: its ``created_at`` and its
+  ``training_cutoff`` must both be at or before the decision instant, it must
+  be a verified basketball artefact, and it must have been promoted (``active``
+  or ``retired``). A candidate artefact is refused.
+* When no eligible artefact exists, the built-in production model is used, and
+  the provenance records that fallback explicitly.
+
+Settlement
+----------
+* Moneyline settles on the final winner.
+* Total points settle on the final combined score, including overtime.
+* A total exactly equal to the configured line is a PUSH and produces no
+  win/loss row.
+* Missing, invalid or level final scores are excluded, never invented.
+
+Dry run is the default. Nothing is written to the ledger unless the caller
+passes ``dry_run=False`` and a ``simulation_run_id``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import basketball_model
+import config
+import fixture_identity
+import historical_basketball_features
+import historical_match_policy
+import historical_simulation_ledger
+import model_training
+import storage
+import time_utils
+
+SPORT = "basketball"
+MODEL_FAMILY = "production"
+IMPLEMENTATION = "basketball_production_replay"
+REPLAY_VERSION = "basketball-production-replay-v1"
+
+_PROMOTED_STATUSES = ("active", "retired")
+
+
+def _parse(value: Any):
+    try:
+        return time_utils.parse_utc_datetime(value)
+    except Exception:
+        return None
+
+
+def _team_id(game: Dict[str, Any], side: str) -> Optional[int]:
+    teams = game.get("teams")
+    if not isinstance(teams, dict):
+        return None
+    team = teams.get(side)
+    if not isinstance(team, dict):
+        return None
+    value = team.get("id")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _kickoff(game: Dict[str, Any]) -> str:
+    return fixture_identity.normalize_kickoff(game.get("date"))
+
+
+def logical_fixture_key(game: Dict[str, Any], competition: Any) -> Optional[str]:
+    """Orientation-free identity scoped by sport and competition.
+
+    Both provider team ids and the kickoff instant are required. A fixture
+    without them stays unresolved and is never given a synthetic identity.
+    """
+    home = _team_id(game, "home")
+    away = _team_id(game, "away")
+    kickoff = _kickoff(game)
+    if home is None or away is None or home == away or not kickoff:
+        return None
+    if competition is None or str(competition) == "":
+        return None
+    low, high = sorted((home, away))
+    return f"{SPORT}|{competition}|{kickoff}|{low}|{high}"
+
+
+def resolve_as_of_artifact(
+    decision_timestamp: Any,
+    *,
+    artifacts: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Resolve the model artefact that genuinely existed at ``decision``.
+
+    Returns the eligible artefact (or ``None`` for the built-in fallback) with
+    its identity, plus per-artefact rejection counts. A registry read failure is
+    reported and falls back explicitly instead of hiding the failure.
+    """
+    decision = _parse(decision_timestamp)
+    result: Dict[str, Any] = {
+        "decision_timestamp": decision_timestamp,
+        "artifact": None,
+        "model_source": "builtin_fallback",
+        "artifact_version": None,
+        "artifact_status": None,
+        "artifact_created_at": None,
+        "artifact_training_cutoff": None,
+        "artifact_feature_version": None,
+        "artifact_dataset_fingerprint": None,
+        "rejections": {},
+        "registry_error": None,
+    }
+    if decision is None:
+        result["rejections"]["invalid_decision_timestamp"] = 1
+        return result
+
+    if artifacts is None:
+        try:
+            artifacts = model_training.list_artifacts(SPORT)
+        except Exception as exc:  # registry unavailable is reported, not hidden
+            result["registry_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            artifacts = []
+
+    eligible: List[Tuple[Any, Dict[str, Any]]] = []
+    rejections: Dict[str, int] = {}
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            rejections["malformed_artifact"] = rejections.get("malformed_artifact", 0) + 1
+            continue
+        if str(artifact.get("sport") or "").lower() != SPORT:
+            rejections["sport_mismatch"] = rejections.get("sport_mismatch", 0) + 1
+            continue
+        if str(artifact.get("status") or "").lower() not in _PROMOTED_STATUSES:
+            rejections["not_promoted"] = rejections.get("not_promoted", 0) + 1
+            continue
+        created = _parse(artifact.get("created_at"))
+        if created is None:
+            rejections["missing_created_at"] = rejections.get("missing_created_at", 0) + 1
+            continue
+        if not created <= decision:
+            rejections["future_created_at"] = rejections.get("future_created_at", 0) + 1
+            continue
+        trained = _parse(artifact.get("training_cutoff"))
+        if trained is None:
+            rejections["missing_training_cutoff"] = (
+                rejections.get("missing_training_cutoff", 0) + 1
+            )
+            continue
+        if not trained <= decision:
+            rejections["future_training_cutoff"] = (
+                rejections.get("future_training_cutoff", 0) + 1
+            )
+            continue
+        verification = artifact.get("verification") or model_training.artifact_verification(
+            artifact
+        )
+        if not verification.get("verified"):
+            rejections["unverified_integrity"] = (
+                rejections.get("unverified_integrity", 0) + 1
+            )
+            continue
+        eligible.append((created, artifact))
+
+    result["rejections"] = rejections
+    if not eligible:
+        return result
+
+    eligible.sort(key=lambda item: (item[0], str(item[1].get("version") or "")))
+    chosen = eligible[-1][1]
+    result.update(
+        {
+            "artifact": chosen,
+            "model_source": "trained_artifact",
+            "artifact_version": chosen.get("version"),
+            "artifact_status": chosen.get("status"),
+            "artifact_created_at": chosen.get("created_at"),
+            "artifact_training_cutoff": chosen.get("training_cutoff"),
+            "artifact_feature_version": chosen.get("feature_version"),
+            "artifact_dataset_fingerprint": chosen.get("dataset_fingerprint"),
+        }
+    )
+    return result
+
+
+def _final_points(game: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+    return historical_match_policy.get_basketball_match_points(game)
+
+
+def _provenance(
+    *,
+    resolution: Dict[str, Any],
+    kickoff: str,
+    training_cutoff: str,
+    model_version: Optional[str],
+    feature_version: Optional[str],
+    fixture_key: str,
+    simulation_run_id: Optional[str],
+    line: Optional[float],
+) -> Dict[str, Any]:
+    provenance = {
+        "model_family": MODEL_FAMILY,
+        "implementation": IMPLEMENTATION,
+        "implementation_version": REPLAY_VERSION,
+        "model_source": resolution["model_source"],
+        "model_version": model_version,
+        "feature_version": feature_version,
+        "artifact_version": resolution["artifact_version"],
+        "artifact_status": resolution["artifact_status"],
+        "artifact_created_at": resolution["artifact_created_at"],
+        "artifact_training_cutoff": resolution["artifact_training_cutoff"],
+        "artifact_feature_version": resolution["artifact_feature_version"],
+        "artifact_dataset_fingerprint": resolution["artifact_dataset_fingerprint"],
+        "decision_timestamp": kickoff,
+        "data_cutoff_timestamp": kickoff,
+        "training_cutoff": training_cutoff,
+        "training_cutoff_is_feature_data_cutoff": resolution["artifact"] is None,
+        "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
+        "logical_fixture_key": fixture_key,
+        "simulation_run_id": simulation_run_id,
+        "total_line": line,
+    }
+    if resolution.get("registry_error"):
+        provenance["artifact_registry_error"] = resolution["registry_error"]
+    return provenance
+
+
+def _replay_fixture(
+    game: Dict[str, Any],
+    games: Sequence[Dict[str, Any]],
+    *,
+    competition: str,
+    season: Any,
+    minimum_matches: int,
+    total_line: float,
+    simulation_run_id: Optional[str],
+    registry: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Score one fixture. Returns a result dict with ``status`` and records."""
+    outcome: Dict[str, Any] = {
+        "status": "EXCLUDED",
+        "reason": None,
+        "records": [],
+        "model_source": None,
+        "rejections": {},
+    }
+    kickoff = _kickoff(game)
+    if not kickoff:
+        outcome["reason"] = "UNRESOLVED_KICKOFF"
+        return outcome
+    fixture_key = logical_fixture_key(game, competition)
+    identity_row = {
+        "home_team_id": _team_id(game, "home"),
+        "away_team_id": _team_id(game, "away"),
+        "identity_status": game.get("identity_status"),
+    }
+    eligibility = fixture_identity.model_eligibility(identity_row, SPORT)
+    if eligibility == "QUARANTINED":
+        outcome["reason"] = "QUARANTINED_IDENTITY"
+        return outcome
+    if eligibility != "ELIGIBLE" or fixture_key is None:
+        outcome["reason"] = "UNRESOLVED_IDENTITY"
+        return outcome
+
+    home_id = _team_id(game, "home")
+    away_id = _team_id(game, "away")
+    if not historical_basketball_features.game_has_minimum_history(
+        list(games), home_id, away_id, kickoff, minimum_matches=minimum_matches
+    ):
+        outcome["reason"] = "INSUFFICIENT_HISTORY"
+        return outcome
+
+    home_stats = historical_basketball_features.reconstruct_basketball_team_stats(
+        list(games), home_id, kickoff
+    )
+    away_stats = historical_basketball_features.reconstruct_basketball_team_stats(
+        list(games), away_id, kickoff
+    )
+    if home_stats is None or away_stats is None:
+        outcome["reason"] = "INSUFFICIENT_HISTORY"
+        return outcome
+
+    points = _final_points(game)
+    if points is None or points[0] == points[1]:
+        outcome["reason"] = "MISSING_TARGET"
+        return outcome
+
+    resolution = resolve_as_of_artifact(kickoff, artifacts=registry)
+    outcome["rejections"] = resolution.get("rejections") or {}
+
+    try:
+        prediction = basketball_model.predict_game(
+            game,
+            home_stats_override=home_stats,
+            away_stats_override=away_stats,
+            calibrator=None,
+            data_cutoff_timestamp=kickoff,
+            prediction_timestamp=kickoff,
+            model_artifact=resolution["artifact"],
+        )
+    except Exception as exc:
+        outcome["reason"] = "PREDICTION_UNAVAILABLE"
+        outcome["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        return outcome
+
+    if prediction.get("insufficient_data"):
+        outcome["reason"] = "PREDICTION_UNAVAILABLE"
+        return outcome
+    raw = prediction.get("raw_probabilities") or {}
+    moneyline = raw.get("moneyline") or {}
+    total_market = raw.get("total_points") or {}
+    home_prob = moneyline.get("home_win")
+    away_prob = moneyline.get("away_win")
+    over_prob = total_market.get("over")
+    under_prob = total_market.get("under")
+    numbers = (home_prob, away_prob, over_prob, under_prob)
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0.0 <= float(value) <= 1.0
+        for value in numbers
+    ):
+        outcome["reason"] = "PREDICTION_UNAVAILABLE"
+        return outcome
+
+    model_inputs = prediction.get("model_inputs") or {}
+    model_source = model_inputs.get("model_source") or resolution["model_source"]
+    if model_source not in ("trained_artifact", "builtin_fallback"):
+        model_source = resolution["model_source"]
+    model_version = prediction.get("model_version") or model_inputs.get("model_version")
+    feature_version = prediction.get("feature_version") or model_inputs.get(
+        "feature_version"
+    )
+    if model_source == "trained_artifact":
+        training_cutoff = (
+            model_inputs.get("training_cutoff")
+            or resolution["artifact_training_cutoff"]
+            or kickoff
+        )
+    else:
+        training_cutoff = kickoff
+    outcome["model_source"] = model_source
+
+    provenance = _provenance(
+        resolution=resolution,
+        kickoff=kickoff,
+        training_cutoff=training_cutoff,
+        model_version=model_version,
+        feature_version=feature_version,
+        fixture_key=fixture_key,
+        simulation_run_id=simulation_run_id,
+        line=total_line,
+    )
+    provenance["model_source"] = model_source
+    provenance["training_cutoff_is_feature_data_cutoff"] = (
+        model_source == "builtin_fallback"
+    )
+
+    home, away = points
+    home_sel = "home" if float(home_prob) >= float(away_prob) else "away"
+    won = home_sel == ("home" if home > away else "away")
+    outcome["records"].append(
+        {
+            "simulation_run_id": simulation_run_id,
+            "evaluator_version": REPLAY_VERSION,
+            "sport": SPORT,
+            "competition": competition,
+            "season": season,
+            "logical_fixture_key": fixture_key,
+            "kickoff_at": kickoff,
+            "decision_timestamp": kickoff,
+            "fold_id": None,
+            "training_cutoff": training_cutoff,
+            "model_version": model_version,
+            "feature_version": feature_version,
+            "market": "moneyline",
+            "selection": home_sel,
+            "line": None,
+            "probabilities": {"home": float(home_prob), "away": float(away_prob)},
+            "actual_outcome": {
+                "won": won,
+                "outcome": "home" if home > away else "away",
+                "home_points": home,
+                "away_points": away,
+            },
+            "settlement_status": "SETTLED",
+            "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
+            "exclusion_reason": None,
+            "source_provenance": provenance,
+        }
+    )
+
+    actual_total = home + away
+    if actual_total == total_line:
+        outcome["push"] = True
+    else:
+        total_sel = "over" if float(over_prob) >= float(under_prob) else "under"
+        actual_selection = "over" if actual_total > total_line else "under"
+        outcome["records"].append(
+            {
+                "simulation_run_id": simulation_run_id,
+                "evaluator_version": REPLAY_VERSION,
+                "sport": SPORT,
+                "competition": competition,
+                "season": season,
+                "logical_fixture_key": fixture_key,
+                "kickoff_at": kickoff,
+                "decision_timestamp": kickoff,
+                "fold_id": None,
+                "training_cutoff": training_cutoff,
+                "model_version": model_version,
+                "feature_version": feature_version,
+                "market": "total_points",
+                "selection": total_sel,
+                "line": total_line,
+                "probabilities": {"over": float(over_prob), "under": float(under_prob)},
+                "actual_outcome": {
+                    "won": total_sel == actual_selection,
+                    "total_points": actual_total,
+                    "over_under": actual_selection,
+                },
+                "settlement_status": "SETTLED",
+                "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
+                "exclusion_reason": None,
+                "source_provenance": provenance,
+            }
+        )
+    outcome["status"] = "SETTLED"
+    return outcome
+
+
+def _load_games(
+    league_id: int, seasons: Iterable[Any]
+) -> List[Dict[str, Any]]:
+    games: List[Dict[str, Any]] = []
+    seen = set()
+    for season in seasons:
+        for game in storage.get_historical_basketball_games(league_id, season):
+            if not isinstance(game, dict):
+                continue
+            game_id = game.get("id")
+            if game_id is not None and game_id in seen:
+                continue
+            if game_id is not None:
+                seen.add(game_id)
+            games.append(game)
+    games.sort(key=lambda game: _kickoff(game))
+    return games
+
+
+def replay(
+    league_id: int,
+    seasons: Sequence[Any],
+    *,
+    simulation_run_id: Optional[str] = None,
+    total_line: Optional[float] = None,
+    minimum_matches: Optional[int] = None,
+    dry_run: bool = True,
+    games: Optional[Sequence[Dict[str, Any]]] = None,
+    artifacts: Optional[Sequence[Dict[str, Any]]] = None,
+    include_records: bool = False,
+) -> Dict[str, Any]:
+    """Replay eligible basketball fixtures in chronological order.
+
+    Dry run is the default and never touches the ledger. A write requires
+    ``dry_run=False`` and a non-empty ``simulation_run_id``.
+    """
+    seasons = list(seasons)
+    line = total_line if total_line is not None else basketball_model.TOTAL_LINE
+    if isinstance(line, bool) or not isinstance(line, (int, float)):
+        raise ValueError("total_line must be a finite number")
+    line = float(line)
+    minimum = (
+        int(minimum_matches)
+        if minimum_matches is not None
+        else int(getattr(config, "MIN_HISTORICAL_SAMPLE", 5))
+    )
+    if not dry_run and not simulation_run_id:
+        raise ValueError("simulation_run_id is required when dry_run is False")
+
+    all_games = list(games) if games is not None else _load_games(league_id, seasons)
+    all_games = [game for game in all_games if isinstance(game, dict)]
+    all_games.sort(key=lambda game: _kickoff(game))
+
+    if artifacts is None:
+        try:
+            registry: Sequence[Dict[str, Any]] = model_training.list_artifacts(SPORT)
+        except Exception:
+            registry = []
+    else:
+        registry = list(artifacts)
+
+    report: Dict[str, Any] = {
+        "implementation": IMPLEMENTATION,
+        "replay_version": REPLAY_VERSION,
+        "sport": SPORT,
+        "model_family": MODEL_FAMILY,
+        "league_id": league_id,
+        "seasons": seasons,
+        "simulation_run_id": simulation_run_id,
+        "dry_run": bool(dry_run),
+        "total_line": line,
+        "minimum_matches": minimum,
+        "fixtures_scanned": len(all_games),
+        "eligible_fixtures": 0,
+        "exclusions": {
+            "insufficient_history": 0,
+            "unresolved_identity": 0,
+            "quarantined_identity": 0,
+            "missing_target": 0,
+            "prediction_unavailable": 0,
+            "unresolved_kickoff": 0,
+        },
+        "artifact_rejections": {},
+        "future_artifact_rejections": 0,
+        "model_source_counts": {"trained_artifact": 0, "builtin_fallback": 0},
+        "moneyline_decisions": 0,
+        "total_points_decisions": 0,
+        "pushes": 0,
+        "expected_ledger_rows": 0,
+        "ledger": None,
+        "errors": [],
+    }
+
+    records: List[Dict[str, Any]] = []
+    for game in all_games:
+        if not historical_match_policy.is_finished_match(game, sport=SPORT):
+            continue
+        league = game.get("league") if isinstance(game.get("league"), dict) else {}
+        competition = str(league.get("id") or league_id)
+        result = _replay_fixture(
+            game,
+            all_games,
+            competition=competition,
+            season=game.get("season") or league.get("season") or (seasons[0] if seasons else None),
+            minimum_matches=minimum,
+            total_line=line,
+            simulation_run_id=simulation_run_id,
+            registry=registry,
+        )
+        for reason, count in (result.get("rejections") or {}).items():
+            report["artifact_rejections"][reason] = (
+                report["artifact_rejections"].get(reason, 0) + int(count)
+            )
+        report["future_artifact_rejections"] += int(
+            (result.get("rejections") or {}).get("future_created_at", 0)
+        ) + int((result.get("rejections") or {}).get("future_training_cutoff", 0))
+        if result["status"] != "SETTLED":
+            key = {
+                "INSUFFICIENT_HISTORY": "insufficient_history",
+                "UNRESOLVED_IDENTITY": "unresolved_identity",
+                "QUARANTINED_IDENTITY": "quarantined_identity",
+                "MISSING_TARGET": "missing_target",
+                "PREDICTION_UNAVAILABLE": "prediction_unavailable",
+                "UNRESOLVED_KICKOFF": "unresolved_kickoff",
+            }.get(result.get("reason"))
+            if key:
+                report["exclusions"][key] += 1
+            if result.get("error"):
+                report["errors"].append(
+                    {"fixture_id": game.get("id"), "error": result["error"]}
+                )
+            continue
+        report["eligible_fixtures"] += 1
+        report["model_source_counts"][result["model_source"]] = (
+            report["model_source_counts"].get(result["model_source"], 0) + 1
+        )
+        if result.get("push"):
+            report["pushes"] += 1
+        for record in result["records"]:
+            records.append(record)
+            if record["market"] == "moneyline":
+                report["moneyline_decisions"] += 1
+            elif record["market"] == "total_points":
+                report["total_points_decisions"] += 1
+
+    report["expected_ledger_rows"] = len(records)
+    if include_records:
+        report["records"] = records
+    if not dry_run:
+        prepared = []
+        for record in records:
+            item = dict(record)
+            item["simulation_run_id"] = simulation_run_id
+            item["evaluator_version"] = REPLAY_VERSION
+            prepared.append(item)
+        report["ledger"] = historical_simulation_ledger.persist_records(prepared)
+    return report
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--league", type=int, required=True)
+    parser.add_argument("--season", type=int, action="append", dest="seasons", required=True)
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--total-line", type=float, default=None)
+    parser.add_argument("--minimum-matches", type=int, default=None)
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="persist to the historical simulation ledger (default: dry run)",
+    )
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(argv)
+    if args.write and not args.run_id:
+        parser.error("--write requires --run-id")
+    report = replay(
+        args.league,
+        args.seasons,
+        simulation_run_id=args.run_id,
+        total_line=args.total_line,
+        minimum_matches=args.minimum_matches,
+        dry_run=not args.write,
+    )
+    text = json.dumps(report, indent=2, default=str)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    print(text)
+    return 0
+
+
+__all__ = [
+    "IMPLEMENTATION",
+    "MODEL_FAMILY",
+    "REPLAY_VERSION",
+    "logical_fixture_key",
+    "resolve_as_of_artifact",
+    "replay",
+    "main",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
