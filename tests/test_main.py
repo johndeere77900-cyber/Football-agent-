@@ -1313,3 +1313,41 @@ def test_prediction_engine_receives_average_based_production_features(
     assert features["home_defence"] < 20
     assert features["away_attack"] < 20
     assert features["away_defence"] < 20
+
+
+def test_predict_fixture_bounds_historical_simulation_ledger(
+    monkeypatch,
+    football_fixture,
+):
+    import main
+    import historical_simulation_ledger
+
+    patch_prediction_dependencies(monkeypatch)
+
+    monkeypatch.setattr(
+        main.time_utils,
+        "format_utc_iso",
+        lambda _dt: "2026-01-01T00:00:00+00:00",
+    )
+
+    calls = {}
+
+    def fake_get_records(*args, **kwargs):
+        calls["args"] = args
+        calls["kwargs"] = dict(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        historical_simulation_ledger,
+        "get_records",
+        fake_get_records,
+    )
+
+    result = main.predict_fixture(football_fixture, 1.35)
+
+    assert result["insufficient_data"] is False
+    assert calls["kwargs"].get("sport") == "football"
+    assert (
+        calls["kwargs"].get("before")
+        == "2026-01-01T00:00:00+00:00"
+    )

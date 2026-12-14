@@ -92,7 +92,7 @@ def _prob(probabilities: Dict[str, float], label: str) -> float:
     return float(value) if value is not None else 0.0
 
 
-def score_records(records: Sequence[Dict[str, Any]], side: str) -> Dict[str, Any]:
+def score_records(records: Sequence[Dict[str, Any]], side: str, labels: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """Score one model's predictions. ``side`` is ``candidate`` or ``incumbent``.
 
     A record whose ``side`` probabilities are missing is an abstention: it is
@@ -110,7 +110,10 @@ def score_records(records: Sequence[Dict[str, Any]], side: str) -> Dict[str, Any
             "log_loss": None,
             "brier": None,
         }
-    labels = FOOTBALL_LABELS if len(next(iter(usable))[side]) == 3 else BASKETBALL_LABELS
+    if labels is None:
+        labels = FOOTBALL_LABELS if len(next(iter(usable))[side]) == 3 else BASKETBALL_LABELS
+    else:
+        labels = tuple(labels)
     correct = 0
     log_loss = 0.0
     brier = 0.0
@@ -600,6 +603,11 @@ def _basketball_block(
     for entry in selected:
         game = entry["game"]
         kickoff = str(entry["kickoff"])
+        home_score = _basketball_side_score(game, "home")
+        away_score = _basketball_side_score(game, "away")
+        actual_total = None
+        if home_score is not None and away_score is not None:
+            actual_total = home_score + away_score
         record: Dict[str, Any] = {
             "kickoff": kickoff,
             "competition": str(league_id),
@@ -612,8 +620,20 @@ def _basketball_block(
                 + "|".join(sorted((entry["home_key"], entry["away_key"])))
             ),
             "outcome": _basketball_outcome(game),
+            "actual_total": actual_total,
+            "training_cutoff": boundary,
+            "model_version": getattr(config, "MODEL_VERSION", None),
+            "feature_version": getattr(config, "FEATURE_VERSION", None),
+            "source_provenance": {
+                "model_family": "candidate_training",
+                "implementation": "candidate_comparison",
+                "model_version": getattr(config, "MODEL_VERSION", None),
+                "feature_version": getattr(config, "FEATURE_VERSION", None),
+            },
             "candidate": None,
             "incumbent": None,
+            "candidate_total": None,
+            "incumbent_total": None,
         }
         prediction = mt.predict_basketball(params, entry["home_key"], entry["away_key"])
         if record["outcome"] and prediction is not None:
@@ -621,6 +641,14 @@ def _basketball_block(
                 {"home_win": prediction["home_win"], "away_win": prediction["away_win"]},
                 BASKETBALL_LABELS,
             )
+            expected_total = prediction.get("expected_total_points")
+            if expected_total is not None:
+                over_prob = basketball_model._over_probability(
+                    expected_total, basketball_model.TOTAL_LINE
+                )
+                record["candidate_total"] = _normalise_probs(
+                    {"over": over_prob, "under": 1.0 - over_prob}, ("over", "under")
+                )
         # The incumbent's raw moneyline is the production arithmetic on the same
         # point-in-time averages: mean of own scoring and opponent conceding plus
         # the configured home advantage, passed through the engine's own sigmoid.
@@ -635,6 +663,11 @@ def _basketball_block(
             p_home = basketball_model._win_probability(expected_home - expected_away)
             record["incumbent"] = _normalise_probs(
                 {"home_win": p_home, "away_win": 1.0 - p_home}, BASKETBALL_LABELS
+            )
+            total_expected = expected_home + expected_away
+            over_prob = basketball_model._over_probability(total_expected, basketball_model.TOTAL_LINE)
+            record["incumbent_total"] = _normalise_probs(
+                {"over": over_prob, "under": 1.0 - over_prob}, ("over", "under")
             )
             if len(parity_deltas) < 25:
                 try:

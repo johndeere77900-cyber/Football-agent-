@@ -34,6 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import config
 import fixture_identity
 import historical_target_policy
+import model_activation
 import poisson_model
 import storage
 
@@ -273,10 +274,11 @@ def target_fingerprint(
     """Deterministic fingerprint of the rows and scores one target fit uses.
 
     Only model-eligible rows with an explicit score for ``target`` are hashed,
-    together with the target name and the target-policy, model-eligibility and
-    identity policy versions. A regulation-score change therefore moves only
-    the regulation fingerprint, and a full-match-score change only the
-    full-match one. An unresolved identity contributes nothing.
+    together with each fixture's normalised competition identity, the target
+    name and the target-policy, model-eligibility and identity policy versions.
+    A regulation-score change therefore moves only the regulation fingerprint,
+    and a full-match-score change only the full-match one. An unresolved
+    identity contributes nothing.
     """
     if sport == FOOTBALL and target not in historical_target_policy.FIT_TARGETS:
         raise TrainingError(f"unsupported football fitting target: {target}")
@@ -299,6 +301,10 @@ def target_fingerprint(
                 row.get("kickoff"),
                 row.get("home"),
                 row.get("away"),
+                # Normalised competition identity: a fixture's league/competition
+                # is part of what the model was fitted on, so it must move the
+                # fingerprint when it changes.
+                fixture_identity.competition_of(row),
                 int(scores[0]),
                 int(scores[1]),
             ]
@@ -957,17 +963,21 @@ def predict_basketball(params: Dict[str, Any], home: str, away: str) -> Optional
     defence = params.get("defence") or {}
     if home not in offence or away not in offence or home not in defence or away not in defence:
         return None
-    margin = _basketball_margin(
-        offence,
-        defence,
-        params["league_average_points"],
-        params["home_edge"],
-        home,
-        away,
-    )
+    league_avg = float(params["league_average_points"])
+    home_edge = float(params["home_edge"])
+    expected_home = league_avg * offence[home] * defence[away] + home_edge / 2.0
+    expected_away = league_avg * offence[away] * defence[home] - home_edge / 2.0
+    margin = expected_home - expected_away
     std = max(float(params.get("margin_std_dev") or 12.0), 1e-6)
     home_win = 0.5 * (1.0 + math.erf(margin / (std * math.sqrt(2))))
-    return {"home_win": home_win, "away_win": 1.0 - home_win, "expected_margin": margin}
+    return {
+        "home_win": home_win,
+        "away_win": 1.0 - home_win,
+        "expected_margin": margin,
+        "expected_home_points": expected_home,
+        "expected_away_points": expected_away,
+        "expected_total_points": expected_home + expected_away,
+    }
 
 
 def predict(params: Dict[str, Any], sport: str, home: str, away: str) -> Optional[Dict[str, float]]:
@@ -1267,6 +1277,36 @@ def active_artifact(sport: str) -> Optional[Dict[str, Any]]:
     return _row_to_artifact(row)
 
 
+def list_artifacts(sport: str) -> List[Dict[str, Any]]:
+    """Every stored artefact row for a sport, newest creation first.
+
+    Point-in-time replay needs the whole registry, not only the active row: a
+    retired artefact that already existed at a past decision time is still the
+    model that was in production then. The caller verifies each row.
+    """
+    ensure_schema()
+    conn, db_type = _connect()
+    try:
+        with contextlib.closing(conn.cursor()) as cur:
+            placeholder = "%s" if db_type == "postgres" else "?"
+            cur.execute(
+                f"SELECT version, sport, status, created_at, training_cutoff,"
+                f" dataset_fingerprint, params_json, metrics_json, parent_version,"
+                f" feature_version, notes FROM {TABLE}"
+                f" WHERE sport = {placeholder}"
+                " ORDER BY created_at DESC, version DESC",
+                (sport,),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    return [
+        artifact
+        for artifact in (_row_to_artifact(row) for row in rows)
+        if artifact is not None
+    ]
+
+
 def _set_status(version: str, status: str) -> None:
     ensure_schema()
     conn, db_type = _connect()
@@ -1297,6 +1337,13 @@ def promote(version: str) -> Dict[str, Any]:
                 f"football model (found {provenance!r}); retrain it before promotion."
             )
     incumbent = active_artifact(candidate["sport"])
+    # The instant the incumbent stops being production and the candidate starts.
+    # It is recorded as an activation interval, never inferred later from status.
+    promoted_at = _now()
+    ensure_schema()
+    # On PostgreSQL a missing activation table fails here, before any status
+    # change, so a promotion never claims history it cannot durably write.
+    model_activation.ensure_schema()
     conn, db_type = _connect()
     try:
         with contextlib.closing(conn.cursor()) as cur:
@@ -1310,13 +1357,80 @@ def promote(version: str) -> Dict[str, Any]:
                 f"UPDATE {TABLE} SET status = 'active' WHERE version = {placeholder}",
                 (version,),
             )
+            deactivation = None
+            if incumbent is not None:
+                # Closed first so a re-promotion of the same version closes its
+                # previous interval instead of the one opened below.
+                open_interval = model_activation.open_interval(
+                    cur, db_type, incumbent["version"], candidate["sport"]
+                )
+                deactivation = model_activation.record_deactivation(
+                    incumbent["version"],
+                    candidate["sport"],
+                    deactivated_at=promoted_at,
+                    reason=f"superseded by {version}",
+                    connection=(conn, db_type),
+                )
+                if not deactivation.get("persisted"):
+                    raise TrainingError(
+                        "incumbent deactivation was not persisted; promotion aborted"
+                    )
+                if deactivation["closed"]:
+                    if open_interval is None or not model_activation.interval_is_closed(
+                        cur, db_type, open_interval["activation_id"], promoted_at
+                    ):
+                        raise TrainingError(
+                            "incumbent deactivation was not verified; promotion aborted"
+                        )
+                elif open_interval is not None or model_activation.has_history(
+                    cur, db_type, incumbent["version"], candidate["sport"]
+                ):
+                    # An open interval or older history exists but nothing was
+                    # closed: the registry and its history disagree.
+                    raise TrainingError(
+                        "incumbent had activation history that could not be closed; "
+                        "promotion aborted"
+                    )
+            activation = model_activation.record_activation(
+                version,
+                candidate["sport"],
+                activated_at=promoted_at,
+                reason="promote",
+                connection=(conn, db_type),
+            )
+            if not model_activation.activation_is_persisted(
+                cur, db_type, activation["activation_id"]
+            ):
+                raise TrainingError(
+                    "activation history was not persisted; promotion aborted"
+                )
+            cur.execute(
+                f"SELECT COUNT(*) FROM {TABLE} WHERE sport = {placeholder}"
+                " AND status = 'active'",
+                (candidate["sport"],),
+            )
+            active_count = int(cur.fetchone()[0])
+            if active_count != 1:
+                raise TrainingError(
+                    f"promotion would leave {active_count} active "
+                    f"{candidate['sport']} models"
+                )
         conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
     return {
         "promoted": version,
         "previous_active": incumbent["version"] if incumbent else None,
         "sport": candidate["sport"],
+        "promoted_at": promoted_at,
+        "activation": activation,
+        "previous_deactivation": deactivation,
     }
 
 
@@ -1335,12 +1449,15 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
             f"active {sport} model changed: expected {expected_active_version}, found {current['version']}."
         )
     ensure_schema()
+    model_activation.ensure_schema()
     conn, db_type = _connect()
     try:
         with contextlib.closing(conn.cursor()) as cur:
             placeholder = "%s" if db_type == "postgres" else "?"
             cur.execute(
-                f"SELECT version, created_at FROM {TABLE} WHERE sport = {placeholder}"
+                f"SELECT version, sport, status, created_at, training_cutoff,"
+                f" dataset_fingerprint, params_json, metrics_json, parent_version,"
+                f" feature_version, notes FROM {TABLE} WHERE sport = {placeholder}"
                 f" AND status = 'retired' AND version <> {placeholder}"
                 " ORDER BY created_at DESC LIMIT 1",
                 (sport, current["version"]),
@@ -1348,7 +1465,26 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
             row = cur.fetchone()
             if row is None:
                 raise TrainingError(f"no retired {sport} model available to restore.")
-            restored = row[0]
+            candidate = _row_to_artifact(row)
+            if candidate is None:
+                raise TrainingError(f"no retired {sport} model available to restore.")
+            # Fail closed: a football artifact must prove the same verified
+            # regulation-target provenance required by promote() before it can be
+            # restored. Legacy, missing, unsupported or otherwise unverified rows
+            # abort rollback before any status changes.
+            if sport == FOOTBALL:
+                verification = candidate.get("verification") or artifact_verification(candidate)
+                provenance = football_target_provenance(candidate.get("params") or {})
+                if not verification.get("verified") or provenance != FOOTBALL_LIVE_TARGET:
+                    raise TrainingError(
+                        f"version {candidate['version']} is not a verified "
+                        f"{FOOTBALL_LIVE_TARGET}-trained football model "
+                        f"(found {provenance!r}); retrain it before rollback."
+                    )
+            # The restored version is the exact artifact that was verified above,
+            # not a separately reloaded or different row.
+            restored = candidate["version"]
+            restored_at = _now()
             cur.execute(
                 f"UPDATE {TABLE} SET status = 'retired' WHERE version = {placeholder}",
                 (current["version"],),
@@ -1357,7 +1493,68 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
                 f"UPDATE {TABLE} SET status = 'active' WHERE version = {placeholder}",
                 (restored,),
             )
+            # A rollback is a genuine activation change, so it is added to the
+            # same append-only history instead of rewriting the previous
+            # promotion. Both writes share this transaction: a failure leaves
+            # the status exactly as it was.
+            open_interval = model_activation.open_interval(
+                cur, db_type, current["version"], sport
+            )
+            deactivation = model_activation.record_deactivation(
+                current["version"],
+                sport,
+                deactivated_at=restored_at,
+                reason=f"rollback to {restored}: {reason}",
+                connection=(conn, db_type),
+            )
+            if not deactivation.get("persisted"):
+                raise TrainingError(
+                    "incumbent deactivation was not persisted; rollback aborted"
+                )
+            if deactivation["closed"]:
+                if open_interval is None or not model_activation.interval_is_closed(
+                    cur, db_type, open_interval["activation_id"], restored_at
+                ):
+                    raise TrainingError(
+                        "incumbent deactivation was not verified; rollback aborted"
+                    )
+            elif open_interval is not None or model_activation.has_history(
+                cur, db_type, current["version"], sport
+            ):
+                raise TrainingError(
+                    "incumbent had activation history that could not be closed; "
+                    "rollback aborted"
+                )
+            activation = model_activation.record_activation(
+                restored,
+                sport,
+                activated_at=restored_at,
+                reason=f"rollback: {reason}",
+                connection=(conn, db_type),
+            )
+            if not model_activation.activation_is_persisted(
+                cur, db_type, activation["activation_id"]
+            ):
+                raise TrainingError(
+                    "restored activation history was not persisted; rollback aborted"
+                )
+            cur.execute(
+                f"SELECT COUNT(*) FROM {TABLE} WHERE sport = {placeholder}"
+                " AND status = 'active'",
+                (sport,),
+            )
+            active_count = int(cur.fetchone()[0])
+            if active_count != 1:
+                raise TrainingError(
+                    f"rollback would leave {active_count} active {sport} models"
+                )
         conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
     return {
@@ -1365,6 +1562,9 @@ def rollback(sport: str, reason: str, expected_active_version: Optional[str] = N
         "rolled_back_from": current["version"],
         "restored": restored,
         "reason": reason,
+        "restored_at": restored_at,
+        "activation": activation,
+        "previous_deactivation": deactivation,
     }
 
 

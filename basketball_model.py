@@ -26,6 +26,12 @@ MARGIN_STD_DEV = 12.0
 TOTAL_STD_DEV = 15.0
 TOTAL_LINE = 224.5
 
+# ``predict_game`` normally resolves the currently active artefact itself. A
+# historical replay must instead state the as-of artefact explicitly, including
+# the deliberate choice of the built-in fallback (``None``). This sentinel keeps
+# the live behaviour unchanged for every existing caller.
+_AUTO_ARTIFACT = object()
+
 # In-play model. The pre-match scoring expectations are conditioned on the
 # observed score and the time actually left, so a LIVE prediction is a genuine
 # recalculation from the current game state rather than a relabelled pre-match
@@ -591,9 +597,23 @@ def predict_game(
     odds_timestamp: Optional[str] = None,
     data_cutoff_timestamp: Optional[str] = None,
     prediction_timestamp: Optional[str] = None,
+    model_artifact: Any = _AUTO_ARTIFACT,
+    total_line: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Authoritative basketball prediction path through Phase 3 pipeline.
+
+    ``model_artifact`` is optional and exists for point-in-time historical
+    replay. Left at its sentinel, the live behaviour is unchanged: the active
+    artefact is loaded and used when it covers both teams. Given an explicit
+    artefact, only that artefact is considered. Given ``None``, the built-in
+    feature model is used on purpose and no registry lookup happens.
+
+    ``total_line`` is optional and exists so a replay can predict and settle on
+    the exact same line. Left as ``None`` the live default ``TOTAL_LINE`` is
+    used unchanged. An explicit line is validated and used for the over/under
+    probability, the returned market and the recorded model inputs; it never
+    falls back to the constant.
     """
     if not isinstance(game, dict):
         raise ValueError("game must be a dictionary.")
@@ -624,6 +644,16 @@ def predict_game(
         raise ValueError("Invalid league ID.")
     if isinstance(season, bool) or not isinstance(season, int) or season <= 0:
         raise ValueError("Invalid season.")
+
+    # One line for the whole prediction: probability, returned market and the
+    # recorded inputs must all point at the same number. An explicit line is
+    # never replaced by the global constant.
+    if total_line is None:
+        line = TOTAL_LINE
+    else:
+        if not _valid_number(total_line) or float(total_line) <= 0:
+            raise ValueError("total_line must be a positive finite number.")
+        line = float(total_line)
 
     _home_source = "provider"
     _away_source = "provider"
@@ -676,6 +706,7 @@ def predict_game(
         "away_scoring": {"for": away_for, "against": away_against},
         "prediction_timestamp": prediction_timestamp,
         "data_cutoff_timestamp": data_cutoff_timestamp or game.get("date"),
+        "total_line": line,
         "model_version": getattr(config, "MODEL_VERSION", None),
         "feature_version": getattr(config, "FEATURE_VERSION", None),
         "calibration_version": getattr(config, "CALIBRATION_VERSION", None),
@@ -697,19 +728,27 @@ def predict_game(
     # when it cannot score both teams the caller keeps that path unchanged.
     trained_artifact = None
     trained_points = None
-    try:
-        import active_model
+    explicit_artifact = model_artifact is not _AUTO_ARTIFACT
+    if explicit_artifact:
+        trained_artifact = model_artifact
+    else:
+        try:
+            import active_model
 
-        trained_artifact = active_model.load_active("basketball")
-        if trained_artifact is not None:
+            trained_artifact = active_model.load_active("basketball")
+        except Exception:
+            trained_artifact = None
+    if trained_artifact is not None:
+        try:
+            import active_model
+
             trained_points = active_model.basketball_points(
                 trained_artifact,
                 [home_id, home_team.get("name")],
                 [away_id, away_team.get("name")],
             )
-    except Exception:
-        trained_artifact = None
-        trained_points = None
+        except Exception:
+            trained_points = None
 
     margin_std = None
     if trained_points is not None:
@@ -729,6 +768,15 @@ def predict_game(
     else:
         expected_home = (home_for + away_against) / 2.0 + float(home_advantage)
         expected_away = (home_against + away_for) / 2.0
+        if explicit_artifact:
+            _model_inputs_payload["model_source"] = "builtin_fallback"
+            if trained_artifact is not None:
+                _model_inputs_payload["model_artifact_version"] = trained_artifact.get(
+                    "version"
+                )
+                _model_inputs_payload["model_artifact_training_cutoff"] = (
+                    trained_artifact.get("training_cutoff")
+                )
 
     if not _valid_number(expected_home) or not _valid_number(expected_away) or expected_home < 0 or expected_away < 0:
         return _insufficient_prediction(game, "Unable to construct valid expected points.")
@@ -739,7 +787,7 @@ def predict_game(
     p_away = _validate_probability(1.0 - p_home)
 
     total_expected = expected_home + expected_away
-    over_prob = _over_probability(total_expected, TOTAL_LINE)
+    over_prob = _over_probability(total_expected, line)
     under_prob = _validate_probability(1.0 - over_prob)
 
     raw_markets = {
@@ -752,7 +800,7 @@ def predict_game(
             "away_win": p_away,
         },
         "total_points": {
-            "line": TOTAL_LINE,
+            "line": line,
             "expected_total": round(total_expected, 1),
             "over": over_prob,
             "under": under_prob,
@@ -880,7 +928,7 @@ def predict_game(
     if calibrated_markets:
         calibrated_markets["expected_points"] = raw_markets["expected_points"]
         if "total_points" in calibrated_markets and isinstance(calibrated_markets["total_points"], dict):
-            calibrated_markets["total_points"]["line"] = TOTAL_LINE
+            calibrated_markets["total_points"]["line"] = line
             calibrated_markets["total_points"]["expected_total"] = round(total_expected, 1)
 
     # 4. MARKET ANALYSIS

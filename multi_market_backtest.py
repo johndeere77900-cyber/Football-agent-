@@ -72,6 +72,7 @@ import random
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import historical_match_policy
+import historical_simulation_ledger
 import market_grading
 import market_intelligence as mi
 import model_training as mt
@@ -946,6 +947,7 @@ def walk_forward_markets(
                             "decision_timestamp": row["kickoff"],
                             "fold_id": fold_id,
                             "training_cutoff": boundary,
+                            "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
                             "model_version": model_version,
                             "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
                             "market": "fixture",
@@ -987,6 +989,7 @@ def walk_forward_markets(
                             "decision_timestamp": row["kickoff"],
                             "fold_id": fold_id,
                             "training_cutoff": boundary,
+                            "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
                             "model_version": model_version,
                             "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
                             "market": "fixture",
@@ -1035,6 +1038,7 @@ def walk_forward_markets(
                             "decision_timestamp": row["kickoff"],
                             "fold_id": fold_id,
                             "training_cutoff": boundary,
+                            "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
                             "model_version": model_version,
                             "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
                             "market": market,
@@ -1061,6 +1065,7 @@ def walk_forward_markets(
                             "decision_timestamp": row["kickoff"],
                             "fold_id": fold_id,
                             "training_cutoff": boundary,
+                            "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
                             "model_version": model_version,
                             "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
                             "market": "fixture",
@@ -1114,6 +1119,7 @@ def walk_forward_markets(
                         "decision_timestamp": fixture.get("kickoff"),
                         "fold_id": fold_id,
                         "training_cutoff": boundary,
+                            "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
                         "model_version": model_version,
                         "feature_version": getattr(mt.config, "FEATURE_VERSION", None),
                         "market": "selector",
