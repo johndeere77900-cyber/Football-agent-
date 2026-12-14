@@ -106,10 +106,12 @@ def football_targets(
         notes.append("CONTRADICTORY_FULL_MATCH_SCORE")
         full = None
 
-    if status in ("AET", "PEN"):
+    if status in ("AET", "PEN", "FT-PENS"):
         # The row status is authoritative. A raw payload without
         # score.fulltime cannot supply a regulation score by falling back to
-        # its full-match goals.
+        # its full-match goals. ESPN's "FT-Pens" status is intentionally
+        # treated the same way: its final score is not a verifiable
+        # regulation-time score unless a score.fulltime breakdown exists.
         regulation = raw_regulation
         if regulation is None:
             notes.append("REGULATION_SCORE_UNAVAILABLE")
@@ -257,7 +259,7 @@ def fitting_scores(
         return home, away
     # No explicit target record: a row that did not need extra time has one
     # score, but an AET/PEN row must supply its regulation score explicitly.
-    if _football_status(row) in ("AET", "PEN"):
+    if _football_status(row) in ("AET", "PEN", "FT-PENS"):
         return None
     return _pair((row.get("home_score"), row.get("away_score")))
 

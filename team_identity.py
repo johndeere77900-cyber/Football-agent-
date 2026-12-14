@@ -83,6 +83,16 @@ def safe_stripped_team_name(name: str) -> str:
 
 INVALID_IDENTITY_PROVIDERS = {"mixed", "reconciled", "unknown"}
 
+
+def _is_espn_provider(provider: str) -> bool:
+    """True when the provider is an ESPN source.
+
+    ESPN is an enrichment/acquisition source, not a trusted historical identity
+    bootstrap source. It may reuse already verified identities and aliases, but
+    it must never mint new canonical team identities.
+    """
+    return "espn" in str(provider or "").strip().lower()
+
 # A discovery pass resolves both participants of every fixture, and the same
 # club appears in several fixtures and on several days. Rebuilding the alias map
 # and re-querying the database for a name that was already resolved is pure
@@ -342,7 +352,7 @@ def _resolve_canonical_team_id(
 
     if not norm_name or norm_name == p_team_id_str:
         # If raw_name was empty or numeric equal to provider_team_id and no stored mapping exists, check if auto_register requested
-        if auto_register and p_team_id_str:
+        if auto_register and p_team_id_str and not _is_espn_provider(provider):
             canonical_id = f"{sport}_team_{league_id}_{p_team_id_str}" if league_id else f"{sport}_team_{p_team_id_str}"
             storage.save_team_identity(
                 sport=sport,
@@ -663,6 +673,11 @@ def bootstrap_historical_team_identity(
                 league_id=league_id,
                 synthetic=synthetic,
             )
+
+    # ESPN must never mint a new canonical team identity. If no existing
+    # identity, alias or same-league mapping resolved above, fail closed.
+    if _is_espn_provider(provider):
+        return None
 
     slug = sanitize_canonical_slug(raw_str)
     if not slug or slug == "unknown":

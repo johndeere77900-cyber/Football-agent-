@@ -185,7 +185,8 @@ def main(argv=None):
             "home_goals": home_goals,
             "away_goals": away_goals,
             "raw_json": json.dumps({"event_id": event["event_id"], "competition": name,
-                                    "season_slug": event["season_slug"]}),
+                                    "season_slug": event["season_slug"],
+                                    "raw": event}),
             "source": SOURCE,
             "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         })
