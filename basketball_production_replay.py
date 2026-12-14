@@ -14,11 +14,18 @@ Point-in-time rules
   are preserved.
 * The model artefact is resolved as of the decision timestamp. An artefact is
   used only when it genuinely existed then: its ``created_at`` and its
-  ``training_cutoff`` must both be at or before the decision instant, it must
-  be a verified basketball artefact, it must have been promoted (``active`` or
-  ``retired``), and a recorded activation interval must prove it was active at
-  the decision instant. A candidate artefact is refused, and a retired row is
-  used only inside the interval when it was really active.
+  ``training_cutoff`` must both be readable and at or before the decision
+  instant, it must be a verified basketball artefact, it must have been
+  promoted (``active`` or ``retired``), and a recorded activation interval must
+  prove it was active at the decision instant. A candidate artefact is refused,
+  and a retired row is used only inside the interval when it was really active.
+* A readable timestamp later than the decision is proof of absence and may
+  exclude an artefact. A missing or unreadable timestamp is *not*: it cannot
+  establish that the artefact was absent from production, so such a row blocks
+  resolution unless its activation history proves it was not the model then.
+  Both current writers (``model_training.save_artifact`` and the reviewed
+  migrations) store both timestamps NOT NULL, so this branch only reacts to a
+  legacy or damaged row, and it still refuses to guess.
 * The built-in production model is used only when the registry is genuinely
   empty, and the provenance records that fallback explicitly. When artefacts
   exist but activation history is missing, ambiguous, unreadable or does not
@@ -65,7 +72,7 @@ import time_utils
 SPORT = "basketball"
 MODEL_FAMILY = "production"
 IMPLEMENTATION = "basketball_production_replay"
-REPLAY_VERSION = "basketball-production-replay-v4"
+REPLAY_VERSION = "basketball-production-replay-v5"
 
 _PROMOTED_STATUSES = ("active", "retired")
 
@@ -124,6 +131,47 @@ def _validated_rows(rows: Any, what: str) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             raise ArtifactRegistryError(f"{what} returned a malformed row")
     return items
+
+
+# Rejections that say the point-in-time eligibility of a promoted artefact is
+# simply unknown. They are never proof that the artefact was absent.
+_UNESTABLISHED_TIMELINE_REASONS = (
+    "missing_created_at",
+    "malformed_created_at",
+    "missing_training_cutoff",
+    "malformed_training_cutoff",
+)
+
+
+def _timeline_evidence(
+    artifact: Dict[str, Any], decision: Any
+) -> Tuple[str, bool]:
+    """Whether the artefact provably existed and was trained by the decision.
+
+    Returns ``("ok", False)`` when both instants are readable and at or before
+    the decision, a reason with ``True`` when a readable instant proves the
+    artefact cannot have been in production then, and a reason with ``False``
+    when an instant is missing or unreadable. The last case is *not* evidence of
+    absence: the row might have been promoted before, so it is reported
+    separately and never used to exclude an artefact on its own.
+    """
+    created_raw = artifact.get("created_at")
+    trained_raw = artifact.get("training_cutoff")
+    created = _parse(created_raw)
+    if created is None:
+        present = created_raw is not None and str(created_raw).strip() != ""
+        return ("malformed_created_at" if present else "missing_created_at"), False
+    if not created <= decision:
+        return "future_created_at", True
+    trained = _parse(trained_raw)
+    if trained is None:
+        present = trained_raw is not None and str(trained_raw).strip() != ""
+        return (
+            "malformed_training_cutoff" if present else "missing_training_cutoff"
+        ), False
+    if not trained <= decision:
+        return "future_training_cutoff", True
+    return "ok", False
 
 
 def _activation_evidence(
@@ -270,24 +318,6 @@ def resolve_as_of_artifact(
         if str(artifact.get("status") or "").lower() not in _PROMOTED_STATUSES:
             rejections["not_promoted"] = rejections.get("not_promoted", 0) + 1
             continue
-        created = _parse(artifact.get("created_at"))
-        if created is None:
-            rejections["missing_created_at"] = rejections.get("missing_created_at", 0) + 1
-            continue
-        if not created <= decision:
-            rejections["future_created_at"] = rejections.get("future_created_at", 0) + 1
-            continue
-        trained = _parse(artifact.get("training_cutoff"))
-        if trained is None:
-            rejections["missing_training_cutoff"] = (
-                rejections.get("missing_training_cutoff", 0) + 1
-            )
-            continue
-        if not trained <= decision:
-            rejections["future_training_cutoff"] = (
-                rejections.get("future_training_cutoff", 0) + 1
-            )
-            continue
         verification = artifact.get("verification") or model_training.artifact_verification(
             artifact
         )
@@ -296,9 +326,16 @@ def resolve_as_of_artifact(
                 rejections.get("unverified_integrity", 0) + 1
             )
             continue
+        # Timing and activation are evaluated together: a readable future
+        # timestamp excludes an artefact, but a missing one must not, and a
+        # recorded interval is what says whether it was deployed at all.
+        timeline_reason, timeline_excluded = _timeline_evidence(artifact, decision)
         interval, reason, conclusive = _activation_evidence(
             artifact, activations, decision
         )
+        if timeline_excluded:
+            rejections[timeline_reason] = rejections.get(timeline_reason, 0) + 1
+            continue
         if interval is None:
             rejections[reason] = rejections.get(reason, 0) + 1
             if not conclusive:
@@ -307,6 +344,15 @@ def resolve_as_of_artifact(
                 # can then be called the unique production model.
                 unresolved.append(str(version))
             continue
+        if timeline_reason != "ok":
+            # The history proves it was in production then, but the registry
+            # cannot prove when it was created or trained. Its point-in-time
+            # eligibility is unestablished, so it is not usable and it also
+            # blocks any other artefact from being called the unique model.
+            rejections[timeline_reason] = rejections.get(timeline_reason, 0) + 1
+            unresolved.append(str(version))
+            continue
+        created = _parse(artifact.get("created_at"))
         eligible.append((created, artifact, interval))
 
     result["rejections"] = rejections
@@ -333,7 +379,7 @@ def resolve_as_of_artifact(
             "ambiguous_activation_history",
             "insufficient_activation_history",
             "not_active_at_decision",
-        )
+        ) + _UNESTABLISHED_TIMELINE_REASONS
         result["model_source"] = "unresolved"
         result["resolution_status"] = "activation_unresolved"
         result["resolution_reason"] = (

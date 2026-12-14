@@ -804,6 +804,168 @@ def test_mixed_activation_evidence_replay_is_incomplete_and_cannot_be_written():
         )
 
 
+# ------------------------------------------------ unreadable artifact timeline
+
+
+def _without(artifact, field):
+    item = dict(artifact)
+    item.pop(field, None)
+    return item
+
+
+def _deployed_then_still_open(artifact):
+    """History that proves the artefact was deployed at the decision instant."""
+    return [_activation(artifact, activated_at="2024-12-05T00:00:00+00:00", deactivated_at=None)]
+
+
+def test_competing_artifact_with_missing_created_at_blocks_resolution():
+    established = _established_artifact()
+    unknown = _without(
+        _artifact(
+            "v-legacy",
+            "2024-12-03T00:00:00+00:00",
+            "2024-11-20T00:00:00+00:00",
+            deactivated_at=None,
+        ),
+        "created_at",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, unknown],
+        activations=[_activation(established)] + _deployed_then_still_open(unknown),
+    )
+    # A missing creation time does not prove the row was absent at the decision
+    # instant, and a recorded interval says it was deployed. Its eligibility is
+    # unknown, so no other artefact may be called the unique production model.
+    assert result["artifact"] is None
+    assert result["model_source"] == "unresolved"
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["resolution_reason"] == "ACTIVATION_HISTORY_UNESTABLISHED"
+    assert result["rejections"]["missing_created_at"] == 1
+    assert result["unresolved_artifact_versions"] == ["v-legacy"]
+
+
+def test_competing_artifact_with_missing_training_cutoff_blocks_resolution():
+    established = _established_artifact()
+    unknown = _without(
+        _artifact(
+            "v-legacy-cutoff",
+            "2024-12-03T00:00:00+00:00",
+            "2024-11-20T00:00:00+00:00",
+            deactivated_at=None,
+        ),
+        "training_cutoff",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, unknown],
+        activations=[_activation(established)] + _deployed_then_still_open(unknown),
+    )
+    assert result["artifact"] is None
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["rejections"]["missing_training_cutoff"] == 1
+    assert result["unresolved_artifact_versions"] == ["v-legacy-cutoff"]
+
+
+def test_competing_artifact_with_malformed_timestamp_blocks_resolution():
+    established = _established_artifact()
+    malformed = _artifact(
+        "v-corrupt",
+        "not-a-timestamp",
+        "2024-11-20T00:00:00+00:00",
+        deactivated_at=None,
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, malformed],
+        activations=[_activation(established)] + _deployed_then_still_open(malformed),
+    )
+    assert result["artifact"] is None
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["rejections"]["malformed_created_at"] == 1
+    assert result["unresolved_artifact_versions"] == ["v-corrupt"]
+
+
+def test_competing_artifact_trained_after_the_decision_does_not_block_resolution():
+    established = _established_artifact()
+    future = _artifact(
+        "v-future-fit",
+        "2024-12-03T00:00:00+00:00",
+        "2025-01-20T00:00:00+00:00",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, future],
+        activations=[_activation(established)],
+    )
+    assert result["resolution_status"] == "resolved"
+    assert result["artifact"]["version"] == "v-established"
+    assert result["rejections"]["future_training_cutoff"] == 1
+
+
+def test_missing_timestamp_does_not_outrank_proven_inactivity():
+    established = _established_artifact()
+    # Promoted only after the decision, so its own history proves it was not the
+    # production model then. The missing creation time is then irrelevant.
+    later = _without(
+        _artifact(
+            "v-later",
+            "2024-12-03T00:00:00+00:00",
+            "2024-11-20T00:00:00+00:00",
+            activated_at="2025-01-14T00:00:00+00:00",
+        ),
+        "created_at",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, later],
+        activations=[_activation(established), _activation(later)],
+    )
+    assert result["resolution_status"] == "resolved"
+    assert result["artifact"]["version"] == "v-established"
+    assert result["rejections"]["not_active_at_decision"] == 1
+    assert result["unresolved_artifact_versions"] == []
+
+
+def test_unreadable_timeline_replay_is_incomplete_and_cannot_be_written():
+    established = _established_artifact()
+    unknown = _without(
+        _artifact(
+            "v-legacy",
+            "2024-12-03T00:00:00+00:00",
+            "2024-11-20T00:00:00+00:00",
+            deactivated_at=None,
+        ),
+        "created_at",
+    )
+    activations = [_activation(established)] + _deployed_then_still_open(unknown)
+    report = replay_mod.replay(
+        LEAGUE,
+        [SEASON],
+        games=_history() + [_target()],
+        artifacts=[established, unknown],
+        activations=activations,
+        include_records=True,
+    )
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["activation_history"]["status"] == "insufficient"
+    assert report["artifact_rejections"]["missing_created_at"] >= 1
+    assert report["model_source_counts"] == {"trained_artifact": 0, "builtin_fallback": 0}
+    assert report["expected_ledger_rows"] == 0
+    assert report.get("records") == []
+
+    with pytest.raises(replay_mod.ArtifactRegistryError):
+        replay_mod.replay(
+            LEAGUE,
+            [SEASON],
+            games=_history() + [_target()],
+            artifacts=[established, unknown],
+            activations=activations,
+            simulation_run_id="unreadable-timeline-run",
+            dry_run=False,
+        )
+
+
 # --------------------------------------------------- registry failure handling
 
 
