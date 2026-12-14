@@ -142,6 +142,18 @@ def _final_goals(fixture: Dict[str, Any]) -> Optional[Tuple[int, int]]:
         return None
 
 
+def _valid_prob(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    if math.isnan(number) or math.isinf(number):
+        return False
+    return 0.0 <= number <= 1.0
+
+
 def _provenance(
     *,
     resolution: Dict[str, Any],
@@ -243,11 +255,11 @@ def _replay_fixture(
         outcome["reason"] = "INSUFFICIENT_HISTORY"
         return outcome
 
-    points = _final_goals(fixture)
-    if points is None:
+    regulation_goals = historical_match_policy.get_regulation_goals(fixture)
+    total_goals_score = historical_match_policy.get_totals_and_btts_goals(fixture)
+    if regulation_goals is None and total_goals_score is None:
         outcome["reason"] = "MISSING_TARGET"
         return outcome
-    home_goals, away_goals = points
 
     resolution = resolve_as_of_artifact(
         kickoff_norm, sport=SPORT, artifacts=registry, activations=activations
@@ -289,25 +301,31 @@ def _replay_fixture(
             [away_id, away_name],
             league_id=league_id,
         )
-        if features is not None:
-            try:
-                prediction = prediction_engine.predict_from_features(
-                    features,
-                    elo_probabilities=None,
-                    elo_weight=None,
-                    calibrator=None,
-                    data_cutoff_timestamp=kickoff_norm,
-                    prediction_timestamp=kickoff_norm,
-                    fixture_id=fixture.get("fixture", {}).get("id"),
-                    league_id=league_id,
-                    season=season_val,
-                )
-            except Exception as exc:
-                outcome["reason"] = "PREDICTION_UNAVAILABLE"
-                outcome["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-                return outcome
-
-    if prediction is None:
+        if features is None:
+            outcome["reason"] = "PREDICTION_UNAVAILABLE"
+            outcome["error"] = "trained artifact feature extraction returned None"
+            return outcome
+        try:
+            prediction = prediction_engine.predict_from_features(
+                features,
+                elo_probabilities=None,
+                elo_weight=None,
+                calibrator=None,
+                data_cutoff_timestamp=kickoff_norm,
+                prediction_timestamp=kickoff_norm,
+                fixture_id=fixture.get("fixture", {}).get("id"),
+                league_id=league_id,
+                season=season_val,
+            )
+        except Exception as exc:
+            outcome["reason"] = "PREDICTION_UNAVAILABLE"
+            outcome["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            return outcome
+        if not isinstance(prediction, dict):
+            outcome["reason"] = "PREDICTION_UNAVAILABLE"
+            outcome["error"] = "trained artifact prediction returned no contract"
+            return outcome
+    else:
         # Fall back to historical feature path (built-in feature model).
         hist = backtest._historical_prediction_for_fixture(
             list(fixtures),
@@ -319,6 +337,8 @@ def _replay_fixture(
         if hist and isinstance(hist.get("prediction"), dict):
             prediction = hist["prediction"]
             model_source = "builtin_fallback"
+        else:
+            prediction = None
 
     if not isinstance(prediction, dict):
         outcome["reason"] = "PREDICTION_UNAVAILABLE"
@@ -342,31 +362,21 @@ def _replay_fixture(
         return outcome
 
     over_under = markets.get("over_under") or {}
-    # Resolve over/under for the configured total line.
-    # Football uses half lines in poisson_model; build key for nearest.
-    # We support the exact line if present, else None.
+    # Only probabilities explicitly for the requested total line may be used.
     line_key = str(total_line).replace(".", "_")
     over_key = f"over_{line_key}"
     under_key = f"under_{line_key}"
     over_prob = over_under.get(over_key)
     under_prob = over_under.get(under_key)
-    # If exact key missing, try common 2.5 fallback keys.
+    # If either is missing, the total-goals market is not settleable from this
+    # prediction; do not substitute another line's probabilities.
     if over_prob is None or under_prob is None:
-        # attempt 2_5
-        over_prob = over_under.get("over_2_5")
-        under_prob = over_under.get("under_2_5")
-    if over_prob is None or under_prob is None:
-        # cannot settle total
         over_prob = None
         under_prob = None
-
-    if over_prob is not None and under_prob is not None:
-        if any(
-            isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= float(v) <= 1.0
-            for v in (over_prob, under_prob)
-        ):
-            outcome["reason"] = "PREDICTION_UNAVAILABLE"
-            return outcome
+    elif not _valid_prob(over_prob) or not _valid_prob(under_prob):
+        # Invalid probability for the requested line: skip the total market.
+        over_prob = None
+        under_prob = None
 
     model_inputs = prediction.get("model_inputs") or {}
     resolved_model_source = model_inputs.get("model_source") or model_source
@@ -399,56 +409,62 @@ def _replay_fixture(
         resolved_model_source == "builtin_fallback"
     )
 
-    # match_result record
-    selection = max(
-        ("home", float(home_prob)), ("draw", float(draw_prob)), ("away", float(away_prob)),
-        key=lambda x: x[1],
-    )[0]
-    actual_outcome = "home" if home_goals > away_goals else ("away" if away_goals > home_goals else "draw")
-    won = selection == actual_outcome
-    outcome["records"].append(
-        {
-            "simulation_run_id": simulation_run_id,
-            "evaluator_version": REPLAY_VERSION,
-            "sport": SPORT,
-            "competition": competition,
-            "season": season,
-            "logical_fixture_key": fixture_key,
-            "kickoff_at": kickoff_norm,
-            "decision_timestamp": kickoff_norm,
-            "fold_id": None,
-            "training_cutoff": training_cutoff,
-            "model_version": model_version,
-            "feature_version": feature_version,
-            "market": "match_result",
-            "selection": selection,
-            "line": None,
-            "probabilities": {
-                "home": float(home_prob),
-                "draw": float(draw_prob),
-                "away": float(away_prob),
-            },
-            "actual_outcome": {
-                "won": won,
-                "outcome": actual_outcome,
-                "home_goals": home_goals,
-                "away_goals": away_goals,
-            },
-            "settlement_status": "SETTLED",
-            "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
-            "exclusion_reason": None,
-            "source_provenance": provenance,
-        }
-    )
+    # match_result record (uses 90-minute regulation score)
+    reg = regulation_goals
+    if reg is not None:
+        reg_home, reg_away = reg
+        selection = max(
+            ("home", float(home_prob)), ("draw", float(draw_prob)), ("away", float(away_prob)),
+            key=lambda x: x[1],
+        )[0]
+        actual_outcome = "home" if reg_home > reg_away else ("away" if reg_away > reg_home else "draw")
+        won = selection == actual_outcome
+        outcome["records"].append(
+            {
+                "simulation_run_id": simulation_run_id,
+                "evaluator_version": REPLAY_VERSION,
+                "sport": SPORT,
+                "competition": competition,
+                "season": season,
+                "logical_fixture_key": fixture_key,
+                "kickoff_at": kickoff_norm,
+                "decision_timestamp": kickoff_norm,
+                "fold_id": None,
+                "training_cutoff": training_cutoff,
+                "model_version": model_version,
+                "feature_version": feature_version,
+                "market": "match_result",
+                "selection": selection,
+                "line": None,
+                "probabilities": {
+                    "home": float(home_prob),
+                    "draw": float(draw_prob),
+                    "away": float(away_prob),
+                },
+                "actual_outcome": {
+                    "won": won,
+                    "outcome": actual_outcome,
+                    "home_goals": reg_home,
+                    "away_goals": reg_away,
+                },
+                "settlement_status": "SETTLED",
+                "settlement_policy_version": historical_simulation_ledger.SETTLEMENT_POLICY_VERSION,
+                "exclusion_reason": None,
+                "source_provenance": provenance,
+            }
+        )
 
-    outcome["status"] = "SETTLED"
-
-    # total goals record
-    if over_prob is not None and under_prob is not None:
-        actual_total = home_goals + away_goals
+    # total goals record (uses full-match goals, excluding penalty shootout kicks)
+    total = total_goals_score
+    if total is not None:
+        total_home, total_away = total
+        actual_total = total_home + total_away
         if actual_total == total_line:
             outcome["push"] = True
-        else:
+    if total is not None and over_prob is not None and under_prob is not None:
+        total_home, total_away = total
+        actual_total = total_home + total_away
+        if actual_total != total_line:
             total_sel = "over" if float(over_prob) >= float(under_prob) else "under"
             actual_selection = "over" if actual_total > total_line else "under"
             outcome["records"].append(
@@ -483,6 +499,12 @@ def _replay_fixture(
                     "source_provenance": provenance,
                 }
             )
+
+    if outcome["records"]:
+        outcome["status"] = "SETTLED"
+    else:
+        outcome["reason"] = "NO_SETTLABLE_MARKETS"
+        outcome["status"] = "EXCLUDED"
 
     return outcome
 
@@ -583,6 +605,7 @@ def replay(
             "artifact_resolution_unavailable": 0,
             "artifact_activation_unresolved": 0,
             "total_line_mismatch": 0,
+            "no_settleable_markets": 0,
         },
         "evidence_status": "COMPLETE",
         "artifact_registry": {"status": "ok", "error": None},
@@ -672,6 +695,7 @@ def replay(
                 "ARTIFACT_RESOLUTION_UNAVAILABLE": "artifact_resolution_unavailable",
                 "ARTIFACT_ACTIVATION_UNRESOLVED": "artifact_activation_unresolved",
                 "TOTAL_LINE_MISMATCH": "total_line_mismatch",
+                "NO_SETTLABLE_MARKETS": "no_settleable_markets",
             }.get(result.get("reason"))
             if key:
                 report["exclusions"][key] += 1

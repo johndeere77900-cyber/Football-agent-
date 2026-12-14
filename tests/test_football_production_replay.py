@@ -77,8 +77,8 @@ def _artifact(
         "params": {
             "kind": "football_poisson_strengths",
             "training_target": "regulation",
-            "target_policy_version": "tpv",
-            "model_eligibility_policy_version": "mev",
+            "target_policy_version": "historical-targets-v1",
+            "model_eligibility_policy_version": "model-eligibility-v1",
             "training_rows": 10,
             "league_home_goals": 1.5,
             "league_away_goals": 1.2,
@@ -118,7 +118,7 @@ def _base_report(**kwargs):
         activations=activations,
         minimum_matches=0,
         total_line=kwargs.pop("total_line", 2.5),
-        include_records=True,
+        include_records=kwargs.pop("include_records", True),
         **kwargs,
     )
 
@@ -321,3 +321,234 @@ def test_activation_unavailable_reported(monkeypatch):
     report = _base_report(dry_run=True)
     assert report["evidence_status"] == "INCOMPLETE"
     assert report["activation_history"]["status"] == "unavailable"
+
+
+# --------------------------------------------------------------- score semantics
+
+def _scored_fixture(fixture_id, kickoff, home, away, home_goals, away_goals, *, status="FT", score=None, goals=None):
+    fx = _fixture(fixture_id, kickoff, home, away, home_goals, away_goals, status=status)
+    if score is not None:
+        fx["score"] = score
+    if goals is not None:
+        fx["goals"] = goals
+    return fx
+
+
+def test_aet_regulation_and_final_differ():
+    fx = _scored_fixture(
+        2001, TARGET_KICKOFF, 1, 2, 2, 1, status="AET",
+        score={"fulltime": {"home": 1, "away": 1}},
+        goals={"home": 2, "away": 1},
+    )
+    report = _base_report(fixtures=_history() + [fx], dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(fx, str(LEAGUE))
+    mr = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    tot = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert len(mr) == 1
+    assert mr[0]["actual_outcome"]["outcome"] == "draw"
+    assert mr[0]["actual_outcome"]["home_goals"] == 1
+    assert mr[0]["actual_outcome"]["away_goals"] == 1
+    assert len(tot) == 1
+    assert tot[0]["actual_outcome"]["total_goals"] == 3
+
+
+def test_pen_penalty_scores_do_not_affect():
+    fx = _scored_fixture(
+        2001, TARGET_KICKOFF, 1, 2, 1, 1, status="PEN",
+        score={"fulltime": {"home": 1, "away": 1}, "penalty": {"home": 4, "away": 3}},
+        goals={"home": 1, "away": 1},
+    )
+    report = _base_report(fixtures=_history() + [fx], dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(fx, str(LEAGUE))
+    mr = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    tot = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert len(mr) == 1
+    assert mr[0]["actual_outcome"]["outcome"] == "draw"
+    assert mr[0]["actual_outcome"]["home_goals"] == 1
+    assert len(tot) == 1
+    assert tot[0]["actual_outcome"]["total_goals"] == 2
+
+
+def test_missing_regulation_score_skips_match_result_only():
+    fx = _scored_fixture(
+        2001, TARGET_KICKOFF, 1, 2, 2, 1, status="AET",
+        score={"fulltime": {"home": None, "away": None}},
+        goals={"home": 2, "away": 1},
+    )
+    # force invalid regulation via None goals in fulltime
+    fx["score"] = {"fulltime": {"home": None, "away": None}}
+    report = _base_report(fixtures=_history() + [fx], dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(fx, str(LEAGUE))
+    mr = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    tot = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert mr == []
+    assert len(tot) == 1
+
+
+def test_invalid_total_score_skips_total_only():
+    fx = _scored_fixture(
+        2001, TARGET_KICKOFF, 1, 2, 2, 1, status="FT",
+        score={"fulltime": {"home": 2, "away": 1}},
+        goals={"home": None, "away": 1},
+    )
+    art = _artifact("v-art3", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    act = _activation(art)
+    report = _base_report(fixtures=_history() + [fx], artifacts=[art], activations=[act], dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(fx, str(LEAGUE))
+    mr = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"]
+    tot = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert len(mr) == 1
+    assert tot == []
+
+
+# --------------------------------------------------------------- trained artifact fail-closed
+
+def test_trained_artifact_features_none_fails_closed(monkeypatch):
+    art = _artifact("v-art", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    act = _activation(art)
+    monkeypatch.setattr("active_model.football_features", lambda *a, **k: None)
+    report = _base_report(artifacts=[art], activations=[act], dry_run=True, include_records=True)
+    assert report["eligible_fixtures"] == 0
+    assert report["exclusions"]["prediction_unavailable"] >= 1
+
+
+def test_trained_artifact_prediction_failure_fails_closed(monkeypatch):
+    art = _artifact("v-art2", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    act = _activation(art)
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("prediction_engine.predict_from_features", boom)
+    report = _base_report(artifacts=[art], activations=[act], dry_run=True, include_records=True)
+    assert report["eligible_fixtures"] == 0
+    assert report["exclusions"]["prediction_unavailable"] >= 1
+
+
+def test_empty_registry_complete_evidence_permits_fallback():
+    report = _base_report(artifacts=[], activations=[], dry_run=True, include_records=True)
+    assert report["model_source_counts"].get("builtin_fallback", 0) >= 1
+
+
+def test_registry_lookup_failure_no_fallback(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("model_training.list_artifacts", boom)
+    report = _base_report(dry_run=True, include_records=True)
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["model_source_counts"].get("builtin_fallback", 0) == 0
+
+
+def test_activation_lookup_failure_no_fallback(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("model_activation.list_activations", boom)
+    report = _base_report(dry_run=True, include_records=True)
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["model_source_counts"].get("builtin_fallback", 0) == 0
+
+
+# --------------------------------------------------------------- total line attribution
+
+def test_requested_1_5_with_only_2_5_available_skips_total(monkeypatch):
+    import backtest
+
+    original = backtest._historical_prediction_for_fixture
+
+    def fake_hist(fixtures, fixture, *a, **k):
+        base = original(fixtures, fixture, *a, **k)
+        if base and isinstance(base.get("prediction"), dict):
+            pred = base["prediction"]
+            markets = pred.get("markets") or {}
+            markets["over_under"] = {"over_2_5": 0.45, "under_2_5": 0.55}
+            pred["markets"] = markets
+            base["prediction"] = pred
+        return base
+
+    monkeypatch.setattr("backtest._historical_prediction_for_fixture", fake_hist)
+    report = _base_report(total_line=1.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+
+
+def test_requested_3_5_with_only_2_5_available_skips_total(monkeypatch):
+    import backtest
+
+    original = backtest._historical_prediction_for_fixture
+
+    def fake_hist(fixtures, fixture, *a, **k):
+        base = original(fixtures, fixture, *a, **k)
+        if base and isinstance(base.get("prediction"), dict):
+            pred = base["prediction"]
+            markets = pred.get("markets") or {}
+            markets["over_under"] = {"over_2_5": 0.45, "under_2_5": 0.55}
+            pred["markets"] = markets
+            base["prediction"] = pred
+        return base
+
+    monkeypatch.setattr("backtest._historical_prediction_for_fixture", fake_hist)
+    report = _base_report(total_line=3.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+
+
+def test_exact_requested_line_available():
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert len(totals) == 1
+    assert totals[0]["line"] == 2.5
+
+
+def test_invalid_total_probabilities_skip_total(monkeypatch):
+    import backtest
+
+    original = backtest._historical_prediction_for_fixture
+
+    def fake_hist(fixtures, fixture, *a, **k):
+        base = original(fixtures, fixture, *a, **k)
+        if base and isinstance(base.get("prediction"), dict):
+            pred = base["prediction"]
+            markets = pred.get("markets") or {}
+            ou = dict(markets.get("over_under") or {})
+            ou["over_2_5"] = float("nan")
+            ou["under_2_5"] = 0.5
+            markets["over_under"] = ou
+            pred["markets"] = markets
+            base["prediction"] = pred
+        return base
+
+    monkeypatch.setattr("backtest._historical_prediction_for_fixture", fake_hist)
+    report = _base_report(total_line=2.5, dry_run=True, include_records=True)
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    totals = [r for r in report["records"] if r["logical_fixture_key"] == key and r["market"] == "total_goals"]
+    assert totals == []
+
+
+# --------------------------------------------------------------- leakage
+
+def test_same_kickoff_and_future_do_not_change_target_prediction():
+    base = _history() + [_target()]
+    polluted = _history() + [
+        _fixture(3001, TARGET_KICKOFF, 1, 3, 9, 0),
+        _fixture(3002, "2025-01-13T01:00:00+00:00", 1, 4, 9, 0),
+        _target(),
+    ]
+
+    clean_report = replay_mod.replay(
+        LEAGUE, [SEASON], fixtures=base, artifacts=[], activations=[],
+        minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
+    )
+    polluted_report = replay_mod.replay(
+        LEAGUE, [SEASON], fixtures=polluted, artifacts=[], activations=[],
+        minimum_matches=0, total_line=2.5, include_records=True, dry_run=True,
+    )
+    key = replay_mod.logical_fixture_key(_target(), str(LEAGUE))
+    clean_mr = [r for r in clean_report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"][0]
+    poll_mr = [r for r in polluted_report["records"] if r["logical_fixture_key"] == key and r["market"] == "match_result"][0]
+    assert clean_mr["probabilities"] == poll_mr["probabilities"]
+    assert clean_mr["model_source"] if "model_source" in clean_mr else True
