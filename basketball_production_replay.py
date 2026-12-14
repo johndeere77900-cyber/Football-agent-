@@ -26,6 +26,11 @@ Point-in-time rules
   INCOMPLETE, is excluded with a specific reason, and never enters the ledger.
   A registry or activation-history read failure is also incomplete evidence and
   is never called a built-in fallback.
+* A single artefact is not enough: no artefact is selected while another
+  artefact that could plausibly have been deployed at the decision instant has
+  unestablished activation history. Only artefacts that are conclusively ruled
+  out (candidate-only, created later, failed integrity) may compete without
+  evidence.
 
 Settlement
 ----------
@@ -60,7 +65,7 @@ import time_utils
 SPORT = "basketball"
 MODEL_FAMILY = "production"
 IMPLEMENTATION = "basketball_production_replay"
-REPLAY_VERSION = "basketball-production-replay-v3"
+REPLAY_VERSION = "basketball-production-replay-v4"
 
 _PROMOTED_STATUSES = ("active", "retired")
 
@@ -121,45 +126,63 @@ def _validated_rows(rows: Any, what: str) -> List[Dict[str, Any]]:
     return items
 
 
-def _covering_interval(
+def _activation_evidence(
     artifact: Dict[str, Any],
     activations: Sequence[Dict[str, Any]],
     decision: Any,
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """The one recorded activation interval that covers ``decision``.
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
+    """The recorded activation history for one artefact.
 
-    Returns ``(interval, None)`` when exactly one interval covers the decision,
-    or ``(None, reason)`` when the history is missing, does not cover the
-    decision, or is ambiguous. Nothing is inferred from the current status.
+    Returns ``(interval, None, True)`` when exactly one interval covers the
+    decision. Otherwise returns ``(None, reason, conclusive)`` where
+    ``conclusive`` says whether the history *proves* the artefact was not
+    deployed at the decision instant. A missing, malformed, ambiguous or
+    incomplete history is not conclusive, so it can never be ruled out. Nothing
+    is inferred from the current status or from the creation time.
     """
     version = str(artifact.get("version") or "")
     sport = str(artifact.get("sport") or "").lower()
+    rows = [
+        item
+        for item in activations
+        if str(item.get("version") or "") == version
+        and str(item.get("sport") or "").lower() == sport
+    ]
+    if not rows:
+        return None, "missing_activation_history", False
     parsed: List[Tuple[Any, Any, Dict[str, Any]]] = []
-    for item in activations:
-        if str(item.get("version") or "") != version:
-            continue
-        if str(item.get("sport") or "").lower() != sport:
-            continue
+    malformed = False
+    for item in rows:
         start = _parse(item.get("activated_at"))
         if start is None:
+            malformed = True
             continue
         raw_end = item.get("deactivated_at")
         end = _parse(raw_end) if raw_end else None
         if raw_end and end is None:
+            malformed = True
             continue
         parsed.append((start, end, item))
-    if not parsed:
-        return None, "missing_activation_history"
+    if malformed:
+        # An unreadable interval might have covered the decision.
+        return None, "malformed_activation_history", False
     covering = [
         (start, end, item)
         for start, end, item in parsed
         if start <= decision and (end is None or decision < end)
     ]
-    if not covering:
-        return None, "not_active_at_decision"
     if len(covering) > 1:
-        return None, "ambiguous_activation_history"
-    return covering[0][2], None
+        return None, "ambiguous_activation_history", False
+    if covering:
+        return covering[0][2], None, True
+    if str(artifact.get("status") or "").lower() == "active" and not any(
+        end is None for _, end, _ in parsed
+    ):
+        # A currently active artefact must have an open interval. If it does
+        # not, the gap since its last close is unrecorded, so its status alone
+        # cannot prove it was not deployed then.
+        return None, "insufficient_activation_history", False
+    return None, "not_active_at_decision", True
 
 
 def resolve_as_of_artifact(
@@ -190,6 +213,7 @@ def resolve_as_of_artifact(
         "activation_interval": None,
         "resolution_reason": None,
         "rejections": {},
+        "unresolved_artifact_versions": [],
         "registry_error": None,
         "activation_error": None,
     }
@@ -233,6 +257,7 @@ def resolve_as_of_artifact(
             return unavailable(str(exc))
 
     eligible: List[Tuple[Any, Dict[str, Any], Dict[str, Any]]] = []
+    unresolved: List[str] = []
     rejections: Dict[str, int] = {}
     for artifact in artifacts:
         version = artifact.get("version")
@@ -271,13 +296,26 @@ def resolve_as_of_artifact(
                 rejections.get("unverified_integrity", 0) + 1
             )
             continue
-        interval, reason = _covering_interval(artifact, activations, decision)
+        interval, reason, conclusive = _activation_evidence(
+            artifact, activations, decision
+        )
         if interval is None:
             rejections[reason] = rejections.get(reason, 0) + 1
+            if not conclusive:
+                # This artefact could have been deployed at the decision, but
+                # its history cannot establish or exclude it. No other artefact
+                # can then be called the unique production model.
+                unresolved.append(str(version))
             continue
         eligible.append((created, artifact, interval))
 
     result["rejections"] = rejections
+    if unresolved:
+        result["model_source"] = "unresolved"
+        result["resolution_status"] = "activation_unresolved"
+        result["resolution_reason"] = "ACTIVATION_HISTORY_UNESTABLISHED"
+        result["unresolved_artifact_versions"] = sorted(unresolved)
+        return result
     if not eligible:
         if not artifacts:
             # A genuinely empty registry is the only case where the documented
@@ -291,8 +329,10 @@ def resolve_as_of_artifact(
         # production evidence.
         activation_reasons = (
             "missing_activation_history",
-            "not_active_at_decision",
+            "malformed_activation_history",
             "ambiguous_activation_history",
+            "insufficient_activation_history",
+            "not_active_at_decision",
         )
         result["model_source"] = "unresolved"
         result["resolution_status"] = "activation_unresolved"

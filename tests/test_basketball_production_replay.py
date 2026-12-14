@@ -669,6 +669,141 @@ def test_unresolved_activation_fixture_cannot_be_written_to_the_ledger():
         )
 
 
+def _established_artifact():
+    return _artifact(
+        "v-established",
+        "2024-12-01T00:00:00+00:00",
+        "2024-11-15T00:00:00+00:00",
+        activated_at="2024-12-02T00:00:00+00:00",
+    )
+
+
+def test_competing_artifact_with_missing_history_blocks_resolution():
+    established = _established_artifact()
+    unknown = _artifact(
+        "v-unknown", "2024-12-03T00:00:00+00:00", "2024-11-20T00:00:00+00:00"
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, unknown],
+        activations=[_activation(established)],
+    )
+    # A valid interval on one artefact cannot prove it was the *only* model in
+    # production while a competing artefact has no recorded history at all.
+    assert result["artifact"] is None
+    assert result["model_source"] == "unresolved"
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["resolution_reason"] == "ACTIVATION_HISTORY_UNESTABLISHED"
+    assert result["rejections"]["missing_activation_history"] == 1
+    assert result["unresolved_artifact_versions"] == ["v-unknown"]
+
+
+def test_competing_artifact_with_ambiguous_history_blocks_resolution():
+    established = _established_artifact()
+    ambiguous = _artifact(
+        "v-ambiguous", "2024-12-03T00:00:00+00:00", "2024-11-20T00:00:00+00:00"
+    )
+    activations = [
+        _activation(established),
+        _activation(ambiguous, activated_at="2024-12-04T00:00:00+00:00"),
+        _activation(ambiguous, activated_at="2024-12-20T00:00:00+00:00"),
+    ]
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF, artifacts=[established, ambiguous], activations=activations
+    )
+    assert result["artifact"] is None
+    assert result["resolution_status"] == "activation_unresolved"
+    assert result["resolution_reason"] == "ACTIVATION_HISTORY_UNESTABLISHED"
+    assert result["rejections"]["ambiguous_activation_history"] == 1
+    assert result["unresolved_artifact_versions"] == ["v-ambiguous"]
+
+
+def test_active_artifact_without_an_open_interval_blocks_resolution():
+    established = _established_artifact()
+    # Currently active, but the interval that made it active now is unrecorded.
+    gap = _artifact(
+        "v-gap",
+        "2024-12-03T00:00:00+00:00",
+        "2024-11-20T00:00:00+00:00",
+        status="active",
+        activated_at="2024-12-04T00:00:00+00:00",
+        deactivated_at="2024-12-20T00:00:00+00:00",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, gap],
+        activations=[_activation(established), _activation(gap)],
+    )
+    assert result["artifact"] is None
+    assert result["rejections"]["insufficient_activation_history"] == 1
+    assert result["unresolved_artifact_versions"] == ["v-gap"]
+
+
+def test_artifact_created_after_the_decision_does_not_block_resolution():
+    established = _established_artifact()
+    future = _artifact(
+        "v-future", "2025-02-01T00:00:00+00:00", "2025-01-20T00:00:00+00:00"
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, future],
+        activations=[_activation(established)],
+    )
+    assert result["resolution_status"] == "resolved"
+    assert result["artifact"]["version"] == "v-established"
+    assert result["rejections"]["future_created_at"] == 1
+
+
+def test_candidate_only_artifact_does_not_block_resolution():
+    established = _established_artifact()
+    candidate = _artifact(
+        "v-candidate",
+        "2024-12-03T00:00:00+00:00",
+        "2024-11-20T00:00:00+00:00",
+        status="candidate",
+    )
+    result = replay_mod.resolve_as_of_artifact(
+        TARGET_KICKOFF,
+        artifacts=[established, candidate],
+        activations=[_activation(established)],
+    )
+    assert result["resolution_status"] == "resolved"
+    assert result["artifact"]["version"] == "v-established"
+    assert result["rejections"]["not_promoted"] == 1
+
+
+def test_mixed_activation_evidence_replay_is_incomplete_and_cannot_be_written():
+    established = _established_artifact()
+    unknown = _artifact(
+        "v-unknown", "2024-12-03T00:00:00+00:00", "2024-11-20T00:00:00+00:00"
+    )
+    report = replay_mod.replay(
+        LEAGUE,
+        [SEASON],
+        games=_history() + [_target()],
+        artifacts=[established, unknown],
+        activations=[_activation(established)],
+        include_records=True,
+    )
+    assert report["evidence_status"] == "INCOMPLETE"
+    assert report["activation_history"]["status"] == "insufficient"
+    assert report["exclusions"]["artifact_activation_unresolved"] >= 1
+    assert report["model_source_counts"] == {"trained_artifact": 0, "builtin_fallback": 0}
+    assert report["expected_ledger_rows"] == 0
+    assert report.get("records") == []
+
+    with pytest.raises(replay_mod.ArtifactRegistryError):
+        replay_mod.replay(
+            LEAGUE,
+            [SEASON],
+            games=_history() + [_target()],
+            artifacts=[established, unknown],
+            activations=[_activation(established)],
+            simulation_run_id="mixed-activation-run",
+            dry_run=False,
+        )
+
+
 # --------------------------------------------------- registry failure handling
 
 

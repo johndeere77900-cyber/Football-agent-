@@ -434,6 +434,183 @@ def test_postgres_promotion_without_activation_migration_fails_closed(
     assert mt.active_artifact("basketball") is None
 
 
+def _apply_activation_migration(dsn):
+    """Apply the reviewed activation migration to the disposable PostgreSQL."""
+    from pathlib import Path
+
+    import psycopg
+
+    path = (
+        Path(__file__).resolve().parent.parent
+        / "migrations"
+        / "model_artifact_activations_postgres.sql"
+    )
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute(path.read_text(encoding="utf-8"))
+
+
+def _postgres_state(dsn, sport="football"):
+    """Read the committed statuses and activation rows from PostgreSQL."""
+    import psycopg
+
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT version, status FROM model_artifacts WHERE sport = %s",
+                (sport,),
+            )
+            statuses = dict(cur.fetchall())
+            cur.execute(
+                "SELECT version, activated_at, deactivated_at"
+                " FROM model_artifact_activations WHERE sport = %s"
+                " ORDER BY activated_at, version",
+                (sport,),
+            )
+            history = cur.fetchall()
+    return statuses, history
+
+
+def _intervals(history, version):
+    return [row for row in history if row[0] == version]
+
+
+def test_postgres_promotion_writes_status_and_activation_history(
+    disposable_postgres,
+):
+    _apply_activation_migration(disposable_postgres)
+    first, second = _two_promoted_candidates()
+    first_start = _intervals(_postgres_state(disposable_postgres)[1], first["version"])[0][1]
+
+    promoted = mt.promote(second["version"])
+
+    statuses, history = _postgres_state(disposable_postgres)
+    assert statuses[first["version"]] == "retired"
+    assert statuses[second["version"]] == "active"
+    # The old interval keeps its start and closes at promotion time; the new
+    # activation opens at the same instant. Registry and history agree.
+    assert _intervals(history, first["version"]) == [
+        (first["version"], first_start, promoted["promoted_at"])
+    ]
+    assert _intervals(history, second["version"]) == [
+        (second["version"], promoted["promoted_at"], None)
+    ]
+    assert mt.active_artifact("football")["version"] == second["version"]
+
+
+def test_postgres_promotion_activation_failure_rolls_back(
+    disposable_postgres, monkeypatch
+):
+    _apply_activation_migration(disposable_postgres)
+    first, second = _two_promoted_candidates()
+    before = _postgres_state(disposable_postgres)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("activation store offline")
+
+    monkeypatch.setattr(model_activation, "_insert_activation", broken)
+    with pytest.raises(RuntimeError, match="activation store offline"):
+        mt.promote(second["version"])
+
+    after = _postgres_state(disposable_postgres)
+    assert after == before
+    assert after[0][first["version"]] == "active"
+    assert after[0][second["version"]] == "candidate"
+    assert _intervals(after[1], first["version"])[0][2] is None
+    assert _intervals(after[1], second["version"]) == []
+
+
+def test_postgres_promotion_deactivation_failure_rolls_back(
+    disposable_postgres, monkeypatch
+):
+    _apply_activation_migration(disposable_postgres)
+    first, second = _two_promoted_candidates()
+    before = _postgres_state(disposable_postgres)
+
+    monkeypatch.setattr(model_activation, "_close_open_interval", lambda *a, **k: 0)
+    with pytest.raises(mt.TrainingError, match="could not be closed"):
+        mt.promote(second["version"])
+
+    after = _postgres_state(disposable_postgres)
+    assert after == before
+    assert after[0][first["version"]] == "active"
+    assert after[0][second["version"]] == "candidate"
+    assert _intervals(after[1], first["version"])[0][2] is None
+
+
+def test_postgres_rollback_writes_status_and_activation_history(
+    disposable_postgres,
+):
+    _apply_activation_migration(disposable_postgres)
+    first, second = _two_promoted_candidates()
+    first_start = _intervals(_postgres_state(disposable_postgres)[1], first["version"])[0][1]
+    promoted = mt.promote(second["version"])
+
+    rollback = mt.rollback(
+        "football", "candidate degraded", expected_active_version=second["version"]
+    )
+
+    statuses, history = _postgres_state(disposable_postgres)
+    assert statuses[first["version"]] == "active"
+    assert statuses[second["version"]] == "retired"
+    assert _intervals(history, second["version"]) == [
+        (second["version"], promoted["promoted_at"], rollback["restored_at"])
+    ]
+    # The original activation start is never rewritten; a new interval records
+    # the restoration.
+    assert _intervals(history, first["version"]) == [
+        (first["version"], first_start, promoted["promoted_at"]),
+        (first["version"], rollback["restored_at"], None),
+    ]
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_postgres_rollback_activation_failure_rolls_back(
+    disposable_postgres, monkeypatch
+):
+    _apply_activation_migration(disposable_postgres)
+    first, second = _two_promoted_candidates()
+    mt.promote(second["version"])
+    before = _postgres_state(disposable_postgres)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("activation store offline")
+
+    monkeypatch.setattr(model_activation, "_insert_activation", broken)
+    with pytest.raises(RuntimeError, match="activation store offline"):
+        mt.rollback(
+            "football", "candidate degraded", expected_active_version=second["version"]
+        )
+
+    after = _postgres_state(disposable_postgres)
+    assert after == before
+    assert after[0][second["version"]] == "active"
+    assert after[0][first["version"]] == "retired"
+    assert _intervals(after[1], second["version"])[0][2] is None
+    assert len(_intervals(after[1], first["version"])) == 1
+
+
+def test_postgres_rollback_deactivation_failure_rolls_back(
+    disposable_postgres, monkeypatch
+):
+    _apply_activation_migration(disposable_postgres)
+    first, second = _two_promoted_candidates()
+    mt.promote(second["version"])
+    before = _postgres_state(disposable_postgres)
+
+    monkeypatch.setattr(model_activation, "_close_open_interval", lambda *a, **k: 0)
+    with pytest.raises(mt.TrainingError, match="could not be closed"):
+        mt.rollback(
+            "football", "candidate degraded", expected_active_version=second["version"]
+        )
+
+    after = _postgres_state(disposable_postgres)
+    assert after == before
+    assert after[0][second["version"]] == "active"
+    assert after[0][first["version"]] == "retired"
+    assert _intervals(after[1], second["version"])[0][2] is None
+
+
 def test_artifacts_without_activation_history_are_not_assumed_active():
     # No promotion has happened in this isolated database, so nothing may be
     # reported as having been active.
