@@ -99,6 +99,57 @@ def test_football_artifact_conversion_and_unseen_team_refusal():
     assert active_model.football_features(_artifact(), ["arsenal"], ["united"]) is None
 
 
+def _basketball_artifact(team_matches):
+    return {
+        "version": "basketball-2025-01-01-abc123",
+        "sport": "basketball",
+        "status": "active",
+        "training_cutoff": "2025-01-01T00:00:00+00:00",
+        "dataset_fingerprint": "abc123",
+        "params": {
+            "kind": "basketball_offence_defence",
+            "training_target": "final",
+            "offence": {"celtics": 1.1, "lakers": 0.9},
+            "defence": {"celtics": 0.95, "lakers": 1.05},
+            "league_average_points": 110.0,
+            "home_edge": 2.0,
+            "margin_std_dev": 12.0,
+            "team_matches": team_matches,
+        },
+    }
+
+
+def test_trained_artifacts_require_minimum_team_evidence():
+    import config
+
+    minimum = int(config.MIN_HISTORICAL_SAMPLE)
+    assert minimum >= 5
+
+    thin_football = _artifact()
+    thin_football["params"]["team_matches"] = {"arsenal": minimum - 1, "chelsea": 30}
+    assert active_model.football_features(thin_football, ["arsenal"], ["chelsea"]) is None
+
+    enough_football = _artifact()
+    enough_football["params"]["team_matches"] = {"arsenal": minimum, "chelsea": 30}
+    assert active_model.football_features(enough_football, ["arsenal"], ["chelsea"]) is not None
+
+    # Basketball uses the same threshold, so a one-game estimate is refused.
+    assert (
+        active_model.basketball_points(
+            _basketball_artifact({"celtics": minimum - 1, "lakers": 50}),
+            ["celtics"],
+            ["lakers"],
+        )
+        is None
+    )
+    assert (
+        active_model.basketball_points(
+            _basketball_artifact({"celtics": minimum, "lakers": 50}), ["celtics"], ["lakers"]
+        )
+        is not None
+    )
+
+
 def test_prediction_engine_uses_per_side_base_rates():
     features = {
         "home_attack": 1.2,

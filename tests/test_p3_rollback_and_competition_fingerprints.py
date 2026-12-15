@@ -19,6 +19,18 @@ import model_training as mt
 SPEED = {"min_train_samples": 20, "min_eval_samples": 10, "iterations": 25}
 
 
+@pytest.fixture(autouse=True)
+def fresh_historical_source(monkeypatch):
+    """The promotion freshness gate reads current history; keep it offline."""
+
+    def load(sport, cutoff):
+        if sport == "basketball":
+            return _basketball_rows()
+        return _football_rows()
+
+    monkeypatch.setattr(mt, "load_rows", load)
+
+
 def _football_rows(count: int = 80):
     teams = ["A", "B", "C", "D"]
     rows = []
@@ -29,11 +41,7 @@ def _football_rows(count: int = 80):
                 "source": "synthetic",
                 "league_id": 39,
                 "season": 2025,
-                "kickoff_at": (
-                    f"2025-01-{1 + index % 28:02d}T15:00:00+00:00"
-                    if index < 28
-                    else f"2025-02-{1 + index % 28:02d}T15:00:00+00:00"
-                ),
+                "kickoff_at": f"2025-{1 + index // 28:02d}-{1 + index % 28:02d}T15:00:00+00:00",
                 "status_short": "FT",
                 "home_team": teams[index % 4],
                 "away_team": teams[(index + 1) % 4],
@@ -77,7 +85,7 @@ def _setup_two_verified():
     rows = _football_rows()
     ds1 = mt.build_dataset("football", rows, "2026-01-01")
     first = mt.train_candidate("football", ds1, settings=SPEED, persist=True)
-    mt.promote(first["version"])
+    mt.establish_baseline(first["version"], reason="test baseline")
 
     ds2 = mt.build_dataset("football", rows, "2026-01-02")
     second = mt.train_candidate(
@@ -198,7 +206,7 @@ def test_basketball_rollback_remains_unchanged():
     rows = _basketball_rows()
     ds1 = mt.build_dataset("basketball", rows, "2026-01-01")
     first = mt.train_candidate("basketball", ds1, settings=SPEED, persist=True)
-    mt.promote(first["version"])
+    mt.establish_baseline(first["version"], reason="test baseline")
 
     ds2 = mt.build_dataset("basketball", rows, "2026-01-02")
     second = mt.train_candidate(

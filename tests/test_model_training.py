@@ -1,14 +1,36 @@
 """Underlying-model training: frozen data, out-of-time gating, safe promotion."""
 
+import json
+
 import pytest
 
+import historical_target_policy
 import model_activation
 import model_training as mt
 
 SPEED = {"min_train_samples": 20, "min_eval_samples": 10, "iterations": 25}
 
 
-def _football_rows(days=60):
+@pytest.fixture(autouse=True)
+def fresh_historical_source(monkeypatch, request):
+    """The freshness gate reads current history; keep the suite offline.
+
+    Each test trains from an in-memory corpus, so a rebuild at the candidate's
+    cutoff must see that same corpus. The tests that exercise the real database
+    loader opt out by name and seed the isolated test database themselves.
+    """
+    if "database" in request.node.name:
+        return
+
+    def load(sport, cutoff):
+        if sport == "basketball":
+            return _basketball_rows(games=140)
+        return _football_rows()
+
+    monkeypatch.setattr(mt, "load_rows", load)
+
+
+def _football_rows(days=100):
     """Synthetic league with a real attacking *and* defensive ordering.
 
     Goals are generated from per-team attack and defence factors, so a fit that
@@ -161,6 +183,16 @@ def test_promotion_gate_requires_evidence_and_no_regression():
     small = {"samples": 5, "log_loss": 0.5, "by_competition": {}}
     assert mt.compare_candidate(small, None, SPEED)["decision"] == "insufficient_evidence"
 
+    # A missing incumbent is not a comparison, and an unscored incumbent cannot
+    # prove improvement: neither may authorise promotion.
+    scored = {"samples": 100, "log_loss": 0.5, "by_competition": {}}
+    no_incumbent = mt.compare_candidate(scored, None, SPEED)
+    assert no_incumbent["promote"] is False
+    assert no_incumbent["decision"] == "no_incumbent"
+    unscored = mt.compare_candidate(scored, {"samples": 100, "by_competition": {}}, SPEED)
+    assert unscored["promote"] is False
+    assert unscored["decision"] == "incumbent_unscored"
+
     candidate = {"samples": 100, "log_loss": 0.9, "by_competition": {}}
     incumbent = {"samples": 100, "log_loss": 0.8, "by_competition": {}}
     decision = mt.compare_candidate(candidate, incumbent, SPEED)
@@ -193,7 +225,7 @@ def test_training_promotion_and_rollback_are_versioned_and_reversible():
     assert first["candidate"]["status"] == "candidate"
     assert first["promotion_applied"] is False
 
-    promoted = mt.promote(first["version"])
+    promoted = mt.establish_baseline(first["version"], reason="test baseline")
     assert promoted["promoted"] == first["version"]
     assert mt.active_artifact("football")["version"] == first["version"]
 
@@ -220,7 +252,7 @@ def test_training_promotion_and_rollback_are_versioned_and_reversible():
 def test_promotion_and_rollback_append_activation_history():
     football = mt.build_dataset("football", _football_rows(), "2026-01-01")
     first = mt.train_candidate("football", football, settings=SPEED)
-    promoted_first = mt.promote(first["version"])
+    promoted_first = mt.establish_baseline(first["version"], reason="test baseline")
     first_start = promoted_first["promoted_at"]
     assert first_start is not None
 
@@ -270,7 +302,7 @@ def _two_promoted_candidates():
     first = mt.train_candidate(
         "football", mt.build_dataset("football", _football_rows(), "2026-01-01"), settings=SPEED
     )
-    mt.promote(first["version"])
+    mt.establish_baseline(first["version"], reason="test baseline")
     second = mt.train_candidate(
         "football",
         mt.build_dataset("football", _football_rows(), "2026-01-02"),
@@ -411,26 +443,11 @@ def test_postgres_promotion_without_activation_migration_fails_closed(
     disposable_postgres,
 ):
     """A PostgreSQL promotion cannot claim history its table cannot hold."""
-    artifact = {
-        "version": "basketball-postgres-candidate",
-        "sport": "basketball",
-        "status": "candidate",
-        "training_cutoff": "2025-01-01T00:00:00+00:00",
-        "dataset_fingerprint": "fp-postgres",
-        "params": {
-            "kind": "basketball_offence_defence",
-            "offence": {},
-            "defence": {},
-            "league_average_points": 220.0,
-            "home_edge": 2.0,
-            "margin_std_dev": 12.0,
-        },
-        "metrics": {},
-    }
-    mt.save_artifact(artifact)
+    dataset = mt.build_dataset("basketball", _basketball_rows(games=140), "2026-01-02")
+    baseline = mt.train_candidate("basketball", dataset, settings=SPEED)
     with pytest.raises(model_activation.ActivationHistoryUnavailable):
-        mt.promote(artifact["version"])
-    assert mt.get_artifact(artifact["version"])["status"] == "candidate"
+        mt.establish_baseline(baseline["version"], reason="postgres baseline")
+    assert mt.get_artifact(baseline["version"])["status"] == "candidate"
     assert mt.active_artifact("basketball") is None
 
 
@@ -635,10 +652,15 @@ def test_basketball_run_training_end_to_end():
         "basketball", "2026-01-01", rows=rows, settings=settings, promote_if_better=True
     )
     assert result["status"] == "trained"
-    artifact = mt.active_artifact("basketball")
-    assert artifact is not None
-    assert artifact["params"]["kind"] == "basketball_offence_defence"
-    assert artifact["metrics"]["dataset_rows"] == len(rows)
+    # With no incumbent there is nothing to have beaten, so nothing is promoted.
+    assert result["decision"]["decision"] == "no_incumbent"
+    assert result["decision"]["promote"] is False
+    assert result["promotion_applied"] is False
+    assert mt.active_artifact("basketball") is None
+    candidate = mt.get_artifact(result["version"])
+    assert candidate["status"] == "candidate"
+    assert candidate["params"]["kind"] == "basketball_offence_defence"
+    assert candidate["metrics"]["dataset_rows"] == len(rows)
 
 
 def test_primary_pick_report_is_separate_per_sport_context_and_honest():
@@ -666,3 +688,307 @@ def test_primary_pick_report_is_separate_per_sport_context_and_honest():
     split_report = mt.primary_pick_report(params, "football", tagged, min_samples=5)
     assert set(split_report["by_context"]) == {"PRE_MATCH", "LIVE"}
     assert split_report["by_context"]["LIVE"]["samples"] == 2
+
+
+# ------------------------------------------------- raw-score evidence (A)
+
+_LOADER_SOURCE = "synthetic_loader"
+
+
+def _seed_fixture(fixture_id, kickoff, home, away, home_goals, away_goals, status, raw):
+    """Insert one completed fixture, with its provider payload, into the test DB."""
+    conn, _db_type = mt._connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO historical_fixtures (fixture_id, source, league_id,"
+            " season, kickoff_at, status_short, home_team_id, away_team_id,"
+            " canonical_home_id, canonical_away_id, home_team, away_team,"
+            " home_goals, away_goals, raw_json, fetched_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                fixture_id,
+                _LOADER_SOURCE,
+                39,
+                2025,
+                kickoff,
+                status,
+                None,
+                None,
+                home,
+                away,
+                home,
+                away,
+                home_goals,
+                away_goals,
+                json.dumps(raw),
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_loader_corpus():
+    teams = ["Alpha", "Bravo", "Charlie", "Delta"]
+    for index in range(24):
+        _seed_fixture(
+            index,
+            f"2025-01-{1 + index:02d}T15:00:00+00:00",
+            teams[index % 4],
+            teams[(index + 1) % 4],
+            index % 3,
+            (index + 1) % 2,
+            "FT",
+            {
+                "goals": {"home": index % 3, "away": (index + 1) % 2},
+                "score": {"fulltime": {"home": index % 3, "away": (index + 1) % 2}},
+            },
+        )
+    # An AET fixture: the stored score is the 120-minute result, the payload
+    # keeps the 90-minute score and the shootout separately.
+    _seed_fixture(
+        900,
+        "2025-02-10T15:00:00+00:00",
+        "Alpha",
+        "Bravo",
+        2,
+        1,
+        "AET",
+        {
+            "goals": {"home": 2, "away": 1},
+            "score": {
+                "fulltime": {"home": 1, "away": 1},
+                "penalty": {"home": 4, "away": 3},
+            },
+        },
+    )
+
+
+def test_database_loader_recovers_aet_pen_regulation_target():
+    _seed_loader_corpus()
+    rows = mt.load_rows("football", "2026-01-01")
+    assert len(rows) == 25
+    assert all("raw_json" in row for row in rows)
+
+    mapping = mt.raw_rows_mapping(rows)
+    assert (_LOADER_SOURCE, "900") in mapping
+
+    dataset = mt.build_dataset("football", rows, "2026-01-01", raw_rows=mapping)
+    aet = [row for row in dataset["rows"] if row["status_short"] == "AET"]
+    assert len(aet) == 1
+    # The 90-minute score comes from raw_json.score.fulltime, never from the
+    # stored 120-minute score or the shootout.
+    assert aet[0]["regulation_home_score"] == 1
+    assert aet[0]["regulation_away_score"] == 1
+    assert aet[0]["target_match_result"] == "draw"
+    assert (aet[0]["home_score"], aet[0]["away_score"]) == (2, 1)
+    assert dataset["rejected"]["missing_regulation_target"] == 0
+
+
+def test_run_training_database_path_uses_raw_score_evidence():
+    _seed_loader_corpus()
+    result = mt.run_training(
+        "football", "2026-01-01", settings=dict(SPEED, min_train_samples=5, min_eval_samples=2)
+    )
+    assert result["status"] == "trained"
+    assert result["dataset"]["rejected"]["missing_regulation_target"] == 0
+
+
+def test_aet_without_regulation_evidence_stays_out_of_regulation_fit():
+    row = {
+        "fixture_id": 901,
+        "source": "synthetic",
+        "league_id": 39,
+        "season": 2025,
+        "kickoff_at": "2025-05-01T15:00:00+00:00",
+        "status_short": "AET",
+        "home_team": "Alpha",
+        "away_team": "Bravo",
+        "canonical_home_id": "Alpha",
+        "canonical_away_id": "Bravo",
+        "home_goals": 2,
+        "away_goals": 1,
+    }
+    raw = {"goals": {"home": 2, "away": 1}}  # no score.fulltime
+    dataset = mt.build_dataset(
+        "football", [row], "2026-01-01", raw_rows={("synthetic", "901"): raw}
+    )
+    assert dataset["row_count"] == 1
+    assert dataset["rejected"]["missing_regulation_target"] == 1
+    frozen = dataset["rows"][0]
+    assert historical_target_policy.fitting_scores(frozen, "regulation", "football") is None
+    assert historical_target_policy.fitting_scores(frozen, "full", "football") == (2, 1)
+
+
+def test_ft_pens_rows_are_never_regulation_targets():
+    row = {
+        "fixture_id": 902,
+        "source": "espn_scoreboard",
+        "league_id": 1,
+        "season": 2022,
+        "kickoff_at": "2022-12-18T15:00:00+00:00",
+        "status_short": "FT-Pens",
+        "home_team": "Home",
+        "away_team": "Away",
+        "canonical_home_id": "Home",
+        "canonical_away_id": "Away",
+        "home_goals": 2,
+        "away_goals": 1,
+    }
+    raw = {
+        "goals": {"home": 2, "away": 1},
+        "score": {"fulltime": {"home": 1, "away": 1}},
+    }
+    dataset = mt.build_dataset(
+        "football", [row], "2026-01-01", raw_rows={("espn_scoreboard", "902"): raw}
+    )
+    # The ambiguous status is not a completed training result, even with a
+    # recoverable breakdown.
+    assert dataset["row_count"] == 0
+    assert dataset["rejected"]["incomplete"] == 1
+
+
+def test_penalty_shootout_scores_never_enter_targets():
+    row = {
+        "fixture_id": 903,
+        "source": "synthetic",
+        "league_id": 39,
+        "season": 2025,
+        "kickoff_at": "2025-05-02T15:00:00+00:00",
+        "status_short": "PEN",
+        "home_team": "Alpha",
+        "away_team": "Bravo",
+        "canonical_home_id": "Alpha",
+        "canonical_away_id": "Bravo",
+        "home_goals": 2,
+        "away_goals": 2,
+    }
+    raw = {
+        "goals": {"home": 2, "away": 2},
+        "score": {
+            "fulltime": {"home": 1, "away": 1},
+            "extratime": {"home": 2, "away": 2},
+            "penalty": {"home": 5, "away": 4},
+        },
+    }
+    dataset = mt.build_dataset(
+        "football", [row], "2026-01-01", raw_rows={("synthetic", "903"): raw}
+    )
+    assert dataset["row_count"] == 1
+    targets = dataset["rows"][0]["targets"]
+    assert (targets["regulation_home_score"], targets["regulation_away_score"]) == (1, 1)
+    assert (targets["full_home_score"], targets["full_away_score"]) == (2, 2)
+    assert targets["total_goals"] == 4
+    assert targets["penalty_shootout"] == (5, 4)
+    assert targets["match_result"] == "draw"
+
+
+# ------------------------------------------- freshness and promotion gates (B, D)
+
+
+def test_late_arriving_fixture_changes_rebuilt_fingerprint(monkeypatch):
+    rows = _football_rows()
+    early = rows[:40]
+    late = dict(rows[45])  # completed late, kicked off before the cutoff
+    monkeypatch.setattr(mt, "load_rows", lambda sport, cutoff: [dict(r) for r in early])
+    before = mt.rebuild_fingerprint("football", "2026-01-01", "regulation")
+    monkeypatch.setattr(
+        mt, "load_rows", lambda sport, cutoff: [dict(r) for r in early + [late]]
+    )
+    after = mt.rebuild_fingerprint("football", "2026-01-01", "regulation")
+    assert before != after
+
+
+def test_stale_candidate_cannot_be_promoted(monkeypatch):
+    rows = _football_rows()
+    monkeypatch.setattr(mt, "load_rows", lambda sport, cutoff: [dict(r) for r in rows[:80]])
+    first = mt.train_candidate(
+        "football", mt.build_dataset("football", rows[:80], "2026-01-01"), settings=SPEED
+    )
+    mt.establish_baseline(first["version"], reason="test baseline")
+    second = mt.train_candidate(
+        "football",
+        mt.build_dataset("football", rows[:80], "2026-01-05"),
+        settings=SPEED,
+        incumbent=mt.active_artifact("football"),
+    )
+    # The candidate was trained before a fixture that later completed at an
+    # earlier kickoff entered the database.
+    monkeypatch.setattr(
+        mt, "load_rows", lambda sport, cutoff: [dict(r) for r in rows[:80] + [rows[85]]]
+    )
+    with pytest.raises(mt.TrainingError, match="stale"):
+        mt.promote(second["version"])
+    assert mt.active_artifact("football")["version"] == first["version"]
+    assert mt.get_artifact(second["version"])["status"] == "candidate"
+
+
+def test_run_training_does_not_promote_without_an_incumbent():
+    result = mt.run_training(
+        "football",
+        "2026-01-01",
+        rows=_football_rows(days=80),
+        settings=SPEED,
+        promote_if_better=True,
+    )
+    assert result["status"] == "trained"
+    assert result["decision"]["decision"] == "no_incumbent"
+    assert result["decision"]["promote"] is False
+    assert result["promotion_applied"] is False
+    assert mt.active_artifact("football") is None
+    assert mt.get_artifact(result["version"])["status"] == "candidate"
+
+
+def test_direct_promote_cannot_bypass_the_comparison_gate():
+    first = mt.train_candidate(
+        "football", mt.build_dataset("football", _football_rows(), "2026-01-01"), settings=SPEED
+    )
+    with pytest.raises(mt.TrainingError, match="no active football baseline"):
+        mt.promote(first["version"])
+    assert mt.get_artifact(first["version"])["status"] == "candidate"
+
+    mt.establish_baseline(first["version"], reason="test baseline")
+    # A hand-written "better" decision with no incumbent evidence is refused.
+    forged = dict(first["candidate"])
+    forged["version"] = "football-forged-decision"
+    forged["metrics"] = {
+        "samples": 1000,
+        "log_loss": 0.1,
+        "primary_evaluation": "validation",
+        "by_competition": {},
+        "decision": "candidate_better_or_equal",
+        "decision_promote": True,
+    }
+    mt.save_artifact(forged)
+    with pytest.raises(mt.TrainingError, match="no valid promotion evidence"):
+        mt.promote("football-forged-decision")
+    assert mt.get_artifact("football-forged-decision")["status"] == "candidate"
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_insufficient_incumbent_evidence_keeps_candidate():
+    first = mt.train_candidate(
+        "football", mt.build_dataset("football", _football_rows(), "2026-01-01"), settings=SPEED
+    )
+    mt.establish_baseline(first["version"], reason="test baseline")
+    second = mt.train_candidate(
+        "football",
+        mt.build_dataset("football", _football_rows(), "2026-01-02"),
+        settings=SPEED,
+        incumbent=mt.active_artifact("football"),
+    )
+    thin = dict(mt.get_artifact(second["version"]))
+    thin["version"] = "football-thin-incumbent"
+    thin["metrics"] = dict(thin["metrics"])
+    thin["metrics"]["incumbent_on_validation"] = {
+        "samples": 1,
+        "log_loss": 0.5,
+        "by_competition": {},
+    }
+    mt.save_artifact(thin)
+    with pytest.raises(mt.TrainingError, match="INSUFFICIENT_INCUMBENT_EVIDENCE"):
+        mt.promote("football-thin-incumbent")
+    assert mt.get_artifact("football-thin-incumbent")["status"] == "candidate"
+    assert mt.active_artifact("football")["version"] == first["version"]
