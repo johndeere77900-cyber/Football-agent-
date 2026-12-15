@@ -192,27 +192,33 @@ def test_evaluation_reports_honest_metrics():
     assert metrics_ineligible["excluded_ineligible_identity"] == 1
 
 
+def _competition_block(samples, log_loss, accuracy=0.5, league="39"):
+    return {league: {"samples": samples, "log_loss": log_loss, "accuracy": accuracy}}
+
+
 def test_promotion_gate_requires_evidence_and_no_regression():
-    small = {"samples": 5, "log_loss": 0.5, "by_competition": {}}
+    small = {"samples": 5, "log_loss": 0.5, "by_competition": _competition_block(5, 0.5)}
     assert mt.compare_candidate(small, None, SPEED)["decision"] == "insufficient_evidence"
 
     # A missing incumbent is not a comparison, and an unscored incumbent cannot
     # prove improvement: neither may authorise promotion.
-    scored = {"samples": 100, "log_loss": 0.5, "by_competition": {}}
+    scored = {"samples": 100, "log_loss": 0.5, "by_competition": _competition_block(100, 0.5)}
     no_incumbent = mt.compare_candidate(scored, None, SPEED)
     assert no_incumbent["promote"] is False
     assert no_incumbent["decision"] == "no_incumbent"
-    unscored = mt.compare_candidate(scored, {"samples": 100, "by_competition": {}}, SPEED)
+    unscored = mt.compare_candidate(
+        scored, {"samples": 100, "by_competition": _competition_block(100, 0.5)}, SPEED
+    )
     assert unscored["promote"] is False
     assert unscored["decision"] == "incumbent_unscored"
 
-    candidate = {"samples": 100, "log_loss": 0.9, "by_competition": {}}
-    incumbent = {"samples": 100, "log_loss": 0.8, "by_competition": {}}
+    candidate = {"samples": 100, "log_loss": 0.9, "by_competition": _competition_block(100, 0.9)}
+    incumbent = {"samples": 100, "log_loss": 0.8, "by_competition": _competition_block(100, 0.8)}
     decision = mt.compare_candidate(candidate, incumbent, SPEED)
     assert decision["promote"] is False
     assert decision["decision"] == "retain_incumbent"
 
-    better = {"samples": 100, "log_loss": 0.7, "by_competition": {}}
+    better = {"samples": 100, "log_loss": 0.7, "by_competition": _competition_block(100, 0.7)}
     assert mt.compare_candidate(better, incumbent, SPEED)["promote"] is True
 
     # A competition regression is not hidden by a better aggregate.
@@ -1088,7 +1094,7 @@ def _claiming_metrics(incumbent_version, **overrides):
     metrics = {
         "samples": 320,
         "log_loss": 0.70,
-        "by_competition": {},
+        "by_competition": {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}},
         "primary_evaluation": "validation",
         "decision": "candidate_better_or_equal",
         "decision_promote": True,
@@ -1099,7 +1105,9 @@ def _claiming_metrics(incumbent_version, **overrides):
             "version": incumbent_version,
             "samples": 320,
             "log_loss": 0.80,
-            "by_competition": {},
+            "by_competition": {
+                "39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}
+            },
         },
         "incumbent_verification": {"verified": True},
     }
@@ -1154,3 +1162,217 @@ def test_baseline_establishment_cannot_bypass_production_minimum():
         mt.establish_baseline(thin["version"], reason="thin baseline")
     assert mt.get_artifact(thin["version"])["status"] == "candidate"
     assert mt.active_artifact("football") is None
+
+
+# ------------------------- competition evidence validation (findings 1 and 2)
+
+
+def _competition_metrics(block, loss=0.70, samples=320):
+    return {"samples": samples, "log_loss": loss, "by_competition": block}
+
+
+def test_empty_competition_evidence_cannot_promote():
+    # An empty block on either side is not evidence, so it cannot authorise a
+    # promotion even when the overall numbers look better.
+    empty = _competition_metrics({}, loss=0.70)
+    incumbent_empty = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+    )
+    blocked = mt.compare_candidate(empty, incumbent_empty, SPEED)
+    assert blocked["promote"] is False
+    assert any("COMPETITION_EVIDENCE_EMPTY" in reason for reason in blocked["reasons"])
+
+    valid = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}}, loss=0.70
+    )
+    blocked = mt.compare_candidate(valid, _competition_metrics({}, loss=0.80), SPEED)
+    assert blocked["promote"] is False
+    assert any("INCUMBENT_COMPETITION_EVIDENCE_EMPTY" in reason for reason in blocked["reasons"])
+
+    # The stored artefact is refused for the same reason.
+    first, candidate = _two_promoted_candidates()
+    version = _forged_candidate(
+        candidate,
+        "football-empty-competition",
+        _claiming_metrics(
+            first["version"],
+            by_competition={},
+            incumbent_on_validation={
+                "version": first["version"],
+                "samples": 320,
+                "log_loss": 0.80,
+                "by_competition": {},
+            },
+        ),
+    )
+    with pytest.raises(mt.TrainingError, match="COMPETITION_EVIDENCE_EMPTY"):
+        mt.promote(version)
+    assert mt.get_artifact(version)["status"] == "candidate"
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_missing_competition_evidence_cannot_silently_pass():
+    candidate = _competition_metrics(
+        {
+            "39": {"samples": 200, "log_loss": 0.70, "accuracy": 0.5},
+            "140": {"samples": 120, "log_loss": 0.70, "accuracy": 0.5},
+        }
+    )
+    incumbent_missing_one = _competition_metrics(
+        {"39": {"samples": 200, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+    )
+    blocked = mt.compare_candidate(candidate, incumbent_missing_one, SPEED)
+    assert blocked["promote"] is False
+    assert any("competition 140" in reason for reason in blocked["reasons"])
+
+    # The reverse direction is refused too: the incumbent was scored where the
+    # candidate was not.
+    blocked = mt.compare_candidate(incumbent_missing_one, candidate, SPEED)
+    assert blocked["promote"] is False
+    assert any("competition 140" in reason for reason in blocked["reasons"])
+
+    # The promotion path sees the same missing comparison.
+    first, real_candidate = _two_promoted_candidates()
+    version = _forged_candidate(
+        real_candidate,
+        "football-missing-competition",
+        _claiming_metrics(
+            first["version"],
+            by_competition={
+                "39": {"samples": 200, "log_loss": 0.70, "accuracy": 0.5},
+                "140": {"samples": 120, "log_loss": 0.70, "accuracy": 0.5},
+            },
+            incumbent_on_validation={
+                "version": first["version"],
+                "samples": 320,
+                "log_loss": 0.80,
+                "by_competition": {
+                    "39": {"samples": 200, "log_loss": 0.80, "accuracy": 0.5}
+                },
+            },
+        ),
+    )
+    with pytest.raises(
+        mt.TrainingError, match="competition 140 has no incumbent comparison evidence"
+    ):
+        mt.promote(version)
+    assert mt.get_artifact(version)["status"] == "candidate"
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_nan_competition_log_loss_is_rejected():
+    incumbent = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+    )
+    nan_candidate = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": float("nan"), "accuracy": 0.5}}
+    )
+    blocked = mt.compare_candidate(nan_candidate, incumbent, SPEED)
+    assert blocked["promote"] is False
+    assert any("NON_FINITE_LOG_LOSS" in reason for reason in blocked["reasons"])
+
+    # A stored NaN cannot reach a promotion decision either.
+    first, candidate = _two_promoted_candidates()
+    version = _forged_candidate(
+        candidate,
+        "football-nan-competition",
+        _claiming_metrics(
+            first["version"],
+            by_competition={
+                "39": {"samples": 320, "log_loss": float("nan"), "accuracy": 0.5}
+            },
+        ),
+    )
+    with pytest.raises(mt.TrainingError, match="NON_FINITE_LOG_LOSS"):
+        mt.promote(version)
+    assert mt.get_artifact(version)["status"] == "candidate"
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_infinite_competition_log_loss_is_rejected():
+    incumbent = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+    )
+    for value in (float("inf"), float("-inf")):
+        blocked = mt.compare_candidate(
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": value, "accuracy": 0.5}}
+            ),
+            incumbent,
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any("NON_FINITE_LOG_LOSS" in reason for reason in blocked["reasons"])
+        # The incumbent's own metrics are validated the same way.
+        blocked = mt.compare_candidate(
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}}
+            ),
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": value, "accuracy": 0.5}}
+            ),
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any(
+            "INCUMBENT_COMPETITION_39_NON_FINITE_LOG_LOSS" in reason
+            for reason in blocked["reasons"]
+        )
+
+
+def test_missing_or_invalid_competition_sample_counts_are_rejected():
+    incumbent = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+    )
+    malformed = [
+        {"log_loss": 0.70, "accuracy": 0.5},  # missing
+        {"samples": 0, "log_loss": 0.70, "accuracy": 0.5},
+        {"samples": -120, "log_loss": 0.70, "accuracy": 0.5},
+        {"samples": "320", "log_loss": 0.70, "accuracy": 0.5},
+        {"samples": True, "log_loss": 0.70, "accuracy": 0.5},
+        "not-a-block",
+    ]
+    for entry in malformed:
+        blocked = mt.compare_candidate(
+            _competition_metrics({"39": entry}), incumbent, SPEED
+        )
+        assert blocked["promote"] is False
+        assert any("COMPETITION_39" in reason for reason in blocked["reasons"])
+    # A malformed accuracy is refused as well, since it is a stored metric field.
+    blocked = mt.compare_candidate(
+        _competition_metrics(
+            {"39": {"samples": 320, "log_loss": 0.70, "accuracy": float("nan")}}
+        ),
+        incumbent,
+        SPEED,
+    )
+    assert blocked["promote"] is False
+    assert any("NON_FINITE_ACCURACY" in reason for reason in blocked["reasons"])
+
+
+def test_valid_candidate_with_complete_competition_evidence_can_pass():
+    first, candidate = _two_promoted_candidates()
+    artifact = mt.get_artifact(candidate["version"])
+    candidate_block = artifact["metrics"]["by_competition"]
+    incumbent_block = artifact["metrics"]["incumbent_on_validation"]["by_competition"]
+    assert candidate_block and incumbent_block
+
+    decision = mt.compare_candidate(
+        {
+            "samples": artifact["metrics"]["samples"],
+            "log_loss": artifact["metrics"]["log_loss"],
+            "by_competition": candidate_block,
+        },
+        {
+            "samples": artifact["metrics"]["incumbent_on_validation"]["samples"],
+            "log_loss": artifact["metrics"]["incumbent_on_validation"]["log_loss"],
+            "by_competition": incumbent_block,
+        },
+        mt.production_gate_settings(),
+    )
+    assert decision["promote"] is True
+    assert mt.promotion_evidence(artifact, require_incumbent=True)["ok"] is True
+    assert (
+        mt.recompute_promotion_decision(artifact, mt.get_artifact(first["version"]))["ok"]
+        is True
+    )

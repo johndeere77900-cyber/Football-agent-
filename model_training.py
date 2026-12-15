@@ -1109,17 +1109,40 @@ def compare_candidate(
     """
     settings = _settings(settings)
     reasons: List[str] = []
-    if not candidate or candidate.get("samples", 0) < int(settings["min_eval_samples"]):
+    min_samples = int(settings["min_eval_samples"])
+    candidate = candidate or {}
+    samples = candidate.get("samples")
+    if (
+        not isinstance(samples, int)
+        or isinstance(samples, bool)
+        or samples < min_samples
+    ):
         return {
             "promote": False,
             "decision": "insufficient_evidence",
             "reasons": [
-                f"evaluation sample {candidate.get('samples', 0) if candidate else 0} "
-                f"< required {settings['min_eval_samples']}"
+                f"evaluation sample {samples if samples is not None else 0} "
+                f"< required {min_samples}"
             ],
         }
-    if candidate.get("log_loss") is None:
-        return {"promote": False, "decision": "insufficient_evidence", "reasons": ["no log loss"]}
+    if not _is_finite_number(candidate.get("log_loss")):
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": ["CANDIDATE_NOT_SCORED: no finite log loss"],
+        }
+    # A dictionary is not evidence. Both models need usable per-competition
+    # blocks before any comparison, so an empty or malformed block cannot skip
+    # the competition gates.
+    candidate_competition_reasons = _competition_evidence_reasons(
+        candidate.get("by_competition"), "CANDIDATE"
+    )
+    if candidate_competition_reasons:
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": candidate_competition_reasons,
+        }
     if incumbent is None:
         # A missing incumbent is not a win. Nothing has been beaten yet, so a
         # candidate cannot promote itself into production. A first model is
@@ -1133,11 +1156,20 @@ def compare_candidate(
             ],
         }
     incumbent_loss = incumbent.get("log_loss")
-    if incumbent_loss is None:
+    if not _is_finite_number(incumbent_loss):
         return {
             "promote": False,
             "decision": "incumbent_unscored",
             "reasons": ["incumbent has no comparable metric; cannot prove improvement"],
+        }
+    incumbent_competition_reasons = _competition_evidence_reasons(
+        incumbent.get("by_competition"), "INCUMBENT"
+    )
+    if incumbent_competition_reasons:
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": incumbent_competition_reasons,
         }
     if candidate["log_loss"] > incumbent_loss + float(settings["log_loss_tolerance"]):
         reasons.append(
@@ -1145,10 +1177,27 @@ def compare_candidate(
             f"incumbent {incumbent_loss:.4f} + tolerance {settings['log_loss_tolerance']}"
         )
     tolerance = float(settings["competition_log_loss_tolerance"])
-    incumbent_by_comp = incumbent.get("by_competition") or {}
-    for league_id, metrics in (candidate.get("by_competition") or {}).items():
+    incumbent_by_comp = incumbent["by_competition"]
+    candidate_by_comp = candidate["by_competition"]
+    # Every competition either model was scored on must be present on both
+    # sides. A competition that exists for one model only is missing comparison
+    # evidence, which is refused rather than read as no regression.
+    for league_id in sorted(
+        set(candidate_by_comp) | set(incumbent_by_comp), key=str
+    ):
+        metrics = candidate_by_comp.get(league_id)
         reference = incumbent_by_comp.get(league_id)
-        if not reference or reference.get("log_loss") is None:
+        if reference is None:
+            reasons.append(
+                f"competition {league_id} has no incumbent comparison evidence; "
+                "a missing comparison is not a pass"
+            )
+            continue
+        if metrics is None:
+            reasons.append(
+                f"competition {league_id} has no candidate evidence, but the "
+                "incumbent was scored there; a missing comparison is not a pass"
+            )
             continue
         if metrics["samples"] < 30:
             continue
@@ -1173,6 +1222,37 @@ def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     return math.isfinite(float(value))
+
+
+def _competition_evidence_reasons(block: Any, label: str) -> List[str]:
+    """Every reason a per-competition evidence block is not usable.
+
+    A dictionary alone proves nothing: it must hold at least one competition,
+    and each competition needs a positive whole-number sample and a finite log
+    loss. ``NaN`` and both infinities are rejected here, before a comparison can
+    treat them as an ordinary value.
+    """
+    if not isinstance(block, dict):
+        return [f"{label}_COMPETITION_EVIDENCE_NOT_A_DICT"]
+    if not block:
+        return [f"{label}_COMPETITION_EVIDENCE_EMPTY"]
+    reasons: List[str] = []
+    for league_id, metrics in block.items():
+        key = str(league_id)
+        if not key.strip():
+            reasons.append(f"{label}_COMPETITION_KEY_INVALID")
+            continue
+        if not isinstance(metrics, dict):
+            reasons.append(f"{label}_COMPETITION_{key}_MALFORMED")
+            continue
+        samples = metrics.get("samples")
+        if not isinstance(samples, int) or isinstance(samples, bool) or samples <= 0:
+            reasons.append(f"{label}_COMPETITION_{key}_INVALID_SAMPLES")
+        if not _is_finite_number(metrics.get("log_loss")):
+            reasons.append(f"{label}_COMPETITION_{key}_NON_FINITE_LOG_LOSS")
+        if "accuracy" in metrics and not _is_finite_number(metrics.get("accuracy")):
+            reasons.append(f"{label}_COMPETITION_{key}_NON_FINITE_ACCURACY")
+    return reasons
 
 
 def production_gate_settings() -> Dict[str, Any]:
@@ -1220,8 +1300,12 @@ def promotion_evidence(
         reasons.append(f"INSUFFICIENT_EVALUATION_SAMPLE (needs {required})")
     if not _is_finite_number(metrics.get("log_loss")):
         reasons.append("CANDIDATE_NOT_SCORED")
-    if not isinstance(metrics.get("by_competition"), dict):
+    competition_reasons = _competition_evidence_reasons(
+        metrics.get("by_competition"), "CANDIDATE"
+    )
+    if competition_reasons:
         reasons.append("NO_PER_COMPETITION_EVIDENCE")
+        reasons.extend(competition_reasons)
     expected_decision = "candidate_better_or_equal" if require_incumbent else "no_incumbent"
     decision = metrics.get("decision")
     if decision != expected_decision:
@@ -1244,6 +1328,12 @@ def promotion_evidence(
                 reasons.append(f"INSUFFICIENT_INCUMBENT_EVIDENCE (needs {required})")
             if not _is_finite_number(incumbent.get("log_loss")):
                 reasons.append("INCUMBENT_UNSCORED")
+            incumbent_competition_reasons = _competition_evidence_reasons(
+                incumbent.get("by_competition"), "INCUMBENT"
+            )
+            if incumbent_competition_reasons:
+                reasons.append("NO_INCUMBENT_PER_COMPETITION_EVIDENCE")
+                reasons.extend(incumbent_competition_reasons)
         verification = metrics.get("incumbent_verification")
         if not isinstance(verification, dict) or verification.get("verified") is not True:
             reasons.append("INCUMBENT_UNVERIFIED")
@@ -1306,16 +1396,18 @@ def recompute_promotion_decision(
             "retrain and re-evaluate against the current incumbent"
         )
     gate = production_gate_settings()
+    # The stored blocks are passed through unchanged: a malformed block must
+    # reach the validation, not be flattened into an empty one.
     recomputed = compare_candidate(
         {
             "samples": metrics.get("samples"),
             "log_loss": metrics.get("log_loss"),
-            "by_competition": metrics.get("by_competition") or {},
+            "by_competition": metrics.get("by_competition"),
         },
         {
             "samples": stored_incumbent.get("samples"),
             "log_loss": stored_incumbent.get("log_loss"),
-            "by_competition": stored_incumbent.get("by_competition") or {},
+            "by_competition": stored_incumbent.get("by_competition"),
         },
         gate,
     )
