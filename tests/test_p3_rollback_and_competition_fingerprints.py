@@ -9,6 +9,7 @@ Covers the two follow-up findings on PR #67:
 from __future__ import annotations
 
 import copy
+import datetime as _dt
 
 import pytest
 
@@ -17,6 +18,11 @@ import historical_target_policy
 import model_training as mt
 
 SPEED = {"min_train_samples": 20, "min_eval_samples": 10, "iterations": 25}
+
+# A status change needs the production validation minimum (300 samples), so the
+# corpora below produce more than that in one chronological validation period.
+_CORPUS_START = _dt.date(2015, 1, 1)
+_PROMOTION_CORPUS = 2600
 
 
 @pytest.fixture(autouse=True)
@@ -31,17 +37,18 @@ def fresh_historical_source(monkeypatch):
     monkeypatch.setattr(mt, "load_rows", load)
 
 
-def _football_rows(count: int = 80):
+def _football_rows(count: int = _PROMOTION_CORPUS):
     teams = ["A", "B", "C", "D"]
     rows = []
     for index in range(count):
+        kickoff = _CORPUS_START + _dt.timedelta(days=index)
         rows.append(
             {
                 "fixture_id": index,
                 "source": "synthetic",
                 "league_id": 39,
                 "season": 2025,
-                "kickoff_at": f"2025-{1 + index // 28:02d}-{1 + index % 28:02d}T15:00:00+00:00",
+                "kickoff_at": f"{kickoff.isoformat()}T15:00:00+00:00",
                 "status_short": "FT",
                 "home_team": teams[index % 4],
                 "away_team": teams[(index + 1) % 4],
@@ -54,16 +61,17 @@ def _football_rows(count: int = 80):
     return rows
 
 
-def _basketball_rows(count: int = 140):
+def _basketball_rows(count: int = _PROMOTION_CORPUS):
     rows = []
     for index in range(count):
+        kickoff = _CORPUS_START + _dt.timedelta(days=index)
         rows.append(
             {
                 "fixture_id": index,
                 "source": "synthetic",
                 "league_id": 1,
                 "season": 2025,
-                "kickoff_at": f"2025-01-{1 + index % 28:02d}T15:00:00+00:00",
+                "kickoff_at": f"{kickoff.isoformat()}T15:00:00+00:00",
                 "status_short": "FT",
                 "home_team": f"T{index % 10}",
                 "away_team": f"T{(index + 1) % 10}",

@@ -137,6 +137,13 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 COMPETITION_MIN_ROWS = 300
 COMPETITION_MIN_MEDIAN_MATCHES = 8
 
+# The validation sample a production status change requires. This is a policy
+# constant, not a training setting: a training run may declare a smaller
+# evaluation minimum for an experiment and the artefact records that value, but
+# no caller and no stored metric can lower what promotion or baseline
+# establishment requires. Changing this number is a reviewed policy change.
+PRODUCTION_MIN_EVAL_SAMPLES = 300
+
 # Football completion statuses; basketball uses FT/AOT. Anything else (abandoned,
 # postponed, cancelled, interrupted) is excluded rather than treated as a result.
 FOOTBALL_COMPLETE_STATUSES = frozenset({"FT", "AET", "PEN"})
@@ -1168,6 +1175,17 @@ def _is_finite_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
+def production_gate_settings() -> Dict[str, Any]:
+    """The approved comparison policy a production status change is judged by.
+
+    Built from the module defaults, never from caller overrides, so a training
+    or experimental setting cannot loosen a promotion tolerance.
+    """
+    settings = _settings()
+    settings["min_eval_samples"] = PRODUCTION_MIN_EVAL_SAMPLES
+    return settings
+
+
 def promotion_evidence(
     artifact: Dict[str, Any],
     settings: Optional[Dict[str, Any]] = None,
@@ -1181,22 +1199,19 @@ def promotion_evidence(
     evidence, or an incumbent that was never scored on the same fixtures. A
     first model instead needs a genuine ``no_incumbent`` evaluation; that is why
     ``require_incumbent=False`` is used only by ``establish_baseline``.
+
+    ``settings`` is accepted for call compatibility only. The required sample is
+    ``PRODUCTION_MIN_EVAL_SAMPLES``; the artefact's own ``min_eval_samples`` can
+    raise that requirement but never lower it.
     """
-    settings = _settings(settings)
     metrics = artifact.get("metrics") if isinstance(artifact, dict) else None
+    required, stored_minimum = _production_required_samples(metrics)
     if not isinstance(metrics, dict):
         return {
             "ok": False,
             "reasons": ["NO_EVALUATION_METRICS"],
-            "required_samples": int(settings["min_eval_samples"]),
+            "required_samples": required,
         }
-    # The gate the candidate was trained under is recorded with it, so a small
-    # experiment is judged by its own declared minimum and never by a looser one.
-    stored_minimum = metrics.get("min_eval_samples")
-    if isinstance(stored_minimum, int) and not isinstance(stored_minimum, bool) and stored_minimum > 0:
-        required = stored_minimum
-    else:
-        required = int(settings["min_eval_samples"])
     reasons: List[str] = []
     if metrics.get("primary_evaluation") != "validation":
         reasons.append("NO_OUT_OF_TIME_EVALUATION_PERIOD")
@@ -1236,8 +1251,91 @@ def promotion_evidence(
         "ok": not reasons,
         "reasons": reasons,
         "required_samples": required,
+        "stored_minimum": stored_minimum,
         "decision": decision,
     }
+
+
+def _production_required_samples(metrics: Any) -> Tuple[int, Optional[int]]:
+    """The sample a production status change needs, and the stored minimum.
+
+    A stored ``min_eval_samples`` can only raise the bar. A candidate trained
+    under a small experimental minimum is still judged by the production floor.
+    """
+    stored = None
+    if isinstance(metrics, dict):
+        value = metrics.get("min_eval_samples")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            stored = value
+    return max(PRODUCTION_MIN_EVAL_SAMPLES, stored or 0), stored
+
+
+def recompute_promotion_decision(
+    artifact: Dict[str, Any],
+    incumbent: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Re-derive the candidate-versus-incumbent decision from stored metrics.
+
+    A stored ``decision`` or ``decision_promote`` string is metadata, not proof.
+    The comparison is re-run from the stored validation metrics under the
+    approved policy, and the candidate must have evaluated the incumbent that is
+    active now. A decision that does not reproduce is refused.
+    """
+    active_version = (incumbent or {}).get("version")
+    metrics = artifact.get("metrics") if isinstance(artifact, dict) else None
+    if not isinstance(metrics, dict):
+        return {
+            "ok": False,
+            "reasons": ["NO_EVALUATION_METRICS"],
+            "decision": None,
+        }
+    reasons: List[str] = []
+    stored_incumbent = metrics.get("incumbent_on_validation")
+    if not isinstance(stored_incumbent, dict):
+        stored_incumbent = {}
+    if artifact.get("parent_version") != active_version:
+        reasons.append(
+            f"PARENT_VERSION_MISMATCH (candidate parent "
+            f"{artifact.get('parent_version')!r}, active incumbent {active_version!r})"
+        )
+    evaluated_against = stored_incumbent.get("version")
+    if evaluated_against != active_version:
+        reasons.append(
+            f"INCUMBENT_CHANGED_SINCE_EVALUATION (evaluated against "
+            f"{evaluated_against!r}, active incumbent {active_version!r}); "
+            "retrain and re-evaluate against the current incumbent"
+        )
+    gate = production_gate_settings()
+    recomputed = compare_candidate(
+        {
+            "samples": metrics.get("samples"),
+            "log_loss": metrics.get("log_loss"),
+            "by_competition": metrics.get("by_competition") or {},
+        },
+        {
+            "samples": stored_incumbent.get("samples"),
+            "log_loss": stored_incumbent.get("log_loss"),
+            "by_competition": stored_incumbent.get("by_competition") or {},
+        },
+        gate,
+    )
+    if not recomputed["promote"]:
+        reasons.append(
+            f"RECOMPUTED_DECISION_{str(recomputed['decision']).upper()}: "
+            + "; ".join(str(reason) for reason in recomputed["reasons"])
+        )
+    if metrics.get("decision") != recomputed["decision"]:
+        reasons.append(
+            f"STORED_DECISION_MISMATCH (stored {metrics.get('decision')!r}, "
+            f"recomputed {recomputed['decision']!r})"
+        )
+    if metrics.get("decision_promote") is not recomputed["promote"]:
+        reasons.append(
+            "STORED_DECISION_FLAG_MISMATCH (stored "
+            f"{metrics.get('decision_promote')!r}, recomputed "
+            f"{recomputed['promote']!r})"
+        )
+    return {"ok": not reasons, "reasons": reasons, "decision": recomputed}
 
 
 # ------------------------------------------------------------------- registry
@@ -1543,8 +1641,10 @@ def promote(version: str, settings: Optional[Dict[str, Any]] = None) -> Dict[str
 
     * an active baseline model for the sport (a first model is established with
       ``establish_baseline``, never by promoting an uncompared candidate);
-    * stored evaluation evidence that passed the comparison gate, with both the
-      candidate and the incumbent scored out of time on the same fixtures;
+    * stored evaluation evidence at or above the production minimum, with both
+      the candidate and the incumbent scored out of time on the same fixtures;
+    * a decision that reproduces from the stored metrics under the approved
+      policy, taken against the incumbent that is active now;
     * a dataset fingerprint that still matches the data rebuilt at the
       candidate's training cutoff, so a late-arriving result cannot be hidden.
 
@@ -1566,6 +1666,14 @@ def promote(version: str, settings: Optional[Dict[str, Any]] = None) -> Dict[str
         raise TrainingError(
             f"version {version} has no valid promotion evidence: "
             + "; ".join(evidence["reasons"])
+        )
+    # The stored decision is not trusted: it is recomputed from the stored
+    # metrics and bound to the incumbent that is active now.
+    recomputed = recompute_promotion_decision(candidate, incumbent)
+    if not recomputed["ok"]:
+        raise TrainingError(
+            f"version {version} has no valid promotion decision: "
+            + "; ".join(recomputed["reasons"])
         )
     verify_candidate_freshness(candidate)
     return _activate_candidate(version, candidate, incumbent, reason="promote")
@@ -2228,7 +2336,10 @@ __all__ = [
     "active_artifact",
     "promote",
     "establish_baseline",
+    "PRODUCTION_MIN_EVAL_SAMPLES",
+    "production_gate_settings",
     "promotion_evidence",
+    "recompute_promotion_decision",
     "verify_candidate_freshness",
     "rebuild_fingerprint",
     "rollback",

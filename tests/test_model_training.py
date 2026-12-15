@@ -1,5 +1,6 @@
 """Underlying-model training: frozen data, out-of-time gating, safe promotion."""
 
+import datetime as _dt
 import json
 
 import pytest
@@ -9,6 +10,14 @@ import model_activation
 import model_training as mt
 
 SPEED = {"min_train_samples": 20, "min_eval_samples": 10, "iterations": 25}
+
+# A promotion needs the production validation minimum (300 samples), so a corpus
+# that is used for a status change must produce more than that in one
+# chronological validation period. 2600 rows give 390 validation and 390 holdout
+# rows at the default 70/15/15 split; basketball drops tie games, so the corpus
+# needs the extra headroom. All rows start well before 2026-01-01.
+_CORPUS_START = _dt.date(2015, 1, 1)
+_PROMOTION_CORPUS = 2600
 
 
 @pytest.fixture(autouse=True)
@@ -24,17 +33,19 @@ def fresh_historical_source(monkeypatch, request):
 
     def load(sport, cutoff):
         if sport == "basketball":
-            return _basketball_rows(games=140)
+            return _basketball_rows(games=_PROMOTION_CORPUS)
         return _football_rows()
 
     monkeypatch.setattr(mt, "load_rows", load)
 
 
-def _football_rows(days=100):
+def _football_rows(days=_PROMOTION_CORPUS):
     """Synthetic league with a real attacking *and* defensive ordering.
 
     Goals are generated from per-team attack and defence factors, so a fit that
-    simply reproduces league averages cannot pass the ordering assertions.
+    simply reproduces league averages cannot pass the ordering assertions. The
+    default corpus is large enough for a production promotion; ``days`` is small
+    where a test needs thin evidence.
     """
     teams = ["Strong", "Good", "Mid", "Weak"]
     attack = {"Strong": 1.8, "Good": 1.3, "Mid": 1.0, "Weak": 0.6}
@@ -47,13 +58,14 @@ def _football_rows(days=100):
             away = teams[(teams.index(away) + 1) % len(teams)]
         home_goals = max(int(round(1.3 * attack[home] * defence[away] * 1.15)), 0)
         away_goals = max(int(round(1.3 * attack[away] * defence[home] * 0.90)), 0)
+        kickoff = _CORPUS_START + _dt.timedelta(days=day)
         rows.append(
             {
                 "fixture_id": day,
                 "source": "synthetic",
                 "league_id": 39,
                 "season": 2026,
-                "kickoff_at": f"2025-{1 + day // 28:02d}-{1 + day % 28:02d}T15:00:00+00:00",
+                "kickoff_at": f"{kickoff.isoformat()}T15:00:00+00:00",
                 "status_short": "FT",
                 "home_team": home,
                 "away_team": away,
@@ -72,13 +84,14 @@ def _basketball_rows(games=60):
     for day in range(games):
         home = "Home" if day % 2 == 0 else "Away"
         away = "Away" if day % 2 == 0 else "Home"
+        date = _CORPUS_START + _dt.timedelta(days=day)
         rows.append(
             {
                 "game_id": day,
                 "source": "synthetic",
                 "league_id": 12,
                 "season": 2026,
-                "game_date": f"2025-{1 + day // 28:02d}-{1 + day % 28:02d}",
+                "game_date": date.isoformat(),
                 "status_short": "FT",
                 "home_team": home,
                 "away_team": away,
@@ -443,7 +456,9 @@ def test_postgres_promotion_without_activation_migration_fails_closed(
     disposable_postgres,
 ):
     """A PostgreSQL promotion cannot claim history its table cannot hold."""
-    dataset = mt.build_dataset("basketball", _basketball_rows(games=140), "2026-01-02")
+    dataset = mt.build_dataset(
+        "basketball", _basketball_rows(games=_PROMOTION_CORPUS), "2026-01-02"
+    )
     baseline = mt.train_candidate("basketball", dataset, settings=SPEED)
     with pytest.raises(model_activation.ActivationHistoryUnavailable):
         mt.establish_baseline(baseline["version"], reason="postgres baseline")
@@ -903,21 +918,25 @@ def test_late_arriving_fixture_changes_rebuilt_fingerprint(monkeypatch):
 
 def test_stale_candidate_cannot_be_promoted(monkeypatch):
     rows = _football_rows()
-    monkeypatch.setattr(mt, "load_rows", lambda sport, cutoff: [dict(r) for r in rows[:80]])
+    trained_on = rows[:_PROMOTION_CORPUS - 100]
+    monkeypatch.setattr(
+        mt, "load_rows", lambda sport, cutoff: [dict(r) for r in trained_on]
+    )
     first = mt.train_candidate(
-        "football", mt.build_dataset("football", rows[:80], "2026-01-01"), settings=SPEED
+        "football", mt.build_dataset("football", trained_on, "2026-01-01"), settings=SPEED
     )
     mt.establish_baseline(first["version"], reason="test baseline")
     second = mt.train_candidate(
         "football",
-        mt.build_dataset("football", rows[:80], "2026-01-05"),
+        mt.build_dataset("football", trained_on, "2026-01-05"),
         settings=SPEED,
         incumbent=mt.active_artifact("football"),
     )
     # The candidate was trained before a fixture that later completed at an
     # earlier kickoff entered the database.
+    late = rows[-1]
     monkeypatch.setattr(
-        mt, "load_rows", lambda sport, cutoff: [dict(r) for r in rows[:80] + [rows[85]]]
+        mt, "load_rows", lambda sport, cutoff: [dict(r) for r in trained_on + [late]]
     )
     with pytest.raises(mt.TrainingError, match="stale"):
         mt.promote(second["version"])
@@ -992,3 +1011,146 @@ def test_insufficient_incumbent_evidence_keeps_candidate():
         mt.promote("football-thin-incumbent")
     assert mt.get_artifact("football-thin-incumbent")["status"] == "candidate"
     assert mt.active_artifact("football")["version"] == first["version"]
+
+
+# ------------------------- production promotion floor and incumbent binding (E)
+
+
+def test_candidate_with_ten_evaluation_samples_cannot_promote():
+    first, _ = _two_promoted_candidates()
+    thin = mt.train_candidate(
+        "football",
+        mt.build_dataset("football", _football_rows(days=80), "2026-01-02"),
+        settings=SPEED,
+        incumbent=mt.active_artifact("football"),
+    )
+    assert thin["metrics"]["min_eval_samples"] == 10
+    assert thin["metrics"]["samples"] < mt.PRODUCTION_MIN_EVAL_SAMPLES
+
+    with pytest.raises(mt.TrainingError, match="INSUFFICIENT_EVALUATION_SAMPLE"):
+        mt.promote(thin["version"])
+    assert mt.get_artifact(thin["version"])["status"] == "candidate"
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_lowering_promote_settings_cannot_weaken_production_minimum():
+    _two_promoted_candidates()
+    thin = mt.train_candidate(
+        "football",
+        mt.build_dataset("football", _football_rows(days=80), "2026-01-03"),
+        settings=SPEED,
+        incumbent=mt.active_artifact("football"),
+    )
+    relaxed = {
+        "min_eval_samples": 1,
+        "log_loss_tolerance": 10.0,
+        "competition_log_loss_tolerance": 10.0,
+        "train_fraction": 0.7,
+        "validation_fraction": 0.15,
+    }
+    with pytest.raises(mt.TrainingError, match="INSUFFICIENT_EVALUATION_SAMPLE"):
+        mt.promote(thin["version"], settings=relaxed)
+    assert mt.get_artifact(thin["version"])["status"] == "candidate"
+
+
+def test_incumbent_change_after_evaluation_blocks_promotion():
+    first, candidate = _two_promoted_candidates()
+    assert candidate["candidate"]["parent_version"] == first["version"]
+
+    other = mt.train_candidate(
+        "football",
+        mt.build_dataset("football", _football_rows(), "2026-01-03"),
+        settings=SPEED,
+        incumbent=mt.active_artifact("football"),
+    )
+    assert other["version"] not in (first["version"], candidate["version"])
+    # Simulate an operator activating a different incumbent out of band, so the
+    # registry no longer matches the model the candidate was evaluated against.
+    mt._set_status(first["version"], "retired")
+    mt._set_status(other["version"], "active")
+
+    with pytest.raises(mt.TrainingError, match="INCUMBENT_CHANGED_SINCE_EVALUATION"):
+        mt.promote(candidate["version"])
+    assert mt.active_artifact("football")["version"] == other["version"]
+    assert mt.get_artifact(candidate["version"])["status"] == "candidate"
+
+
+def _forged_candidate(source, version, metrics):
+    """Store a candidate row whose metric block does not match what was trained."""
+    forged = dict(mt.get_artifact(source["version"]))
+    forged["version"] = version
+    forged["metrics"] = dict(forged["metrics"], **metrics)
+    mt.save_artifact(forged)
+    return version
+
+
+def _claiming_metrics(incumbent_version, **overrides):
+    metrics = {
+        "samples": 320,
+        "log_loss": 0.70,
+        "by_competition": {},
+        "primary_evaluation": "validation",
+        "decision": "candidate_better_or_equal",
+        "decision_promote": True,
+        "decision_reasons": ["forged"],
+        "min_eval_samples": 10,
+        "incumbent_evaluation_period": "validation",
+        "incumbent_on_validation": {
+            "version": incumbent_version,
+            "samples": 320,
+            "log_loss": 0.80,
+            "by_competition": {},
+        },
+        "incumbent_verification": {"verified": True},
+    }
+    metrics.update(overrides)
+    return metrics
+
+
+def test_worse_log_loss_cannot_promote_on_forged_metadata():
+    first, candidate = _two_promoted_candidates()
+    version = _forged_candidate(
+        candidate,
+        "football-forged-worse-loss",
+        _claiming_metrics(first["version"], log_loss=0.95),
+    )
+    with pytest.raises(mt.TrainingError, match="RECOMPUTED_DECISION_RETAIN_INCUMBENT"):
+        mt.promote(version)
+    assert mt.get_artifact(version)["status"] == "candidate"
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_competition_regression_cannot_bypass_the_comparison_gate():
+    first, candidate = _two_promoted_candidates()
+    version = _forged_candidate(
+        candidate,
+        "football-forged-competition",
+        _claiming_metrics(
+            first["version"],
+            by_competition={"39": {"samples": 120, "log_loss": 1.10, "accuracy": 0.30}},
+            incumbent_on_validation={
+                "version": first["version"],
+                "samples": 320,
+                "log_loss": 0.80,
+                "by_competition": {
+                    "39": {"samples": 120, "log_loss": 0.90, "accuracy": 0.40}
+                },
+            },
+        ),
+    )
+    with pytest.raises(mt.TrainingError, match="competition 39 regressed"):
+        mt.promote(version)
+    assert mt.active_artifact("football")["version"] == first["version"]
+
+
+def test_baseline_establishment_cannot_bypass_production_minimum():
+    thin = mt.train_candidate(
+        "football",
+        mt.build_dataset("football", _football_rows(days=80), "2026-01-02"),
+        settings=SPEED,
+    )
+    assert thin["metrics"]["samples"] < mt.PRODUCTION_MIN_EVAL_SAMPLES
+    with pytest.raises(mt.TrainingError, match="INSUFFICIENT_EVALUATION_SAMPLE"):
+        mt.establish_baseline(thin["version"], reason="thin baseline")
+    assert mt.get_artifact(thin["version"])["status"] == "candidate"
+    assert mt.active_artifact("football") is None
