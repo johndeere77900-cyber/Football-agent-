@@ -1376,3 +1376,379 @@ def test_valid_candidate_with_complete_competition_evidence_can_pass():
         mt.recompute_promotion_decision(artifact, mt.get_artifact(first["version"]))["ok"]
         is True
     )
+
+
+# ------------------------- metric-domain validation (final round)
+
+
+def test_negative_overall_log_loss_is_rejected():
+    incumbent = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+    )
+    negative_candidate = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}}, loss=-0.01
+    )
+    blocked = mt.compare_candidate(negative_candidate, incumbent, SPEED)
+    assert blocked["promote"] is False
+    assert blocked["decision"] == "insufficient_evidence"
+    assert any("CANDIDATE_NEGATIVE_LOG_LOSS" in r for r in blocked["reasons"])
+
+    positive_candidate = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}}, loss=0.70
+    )
+    negative_incumbent = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=-0.01
+    )
+    blocked = mt.compare_candidate(positive_candidate, negative_incumbent, SPEED)
+    assert blocked["promote"] is False
+    assert blocked["decision"] == "incumbent_unscored"
+    assert any("INCUMBENT_NEGATIVE_LOG_LOSS" in r for r in blocked["reasons"])
+
+
+def test_negative_competition_log_loss_is_rejected():
+    for value in (-0.01, -1e-9):
+        blocked = mt.compare_candidate(
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": value, "accuracy": 0.5}}
+            ),
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+            ),
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any(
+            "CANDIDATE_COMPETITION_39_NEGATIVE_LOG_LOSS" in r
+            for r in blocked["reasons"]
+        )
+
+        blocked = mt.compare_candidate(
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}}
+            ),
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": value, "accuracy": 0.5}}, loss=0.80
+            ),
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any(
+            "INCUMBENT_COMPETITION_39_NEGATIVE_LOG_LOSS" in r
+            for r in blocked["reasons"]
+        )
+
+
+def test_out_of_range_and_non_finite_accuracy_are_rejected():
+    valid_incumbent = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+    )
+    valid_candidate = _competition_metrics(
+        {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}}, loss=0.70
+    )
+    for value in (-0.01, 1.01):
+        blocked = mt.compare_candidate(
+            {
+                "samples": 320,
+                "log_loss": 0.70,
+                "accuracy": value,
+                "by_competition": {
+                    "39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}
+                },
+            },
+            valid_incumbent,
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any("CANDIDATE_ACCURACY_OUT_OF_RANGE" in r for r in blocked["reasons"])
+
+        blocked = mt.compare_candidate(
+            valid_candidate,
+            {
+                "samples": 320,
+                "log_loss": 0.80,
+                "accuracy": value,
+                "by_competition": {
+                    "39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}
+                },
+            },
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any("INCUMBENT_ACCURACY_OUT_OF_RANGE" in r for r in blocked["reasons"])
+
+        blocked = mt.compare_candidate(
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": 0.70, "accuracy": value}}
+            ),
+            valid_incumbent,
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any(
+            "CANDIDATE_COMPETITION_39_ACCURACY_OUT_OF_RANGE" in r
+            for r in blocked["reasons"]
+        )
+
+        blocked = mt.compare_candidate(
+            valid_candidate,
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": 0.80, "accuracy": value}}, loss=0.80
+            ),
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any(
+            "INCUMBENT_COMPETITION_39_ACCURACY_OUT_OF_RANGE" in r
+            for r in blocked["reasons"]
+        )
+
+    for value in (float("nan"), float("inf"), float("-inf"), "0.5", None, True):
+        blocked = mt.compare_candidate(
+            {
+                "samples": 320,
+                "log_loss": 0.70,
+                "accuracy": value,
+                "by_competition": {
+                    "39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}
+                },
+            },
+            valid_incumbent,
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any("CANDIDATE_NON_FINITE_ACCURACY" in r for r in blocked["reasons"])
+
+        blocked = mt.compare_candidate(
+            valid_candidate,
+            {
+                "samples": 320,
+                "log_loss": 0.80,
+                "accuracy": value,
+                "by_competition": {
+                    "39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}
+                },
+            },
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any("INCUMBENT_NON_FINITE_ACCURACY" in r for r in blocked["reasons"])
+
+        blocked = mt.compare_candidate(
+            _competition_metrics(
+                {"39": {"samples": 320, "log_loss": 0.70, "accuracy": value}}
+            ),
+            valid_incumbent,
+            SPEED,
+        )
+        assert blocked["promote"] is False
+        assert any(
+            "CANDIDATE_COMPETITION_39_NON_FINITE_ACCURACY" in r
+            for r in blocked["reasons"]
+        )
+
+
+def test_competition_samples_exceeding_overall_are_rejected():
+    blocked = mt.compare_candidate(
+        _competition_metrics(
+            {"39": {"samples": 321, "log_loss": 0.70, "accuracy": 0.5}}, samples=320
+        ),
+        _competition_metrics(
+            {"39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}}, loss=0.80
+        ),
+        SPEED,
+    )
+    assert blocked["promote"] is False
+    assert any(
+        "CANDIDATE_COMPETITION_39_SAMPLES_EXCEED_OVERALL" in r
+        for r in blocked["reasons"]
+    )
+
+    blocked = mt.compare_candidate(
+        _competition_metrics(
+            {"39": {"samples": 320, "log_loss": 0.70, "accuracy": 0.5}}, loss=0.70
+        ),
+        _competition_metrics(
+            {"39": {"samples": 321, "log_loss": 0.80, "accuracy": 0.5}},
+            loss=0.80,
+            samples=320,
+        ),
+        SPEED,
+    )
+    assert blocked["promote"] is False
+    assert any(
+        "INCUMBENT_COMPETITION_39_SAMPLES_EXCEED_OVERALL" in r
+        for r in blocked["reasons"]
+    )
+
+
+def test_forged_stored_metric_domains_cannot_pass_promote():
+    first, candidate = _two_promoted_candidates()
+    incumbent_version = first["version"]
+    cases = [
+        (
+            "football-forged-negative-candidate-loss",
+            _claiming_metrics(incumbent_version, log_loss=-0.1),
+            "CANDIDATE_NEGATIVE_LOG_LOSS",
+        ),
+        (
+            "football-forged-negative-incumbent-loss",
+            _claiming_metrics(
+                incumbent_version,
+                incumbent_on_validation={
+                    "version": incumbent_version,
+                    "samples": 320,
+                    "log_loss": -0.1,
+                    "by_competition": {
+                        "39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}
+                    },
+                },
+            ),
+            "INCUMBENT_NEGATIVE_LOG_LOSS",
+        ),
+        (
+            "football-forged-negative-competition-loss",
+            _claiming_metrics(
+                incumbent_version,
+                by_competition={
+                    "39": {"samples": 320, "log_loss": -0.1, "accuracy": 0.5}
+                },
+            ),
+            "CANDIDATE_COMPETITION_39_NEGATIVE_LOG_LOSS",
+        ),
+        (
+            "football-forged-negative-incumbent-competition-loss",
+            _claiming_metrics(
+                incumbent_version,
+                incumbent_on_validation={
+                    "version": incumbent_version,
+                    "samples": 320,
+                    "log_loss": 0.80,
+                    "by_competition": {
+                        "39": {"samples": 320, "log_loss": -0.1, "accuracy": 0.5}
+                    },
+                },
+            ),
+            "INCUMBENT_COMPETITION_39_NEGATIVE_LOG_LOSS",
+        ),
+        (
+            "football-forged-candidate-accuracy",
+            _claiming_metrics(incumbent_version, accuracy=1.5),
+            "CANDIDATE_ACCURACY_OUT_OF_RANGE",
+        ),
+        (
+            "football-forged-incumbent-accuracy",
+            _claiming_metrics(
+                incumbent_version,
+                incumbent_on_validation={
+                    "version": incumbent_version,
+                    "samples": 320,
+                    "log_loss": 0.80,
+                    "accuracy": -0.01,
+                    "by_competition": {
+                        "39": {"samples": 320, "log_loss": 0.80, "accuracy": 0.5}
+                    },
+                },
+            ),
+            "INCUMBENT_ACCURACY_OUT_OF_RANGE",
+        ),
+        (
+            "football-forged-candidate-comp-samples",
+            _claiming_metrics(
+                incumbent_version,
+                by_competition={
+                    "39": {"samples": 321, "log_loss": 0.70, "accuracy": 0.5}
+                },
+            ),
+            "CANDIDATE_COMPETITION_39_SAMPLES_EXCEED_OVERALL",
+        ),
+        (
+            "football-forged-incumbent-comp-samples",
+            _claiming_metrics(
+                incumbent_version,
+                incumbent_on_validation={
+                    "version": incumbent_version,
+                    "samples": 320,
+                    "log_loss": 0.80,
+                    "by_competition": {
+                        "39": {"samples": 321, "log_loss": 0.80, "accuracy": 0.5}
+                    },
+                },
+            ),
+            "INCUMBENT_COMPETITION_39_SAMPLES_EXCEED_OVERALL",
+        ),
+    ]
+    for version, metrics, expected in cases:
+        _forged_candidate(candidate, version, metrics)
+        artifact = mt.get_artifact(version)
+        evidence = mt.promotion_evidence(artifact, require_incumbent=True)
+        assert evidence["ok"] is False
+        assert any(expected in r for r in evidence["reasons"])
+        recomputed = mt.recompute_promotion_decision(
+            artifact, mt.get_artifact(incumbent_version)
+        )
+        assert recomputed["ok"] is False
+        with pytest.raises(mt.TrainingError, match="no valid promotion evidence"):
+            mt.promote(version)
+        assert mt.get_artifact(version)["status"] == "candidate"
+        assert mt.active_artifact("football")["version"] == incumbent_version
+
+
+def test_valid_boundary_values_and_complete_evidence_still_pass(monkeypatch):
+    # Zero log loss and the endpoints of the accuracy range are valid values.
+    candidate = {
+        "samples": 320,
+        "log_loss": 0.0,
+        "accuracy": 1.0,
+        "by_competition": {
+            "39": {"samples": 320, "log_loss": 0.0, "accuracy": 0.0}
+        },
+    }
+    incumbent = {
+        "samples": 320,
+        "log_loss": 0.0,
+        "accuracy": 0.0,
+        "by_competition": {
+            "39": {"samples": 320, "log_loss": 0.0, "accuracy": 1.0}
+        },
+    }
+    decision = mt.compare_candidate(candidate, incumbent, SPEED)
+    assert decision["promote"] is True
+    assert decision["decision"] == "candidate_better_or_equal"
+
+    first, real_candidate = _two_promoted_candidates()
+    version = _forged_candidate(
+        real_candidate,
+        "football-boundary-valid",
+        _claiming_metrics(
+            first["version"],
+            samples=320,
+            log_loss=0.0,
+            accuracy=1.0,
+            by_competition={
+                "39": {"samples": 320, "log_loss": 0.0, "accuracy": 0.0}
+            },
+            incumbent_on_validation={
+                "version": first["version"],
+                "samples": 320,
+                "log_loss": 0.0,
+                "accuracy": 0.0,
+                "by_competition": {
+                    "39": {"samples": 320, "log_loss": 0.0, "accuracy": 1.0}
+                },
+            },
+        ),
+    )
+    artifact = mt.get_artifact(version)
+    assert mt.promotion_evidence(artifact, require_incumbent=True)["ok"] is True
+    assert (
+        mt.recompute_promotion_decision(artifact, mt.get_artifact(first["version"]))[
+            "ok"
+        ]
+        is True
+    )
+    monkeypatch.setattr(
+        mt, "load_rows", lambda sport, cutoff: [dict(r) for r in _football_rows()]
+    )
+    promoted = mt.promote(version)
+    assert promoted["promoted"] == version
+    assert mt.active_artifact("football")["version"] == version
