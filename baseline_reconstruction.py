@@ -400,6 +400,34 @@ def _artifact_snapshot(artifact: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Point-in-time history availability (optional dataset contract field)
+# ---------------------------------------------------------------------------
+
+
+def _available_history_rows(
+    history_rows: Sequence[Any], event: Dict[str, Any]
+) -> List[Any]:
+    """Filter out rows whose optional availability timestamp is not known in time.
+
+    Legacy in-memory rows do not carry ``_available_at`` and keep the original
+    kickoff-only behaviour. Dataset adapter rows carry ``_available_at`` (their
+    validated fetched_at timestamp); such a row may enter feature history only
+    when that timestamp is strictly before the evaluation event kickoff.
+    """
+    filtered: List[Any] = []
+    kickoff_dt = event.get("kickoff_dt")
+    for row in history_rows:
+        if not isinstance(row, dict) or "_available_at" not in row:
+            filtered.append(row)
+            continue
+        available_dt = time_utils.parse_utc_datetime(row.get("_available_at"))
+        if available_dt is None or kickoff_dt is None or available_dt >= kickoff_dt:
+            continue
+        filtered.append(row)
+    return filtered
+
+
+# ---------------------------------------------------------------------------
 # Event normalisation and exclusion (shared cohort gate)
 # ---------------------------------------------------------------------------
 
@@ -1003,7 +1031,9 @@ def _reconstruct(
         if key_counts.get(event["event_key"], 0) > 1:
             _exclude(event["row_index"], event["row"], "DUPLICATE_EVENT_KEY")
             continue
-        history_rows = history_by_competition.get(event["competition"], [])
+        history_rows = _available_history_rows(
+            history_by_competition.get(event["competition"], []), event
+        )
         finish_fn = (
             _finish_football_event if sport == FOOTBALL else _finish_basketball_event
         )
