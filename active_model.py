@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
+import config
 import model_training
 
 _CACHE_TTL_SECONDS = 60.0
@@ -92,6 +93,19 @@ def _sample_count(params: Dict[str, Any], home: str, away: str) -> int:
     return min(values)
 
 
+def _min_team_sample() -> int:
+    """The shared minimum completed-match count a trained artefact may use.
+
+    One threshold for both sports: it is the same number the historical feature
+    path already treats as sufficient evidence.
+    """
+    try:
+        value = int(getattr(config, "MIN_HISTORICAL_SAMPLE", 5))
+    except (TypeError, ValueError):
+        return 5
+    return value if value > 0 else 5
+
+
 def _provenance(artifact: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "model_version": artifact.get("version"),
@@ -149,9 +163,10 @@ def football_features(
     if league_home <= 0 or league_away <= 0:
         return None
     sample_count = _sample_count(params, home, away)
-    if sample_count <= 0:
-        # Without a real per-team sample the uncertainty model would be fed a
-        # fabricated count, so the artefact declines the fixture instead.
+    if sample_count < _min_team_sample():
+        # Without enough real per-team matches the uncertainty model would be fed
+        # a fabricated count, so the artefact declines the fixture instead. The
+        # stored count is used as-is and never substituted.
         return None
     features = {
         "home_attack": float(attack[home]),
@@ -198,7 +213,9 @@ def basketball_points(
     if league_avg <= 0 or margin_std <= 0:
         return None
     sample_count = _sample_count(params, home, away)
-    if sample_count <= 0:
+    if sample_count < _min_team_sample():
+        # The same minimum team evidence is required for basketball, so a thin
+        # estimate is declined instead of scored with an optimistic certainty.
         return None
     payload = {
         "expected_home": league_avg * float(offence[home]) * float(defence[away]) + home_edge / 2.0,

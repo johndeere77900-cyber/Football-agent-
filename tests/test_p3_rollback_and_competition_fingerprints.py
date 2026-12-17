@@ -9,6 +9,7 @@ Covers the two follow-up findings on PR #67:
 from __future__ import annotations
 
 import copy
+import datetime as _dt
 
 import pytest
 
@@ -18,22 +19,36 @@ import model_training as mt
 
 SPEED = {"min_train_samples": 20, "min_eval_samples": 10, "iterations": 25}
 
+# A status change needs the production validation minimum (300 samples), so the
+# corpora below produce more than that in one chronological validation period.
+_CORPUS_START = _dt.date(2015, 1, 1)
+_PROMOTION_CORPUS = 2600
 
-def _football_rows(count: int = 80):
+
+@pytest.fixture(autouse=True)
+def fresh_historical_source(monkeypatch):
+    """The promotion freshness gate reads current history; keep it offline."""
+
+    def load(sport, cutoff):
+        if sport == "basketball":
+            return _basketball_rows()
+        return _football_rows()
+
+    monkeypatch.setattr(mt, "load_rows", load)
+
+
+def _football_rows(count: int = _PROMOTION_CORPUS):
     teams = ["A", "B", "C", "D"]
     rows = []
     for index in range(count):
+        kickoff = _CORPUS_START + _dt.timedelta(days=index)
         rows.append(
             {
                 "fixture_id": index,
                 "source": "synthetic",
                 "league_id": 39,
                 "season": 2025,
-                "kickoff_at": (
-                    f"2025-01-{1 + index % 28:02d}T15:00:00+00:00"
-                    if index < 28
-                    else f"2025-02-{1 + index % 28:02d}T15:00:00+00:00"
-                ),
+                "kickoff_at": f"{kickoff.isoformat()}T15:00:00+00:00",
                 "status_short": "FT",
                 "home_team": teams[index % 4],
                 "away_team": teams[(index + 1) % 4],
@@ -46,16 +61,17 @@ def _football_rows(count: int = 80):
     return rows
 
 
-def _basketball_rows(count: int = 140):
+def _basketball_rows(count: int = _PROMOTION_CORPUS):
     rows = []
     for index in range(count):
+        kickoff = _CORPUS_START + _dt.timedelta(days=index)
         rows.append(
             {
                 "fixture_id": index,
                 "source": "synthetic",
                 "league_id": 1,
                 "season": 2025,
-                "kickoff_at": f"2025-01-{1 + index % 28:02d}T15:00:00+00:00",
+                "kickoff_at": f"{kickoff.isoformat()}T15:00:00+00:00",
                 "status_short": "FT",
                 "home_team": f"T{index % 10}",
                 "away_team": f"T{(index + 1) % 10}",
@@ -77,7 +93,7 @@ def _setup_two_verified():
     rows = _football_rows()
     ds1 = mt.build_dataset("football", rows, "2026-01-01")
     first = mt.train_candidate("football", ds1, settings=SPEED, persist=True)
-    mt.promote(first["version"])
+    mt.establish_baseline(first["version"], reason="test baseline")
 
     ds2 = mt.build_dataset("football", rows, "2026-01-02")
     second = mt.train_candidate(
@@ -198,7 +214,7 @@ def test_basketball_rollback_remains_unchanged():
     rows = _basketball_rows()
     ds1 = mt.build_dataset("basketball", rows, "2026-01-01")
     first = mt.train_candidate("basketball", ds1, settings=SPEED, persist=True)
-    mt.promote(first["version"])
+    mt.establish_baseline(first["version"], reason="test baseline")
 
     ds2 = mt.build_dataset("basketball", rows, "2026-01-02")
     second = mt.train_candidate(

@@ -137,6 +137,13 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 COMPETITION_MIN_ROWS = 300
 COMPETITION_MIN_MEDIAN_MATCHES = 8
 
+# The validation sample a production status change requires. This is a policy
+# constant, not a training setting: a training run may declare a smaller
+# evaluation minimum for an experiment and the artefact records that value, but
+# no caller and no stored metric can lower what promotion or baseline
+# establishment requires. Changing this number is a reviewed policy change.
+PRODUCTION_MIN_EVAL_SAMPLES = 300
+
 # Football completion statuses; basketball uses FT/AOT. Anything else (abandoned,
 # postponed, cancelled, interrupted) is excluded rather than treated as a result.
 FOOTBALL_COMPLETE_STATUSES = frozenset({"FT", "AET", "PEN"})
@@ -1102,32 +1109,132 @@ def compare_candidate(
     """
     settings = _settings(settings)
     reasons: List[str] = []
-    if not candidate or candidate.get("samples", 0) < int(settings["min_eval_samples"]):
+    min_samples = int(settings["min_eval_samples"])
+    candidate = candidate or {}
+    samples = candidate.get("samples")
+    if (
+        not isinstance(samples, int)
+        or isinstance(samples, bool)
+        or samples < min_samples
+    ):
         return {
             "promote": False,
             "decision": "insufficient_evidence",
             "reasons": [
-                f"evaluation sample {candidate.get('samples', 0) if candidate else 0} "
-                f"< required {settings['min_eval_samples']}"
+                f"evaluation sample {samples if samples is not None else 0} "
+                f"< required {min_samples}"
             ],
         }
-    if candidate.get("log_loss") is None:
-        return {"promote": False, "decision": "insufficient_evidence", "reasons": ["no log loss"]}
+    if not _is_finite_number(candidate.get("log_loss")):
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": ["CANDIDATE_NOT_SCORED: no finite log loss"],
+        }
+    if float(candidate["log_loss"]) < 0.0:
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": ["CANDIDATE_NEGATIVE_LOG_LOSS: log loss cannot be negative"],
+        }
+    candidate_metric_reasons = _accuracy_reasons(candidate, "CANDIDATE")
+    if candidate_metric_reasons:
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": candidate_metric_reasons,
+        }
+    # A dictionary is not evidence. Both models need usable per-competition
+    # blocks before any comparison, so an empty or malformed block cannot skip
+    # the competition gates.
+    candidate_competition_reasons = _competition_evidence_reasons(
+        candidate.get("by_competition"), "CANDIDATE", overall_samples=samples
+    )
+    if candidate_competition_reasons:
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": candidate_competition_reasons,
+        }
     if incumbent is None:
-        return {"promote": True, "decision": "no_incumbent", "reasons": ["first model for this sport"]}
+        # A missing incumbent is not a win. Nothing has been beaten yet, so a
+        # candidate cannot promote itself into production. A first model is
+        # established explicitly and separately (``establish_baseline``).
+        return {
+            "promote": False,
+            "decision": "no_incumbent",
+            "reasons": [
+                "no incumbent baseline for this sport; a candidate cannot be "
+                "promoted without a scored comparison"
+            ],
+        }
+    incumbent_samples = incumbent.get("samples")
+    if (
+        not isinstance(incumbent_samples, int)
+        or isinstance(incumbent_samples, bool)
+        or incumbent_samples <= 0
+    ):
+        return {
+            "promote": False,
+            "decision": "incumbent_unscored",
+            "reasons": ["INCUMBENT_INVALID_SAMPLES: incumbent sample count is not a positive whole number"],
+        }
     incumbent_loss = incumbent.get("log_loss")
-    if incumbent_loss is None:
-        return {"promote": True, "decision": "incumbent_unscored", "reasons": ["incumbent has no metric"]}
+    if not _is_finite_number(incumbent_loss):
+        return {
+            "promote": False,
+            "decision": "incumbent_unscored",
+            "reasons": ["incumbent has no comparable metric; cannot prove improvement"],
+        }
+    if float(incumbent_loss) < 0.0:
+        return {
+            "promote": False,
+            "decision": "incumbent_unscored",
+            "reasons": ["INCUMBENT_NEGATIVE_LOG_LOSS: incumbent log loss cannot be negative"],
+        }
+    incumbent_metric_reasons = _accuracy_reasons(incumbent, "INCUMBENT")
+    if incumbent_metric_reasons:
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": incumbent_metric_reasons,
+        }
+    incumbent_competition_reasons = _competition_evidence_reasons(
+        incumbent.get("by_competition"), "INCUMBENT", overall_samples=incumbent_samples
+    )
+    if incumbent_competition_reasons:
+        return {
+            "promote": False,
+            "decision": "insufficient_evidence",
+            "reasons": incumbent_competition_reasons,
+        }
     if candidate["log_loss"] > incumbent_loss + float(settings["log_loss_tolerance"]):
         reasons.append(
             f"log loss regressed: candidate {candidate['log_loss']:.4f} > "
             f"incumbent {incumbent_loss:.4f} + tolerance {settings['log_loss_tolerance']}"
         )
     tolerance = float(settings["competition_log_loss_tolerance"])
-    incumbent_by_comp = incumbent.get("by_competition") or {}
-    for league_id, metrics in (candidate.get("by_competition") or {}).items():
+    incumbent_by_comp = incumbent["by_competition"]
+    candidate_by_comp = candidate["by_competition"]
+    # Every competition either model was scored on must be present on both
+    # sides. A competition that exists for one model only is missing comparison
+    # evidence, which is refused rather than read as no regression.
+    for league_id in sorted(
+        set(candidate_by_comp) | set(incumbent_by_comp), key=str
+    ):
+        metrics = candidate_by_comp.get(league_id)
         reference = incumbent_by_comp.get(league_id)
-        if not reference or reference.get("log_loss") is None:
+        if reference is None:
+            reasons.append(
+                f"competition {league_id} has no incumbent comparison evidence; "
+                "a missing comparison is not a pass"
+            )
+            continue
+        if metrics is None:
+            reasons.append(
+                f"competition {league_id} has no candidate evidence, but the "
+                "incumbent was scored there; a missing comparison is not a pass"
+            )
             continue
         if metrics["samples"] < 30:
             continue
@@ -1146,6 +1253,277 @@ def compare_candidate(
             f"+ tolerance {settings['log_loss_tolerance']}"
         ],
     }
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        # An integer too large for a float is not a usable score, so reject it
+        # instead of letting conversion crash the promotion validation.
+        return False
+
+
+def _accuracy_reasons(metrics: Dict[str, Any], label: str) -> List[str]:
+    """Reasons an accuracy that is present is not a valid probability metric.
+
+    Accuracy is optional, but when it is stored it must be a finite number in
+    the inclusive range [0, 1]. A missing key is not an error; a present ``None``
+    or non-numeric value is.
+    """
+    if "accuracy" not in metrics:
+        return []
+    value = metrics.get("accuracy")
+    if not _is_finite_number(value):
+        return [f"{label}_NON_FINITE_ACCURACY"]
+    if float(value) < 0.0 or float(value) > 1.0:
+        return [f"{label}_ACCURACY_OUT_OF_RANGE"]
+    return []
+
+
+def _competition_evidence_reasons(
+    block: Any, label: str, *, overall_samples: Optional[int] = None
+) -> List[str]:
+    """Every reason a per-competition evidence block is not usable.
+
+    A dictionary alone proves nothing: it must hold at least one competition,
+    and each competition needs a positive whole-number sample that cannot
+    exceed the model's overall evaluation sample, a finite non-negative log
+    loss, and an accuracy in [0, 1] when one is present. ``NaN`` and both
+    infinities are rejected here, before a comparison can treat them as an
+    ordinary value.
+    """
+    if not isinstance(block, dict):
+        return [f"{label}_COMPETITION_EVIDENCE_NOT_A_DICT"]
+    if not block:
+        return [f"{label}_COMPETITION_EVIDENCE_EMPTY"]
+    reasons: List[str] = []
+    for league_id, metrics in block.items():
+        key = str(league_id)
+        if not key.strip():
+            reasons.append(f"{label}_COMPETITION_KEY_INVALID")
+            continue
+        if not isinstance(metrics, dict):
+            reasons.append(f"{label}_COMPETITION_{key}_MALFORMED")
+            continue
+        samples = metrics.get("samples")
+        if not isinstance(samples, int) or isinstance(samples, bool) or samples <= 0:
+            reasons.append(f"{label}_COMPETITION_{key}_INVALID_SAMPLES")
+        elif overall_samples is not None and samples > overall_samples:
+            reasons.append(
+                f"{label}_COMPETITION_{key}_SAMPLES_EXCEED_OVERALL"
+            )
+        loss = metrics.get("log_loss")
+        if not _is_finite_number(loss):
+            reasons.append(f"{label}_COMPETITION_{key}_NON_FINITE_LOG_LOSS")
+        elif float(loss) < 0.0:
+            reasons.append(f"{label}_COMPETITION_{key}_NEGATIVE_LOG_LOSS")
+        if "accuracy" in metrics:
+            accuracy = metrics.get("accuracy")
+            if not _is_finite_number(accuracy):
+                reasons.append(f"{label}_COMPETITION_{key}_NON_FINITE_ACCURACY")
+            elif float(accuracy) < 0.0 or float(accuracy) > 1.0:
+                reasons.append(f"{label}_COMPETITION_{key}_ACCURACY_OUT_OF_RANGE")
+    return reasons
+
+
+def production_gate_settings() -> Dict[str, Any]:
+    """The approved comparison policy a production status change is judged by.
+
+    Built from the module defaults, never from caller overrides, so a training
+    or experimental setting cannot loosen a promotion tolerance.
+    """
+    settings = _settings()
+    settings["min_eval_samples"] = PRODUCTION_MIN_EVAL_SAMPLES
+    return settings
+
+
+def promotion_evidence(
+    artifact: Dict[str, Any],
+    settings: Optional[Dict[str, Any]] = None,
+    *,
+    require_incumbent: bool = True,
+) -> Dict[str, Any]:
+    """Check the stored evidence a status change must rest on, or fail closed.
+
+    Promotion reads the *stored* metrics, so it must reject an artefact with no
+    out-of-time period, too small a sample, no score, no per-competition
+    evidence, or an incumbent that was never scored on the same fixtures. A
+    first model instead needs a genuine ``no_incumbent`` evaluation; that is why
+    ``require_incumbent=False`` is used only by ``establish_baseline``.
+
+    ``settings`` is accepted for call compatibility only. The required sample is
+    ``PRODUCTION_MIN_EVAL_SAMPLES``; the artefact's own ``min_eval_samples`` can
+    raise that requirement but never lower it.
+    """
+    metrics = artifact.get("metrics") if isinstance(artifact, dict) else None
+    required, stored_minimum = _production_required_samples(metrics)
+    if not isinstance(metrics, dict):
+        return {
+            "ok": False,
+            "reasons": ["NO_EVALUATION_METRICS"],
+            "required_samples": required,
+        }
+    reasons: List[str] = []
+    if metrics.get("primary_evaluation") != "validation":
+        reasons.append("NO_OUT_OF_TIME_EVALUATION_PERIOD")
+    samples = metrics.get("samples")
+    if not isinstance(samples, int) or isinstance(samples, bool) or samples < required:
+        reasons.append(f"INSUFFICIENT_EVALUATION_SAMPLE (needs {required})")
+    if not _is_finite_number(metrics.get("log_loss")):
+        reasons.append("CANDIDATE_NOT_SCORED")
+    elif float(metrics["log_loss"]) < 0.0:
+        reasons.append("CANDIDATE_NEGATIVE_LOG_LOSS")
+    reasons.extend(_accuracy_reasons(metrics, "CANDIDATE"))
+    candidate_samples_valid = (
+        isinstance(samples, int) and not isinstance(samples, bool) and samples > 0
+    )
+    competition_reasons = _competition_evidence_reasons(
+        metrics.get("by_competition"),
+        "CANDIDATE",
+        overall_samples=samples if candidate_samples_valid else None,
+    )
+    if competition_reasons:
+        reasons.append("NO_PER_COMPETITION_EVIDENCE")
+        reasons.extend(competition_reasons)
+    expected_decision = "candidate_better_or_equal" if require_incumbent else "no_incumbent"
+    decision = metrics.get("decision")
+    if decision != expected_decision:
+        reasons.append(f"DECISION_{str(decision).upper() or 'MISSING'}")
+    if require_incumbent:
+        if metrics.get("decision_promote") is not True:
+            reasons.append("DECISION_DID_NOT_AUTHORISE_PROMOTION")
+        incumbent = metrics.get("incumbent_on_validation")
+        if not isinstance(incumbent, dict):
+            reasons.append("NO_INCUMBENT_COMPARISON")
+        else:
+            if metrics.get("incumbent_evaluation_period") != "validation":
+                reasons.append("INCUMBENT_NOT_SCORED_ON_VALIDATION")
+            incumbent_samples = incumbent.get("samples")
+            if (
+                not isinstance(incumbent_samples, int)
+                or isinstance(incumbent_samples, bool)
+                or incumbent_samples < required
+            ):
+                reasons.append(f"INSUFFICIENT_INCUMBENT_EVIDENCE (needs {required})")
+            if not _is_finite_number(incumbent.get("log_loss")):
+                reasons.append("INCUMBENT_UNSCORED")
+            elif float(incumbent["log_loss"]) < 0.0:
+                reasons.append("INCUMBENT_NEGATIVE_LOG_LOSS")
+            reasons.extend(_accuracy_reasons(incumbent, "INCUMBENT"))
+            incumbent_samples_valid = (
+                isinstance(incumbent_samples, int)
+                and not isinstance(incumbent_samples, bool)
+                and incumbent_samples > 0
+            )
+            incumbent_competition_reasons = _competition_evidence_reasons(
+                incumbent.get("by_competition"),
+                "INCUMBENT",
+                overall_samples=(
+                    incumbent_samples if incumbent_samples_valid else None
+                ),
+            )
+            if incumbent_competition_reasons:
+                reasons.append("NO_INCUMBENT_PER_COMPETITION_EVIDENCE")
+                reasons.extend(incumbent_competition_reasons)
+        verification = metrics.get("incumbent_verification")
+        if not isinstance(verification, dict) or verification.get("verified") is not True:
+            reasons.append("INCUMBENT_UNVERIFIED")
+    return {
+        "ok": not reasons,
+        "reasons": reasons,
+        "required_samples": required,
+        "stored_minimum": stored_minimum,
+        "decision": decision,
+    }
+
+
+def _production_required_samples(metrics: Any) -> Tuple[int, Optional[int]]:
+    """The sample a production status change needs, and the stored minimum.
+
+    A stored ``min_eval_samples`` can only raise the bar. A candidate trained
+    under a small experimental minimum is still judged by the production floor.
+    """
+    stored = None
+    if isinstance(metrics, dict):
+        value = metrics.get("min_eval_samples")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            stored = value
+    return max(PRODUCTION_MIN_EVAL_SAMPLES, stored or 0), stored
+
+
+def recompute_promotion_decision(
+    artifact: Dict[str, Any],
+    incumbent: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Re-derive the candidate-versus-incumbent decision from stored metrics.
+
+    A stored ``decision`` or ``decision_promote`` string is metadata, not proof.
+    The comparison is re-run from the stored validation metrics under the
+    approved policy, and the candidate must have evaluated the incumbent that is
+    active now. A decision that does not reproduce is refused.
+    """
+    active_version = (incumbent or {}).get("version")
+    metrics = artifact.get("metrics") if isinstance(artifact, dict) else None
+    if not isinstance(metrics, dict):
+        return {
+            "ok": False,
+            "reasons": ["NO_EVALUATION_METRICS"],
+            "decision": None,
+        }
+    reasons: List[str] = []
+    stored_incumbent = metrics.get("incumbent_on_validation")
+    if not isinstance(stored_incumbent, dict):
+        stored_incumbent = {}
+    if artifact.get("parent_version") != active_version:
+        reasons.append(
+            f"PARENT_VERSION_MISMATCH (candidate parent "
+            f"{artifact.get('parent_version')!r}, active incumbent {active_version!r})"
+        )
+    evaluated_against = stored_incumbent.get("version")
+    if evaluated_against != active_version:
+        reasons.append(
+            f"INCUMBENT_CHANGED_SINCE_EVALUATION (evaluated against "
+            f"{evaluated_against!r}, active incumbent {active_version!r}); "
+            "retrain and re-evaluate against the current incumbent"
+        )
+    gate = production_gate_settings()
+    # The stored blocks are passed through unchanged: a malformed block must
+    # reach the validation, not be flattened into an empty one.
+    candidate_metrics = {
+        "samples": metrics.get("samples"),
+        "log_loss": metrics.get("log_loss"),
+        "by_competition": metrics.get("by_competition"),
+    }
+    if "accuracy" in metrics:
+        candidate_metrics["accuracy"] = metrics.get("accuracy")
+    incumbent_metrics = {
+        "samples": stored_incumbent.get("samples"),
+        "log_loss": stored_incumbent.get("log_loss"),
+        "by_competition": stored_incumbent.get("by_competition"),
+    }
+    if "accuracy" in stored_incumbent:
+        incumbent_metrics["accuracy"] = stored_incumbent.get("accuracy")
+    recomputed = compare_candidate(candidate_metrics, incumbent_metrics, gate)
+    if not recomputed["promote"]:
+        reasons.append(
+            f"RECOMPUTED_DECISION_{str(recomputed['decision']).upper()}: "
+            + "; ".join(str(reason) for reason in recomputed["reasons"])
+        )
+    if metrics.get("decision") != recomputed["decision"]:
+        reasons.append(
+            f"STORED_DECISION_MISMATCH (stored {metrics.get('decision')!r}, "
+            f"recomputed {recomputed['decision']!r})"
+        )
+    if metrics.get("decision_promote") is not recomputed["promote"]:
+        reasons.append(
+            "STORED_DECISION_FLAG_MISMATCH (stored "
+            f"{metrics.get('decision_promote')!r}, recomputed "
+            f"{recomputed['promote']!r})"
+        )
+    return {"ok": not reasons, "reasons": reasons, "decision": recomputed}
 
 
 # ------------------------------------------------------------------- registry
@@ -1322,8 +1700,8 @@ def _set_status(version: str, status: str) -> None:
         conn.close()
 
 
-def promote(version: str) -> Dict[str, Any]:
-    """Atomically make one candidate the active model and retire the incumbent."""
+def _activation_candidate(version: str) -> Dict[str, Any]:
+    """Load a version that may change production status, or fail closed."""
     candidate = get_artifact(version)
     if candidate is None:
         raise TrainingError(f"unknown model version: {version}")
@@ -1336,7 +1714,17 @@ def promote(version: str) -> Dict[str, Any]:
                 f"version {version} is not a verified {FOOTBALL_LIVE_TARGET}-trained "
                 f"football model (found {provenance!r}); retrain it before promotion."
             )
-    incumbent = active_artifact(candidate["sport"])
+    return candidate
+
+
+def _activate_candidate(
+    version: str,
+    candidate: Dict[str, Any],
+    incumbent: Optional[Dict[str, Any]],
+    *,
+    reason: str,
+) -> Dict[str, Any]:
+    """Atomically swap status and append activation history for one version."""
     # The instant the incumbent stops being production and the candidate starts.
     # It is recorded as an activation interval, never inferred later from status.
     promoted_at = _now()
@@ -1395,7 +1783,7 @@ def promote(version: str) -> Dict[str, Any]:
                 version,
                 candidate["sport"],
                 activated_at=promoted_at,
-                reason="promote",
+                reason=reason,
                 connection=(conn, db_type),
             )
             if not model_activation.activation_is_persisted(
@@ -1432,6 +1820,88 @@ def promote(version: str) -> Dict[str, Any]:
         "activation": activation,
         "previous_deactivation": deactivation,
     }
+
+
+def promote(version: str, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Promote one candidate over a verified, scored incumbent.
+
+    A promotion needs all of these, and refuses the version otherwise:
+
+    * an active baseline model for the sport (a first model is established with
+      ``establish_baseline``, never by promoting an uncompared candidate);
+    * stored evaluation evidence at or above the production minimum, with both
+      the candidate and the incumbent scored out of time on the same fixtures;
+    * a decision that reproduces from the stored metrics under the approved
+      policy, taken against the incumbent that is active now;
+    * a dataset fingerprint that still matches the data rebuilt at the
+      candidate's training cutoff, so a late-arriving result cannot be hidden.
+
+    A direct call therefore goes through exactly the same gates as
+    ``run_training(promote_if_better=True)``.
+    """
+    candidate = _activation_candidate(version)
+    incumbent = active_artifact(candidate["sport"])
+    if incumbent is None:
+        raise TrainingError(
+            f"no active {candidate['sport']} baseline exists; a candidate cannot "
+            "be promoted without a scored comparison. Establish the baseline "
+            "explicitly first."
+        )
+    if incumbent["version"] == version:
+        raise TrainingError(f"version {version} is already the active model")
+    evidence = promotion_evidence(candidate, settings, require_incumbent=True)
+    if not evidence["ok"]:
+        raise TrainingError(
+            f"version {version} has no valid promotion evidence: "
+            + "; ".join(evidence["reasons"])
+        )
+    # The stored decision is not trusted: it is recomputed from the stored
+    # metrics and bound to the incumbent that is active now.
+    recomputed = recompute_promotion_decision(candidate, incumbent)
+    if not recomputed["ok"]:
+        raise TrainingError(
+            f"version {version} has no valid promotion decision: "
+            + "; ".join(recomputed["reasons"])
+        )
+    verify_candidate_freshness(candidate)
+    return _activate_candidate(version, candidate, incumbent, reason="promote")
+
+
+def establish_baseline(
+    version: str,
+    *,
+    reason: str,
+    settings: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Make the first scored, verified model of a sport the production baseline.
+
+    This is the only way a model with no incumbent can become active. It is an
+    explicit operator act with a recorded reason, not an automatic promotion: the
+    candidate must still carry a real out-of-time evaluation, a verified target
+    and a fresh fingerprint. Afterwards every further model must beat it through
+    ``promote``.
+    """
+    if not str(reason or "").strip():
+        raise TrainingError("establishing a baseline requires an explicit reason")
+    candidate = _activation_candidate(version)
+    if candidate["status"] != "candidate":
+        raise TrainingError(
+            f"version {version} has status {candidate['status']!r}; only a candidate "
+            "can be established as the baseline"
+        )
+    if active_artifact(candidate["sport"]) is not None:
+        raise TrainingError(
+            f"an active {candidate['sport']} model already exists; use promote() "
+            "with a scored comparison"
+        )
+    evidence = promotion_evidence(candidate, settings, require_incumbent=False)
+    if not evidence["ok"]:
+        raise TrainingError(
+            f"version {version} has no valid baseline evidence: "
+            + "; ".join(evidence["reasons"])
+        )
+    verify_candidate_freshness(candidate)
+    return _activate_candidate(version, candidate, None, reason=f"baseline: {reason}")
 
 
 def rollback(sport: str, reason: str, expected_active_version: Optional[str] = None) -> Dict[str, Any]:
@@ -1619,14 +2089,19 @@ def train_candidate(
     # afterwards and reported on its own; it never feeds the promotion gate, so
     # no amount of holdout knowledge can influence which model is chosen.
     incumbent_metrics: Optional[Dict[str, Any]] = None
+    incumbent_period: Optional[str] = None
     if incumbent and isinstance(incumbent.get("params"), dict):
         # Re-score the incumbent on this candidate's validation rows so the two
         # models are compared over an identical period on identical fixtures.
         incumbent_metrics = evaluate_model(incumbent["params"], sport, split["validation"])
         incumbent_metrics["version"] = incumbent.get("version")
         incumbent_metrics["evaluation"] = "validation"
+        incumbent_period = "validation"
     elif incumbent:
         incumbent_metrics = incumbent.get("metrics")
+        # Stored metrics were scored on an unknown period, so they cannot prove
+        # a same-fixture comparison. The promotion gate refuses them later.
+        incumbent_period = "stored_metrics"
     decision = compare_candidate(validation, incumbent_metrics, settings)
 
     dataset_fingerprint = fingerprint_for(dataset, model_target)
@@ -1654,7 +2129,10 @@ def train_candidate(
             "dataset_rows": dataset.get("row_count"),
             "train_samples": len(split["train"]),
             "decision": decision["decision"],
+            "decision_promote": bool(decision["promote"]),
             "decision_reasons": decision["reasons"],
+            "incumbent_evaluation_period": incumbent_period,
+            "min_eval_samples": int(settings["min_eval_samples"]),
         },
         "parent_version": (incumbent or {}).get("version"),
         "feature_version": getattr(config, "FEATURE_VERSION", None),
@@ -1694,7 +2172,11 @@ def run_training(
     """End-to-end: build the frozen dataset, train, gate, optionally promote."""
     if rows is None:
         rows = load_rows(sport, cutoff)
-    dataset = build_dataset(sport, rows, cutoff)
+    rows = list(rows)
+    # The stored provider payload carries the score breakdown an AET/PEN fixture
+    # needs for its regulation target. The normal database path must supply it,
+    # otherwise those rows silently lose their 90-minute score.
+    dataset = build_dataset(sport, rows, cutoff, raw_rows=raw_rows_mapping(rows))
     incumbent = active_artifact(sport)
     result = train_candidate(
         sport,
@@ -1705,6 +2187,7 @@ def run_training(
     )
     if (
         promote_if_better
+        and incumbent is not None
         and result.get("status") == "trained"
         and result["decision"]["promote"]
     ):
@@ -1719,13 +2202,14 @@ def run_training(
 _ROW_SQL = {
     FOOTBALL: (
         "SELECT fixture_id, league_id, season, kickoff_at, status_short, home_team,"
-        " away_team, home_goals, away_goals, canonical_home_id, canonical_away_id, source"
+        " away_team, home_goals, away_goals, canonical_home_id, canonical_away_id, source,"
+        " raw_json"
         " FROM historical_fixtures WHERE kickoff_at < %s AND home_goals IS NOT NULL"
         " AND away_goals IS NOT NULL ORDER BY kickoff_at"
     ),
     BASKETBALL: (
         "SELECT game_id, league_id, season, game_date, status_short, home_team,"
-        " away_team, home_points, away_points, home_team_id, away_team_id, source"
+        " away_team, home_points, away_points, home_team_id, away_team_id, source, raw_json"
         " FROM historical_basketball_games WHERE game_date < %s AND home_points IS NOT NULL"
         " AND away_points IS NOT NULL ORDER BY game_date"
     ),
@@ -1734,17 +2218,24 @@ _ROW_FIELDS = {
     FOOTBALL: [
         "fixture_id", "league_id", "season", "kickoff_at", "status_short", "home_team",
         "away_team", "home_goals", "away_goals", "canonical_home_id", "canonical_away_id",
-        "source",
+        "source", "raw_json",
     ],
     BASKETBALL: [
         "game_id", "league_id", "season", "game_date", "status_short", "home_team",
         "away_team", "home_points", "away_points", "home_team_id", "away_team_id", "source",
+        "raw_json",
     ],
 }
 
 
 def load_rows(sport: str, cutoff: str) -> List[Dict[str, Any]]:
-    """Read completed historical rows before ``cutoff`` from the configured DB."""
+    """Read completed historical rows before ``cutoff`` from the configured DB.
+
+    The stored provider payload (``raw_json``) is read with the row so a later
+    AET/PEN fixture can recover its regulation score. A PostgreSQL JSONB value
+    arrives as a dict and a SQLite TEXT value arrives as a JSON string; both are
+    decoded by :func:`raw_rows_mapping`, never guessed.
+    """
     if sport not in _ROW_SQL:
         raise TrainingError(f"unsupported sport: {sport}")
     conn, db_type = _connect()
@@ -1757,6 +2248,92 @@ def load_rows(sport: str, cutoff: str) -> List[Dict[str, Any]]:
         conn.close()
     fields = _ROW_FIELDS[sport]
     return [dict(zip(fields, row)) for row in rows]
+
+
+def _decode_raw_payload(value: Any) -> Optional[Dict[str, Any]]:
+    """Decode one stored provider payload. Never invents one from a bad value."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return decoded if isinstance(decoded, dict) else None
+    return None
+
+
+def raw_rows_mapping(
+    rows: Iterable[Dict[str, Any]],
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Map ``(source, fixture_id)`` to the stored provider payload.
+
+    This is the shape ``build_dataset`` expects. Rows with no readable payload
+    are omitted, which leaves their regulation target unavailable rather than
+    fabricated.
+    """
+    payloads: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for row in rows:
+        fixture_id = row.get("fixture_id")
+        if fixture_id is None:
+            fixture_id = row.get("game_id")
+        if fixture_id is None:
+            continue
+        payload = _decode_raw_payload(row.get("raw_json"))
+        if payload is None:
+            continue
+        payloads[(str(row.get("source") or ""), str(fixture_id))] = payload
+    return payloads
+
+
+def rebuild_fingerprint(
+    sport: str, cutoff: str, target: Optional[str] = None
+) -> str:
+    """Fingerprint of the dataset rebuilt at ``cutoff`` from current history."""
+    if sport not in SUPPORTED_SPORTS:
+        raise TrainingError(f"unsupported sport: {sport}")
+    rows = load_rows(sport, cutoff)
+    dataset = build_dataset(sport, rows, cutoff, raw_rows=raw_rows_mapping(rows))
+    return fingerprint_for(dataset, target)
+
+
+def _artifact_target(artifact: Dict[str, Any]) -> str:
+    sport = str(artifact.get("sport") or "")
+    if sport == FOOTBALL:
+        declared = (artifact.get("params") or {}).get("training_target")
+        if declared in historical_target_policy.FIT_TARGETS:
+            return declared
+        return FOOTBALL_LIVE_TARGET
+    return DEFAULT_FIT_TARGET.get(sport, "final")
+
+
+def verify_candidate_freshness(artifact: Dict[str, Any]) -> Dict[str, Any]:
+    """Prove a candidate's fingerprint still describes the data at its cutoff.
+
+    A fixture that completed late but carries an earlier kickoff changes the set
+    of rows the candidate should have been fitted on. The fingerprint is rebuilt
+    from current history (with the raw-score evidence) and compared with the
+    stored value. A mismatch is final: the candidate is stale and must be
+    retrained and re-evaluated. Nothing is silently rewritten.
+    """
+    version = artifact.get("version")
+    cutoff = artifact.get("training_cutoff")
+    stored = artifact.get("dataset_fingerprint")
+    if not cutoff or not stored:
+        raise TrainingError(
+            f"version {version} has no stored cutoff/fingerprint; freshness cannot be proven"
+        )
+    target = _artifact_target(artifact)
+    current = rebuild_fingerprint(str(artifact.get("sport")), str(cutoff), target)
+    if str(stored) != current:
+        raise TrainingError(
+            f"version {version} is stale: its stored {target} fingerprint no longer "
+            "matches the data rebuilt at its training cutoff; retrain and "
+            "re-evaluate it before promotion"
+        )
+    return {"fingerprint": current, "target": target, "cutoff": str(cutoff)}
 
 
 def _wilson_interval(correct: int, samples: int, z: float = 1.96) -> Tuple[float, float]:
@@ -1946,9 +2523,17 @@ __all__ = [
     "get_artifact",
     "active_artifact",
     "promote",
+    "establish_baseline",
+    "PRODUCTION_MIN_EVAL_SAMPLES",
+    "production_gate_settings",
+    "promotion_evidence",
+    "recompute_promotion_decision",
+    "verify_candidate_freshness",
+    "rebuild_fingerprint",
     "rollback",
     "train_candidate",
     "run_training",
     "load_rows",
+    "raw_rows_mapping",
     "primary_pick_report",
 ]
