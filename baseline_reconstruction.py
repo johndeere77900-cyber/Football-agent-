@@ -404,24 +404,47 @@ def _artifact_snapshot(artifact: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _available_history_rows(
-    history_rows: Sequence[Any], event: Dict[str, Any]
-) -> List[Any]:
-    """Filter out rows whose optional availability timestamp is not known in time.
+def _history_row_kickoff(row: Any) -> Optional[str]:
+    if not isinstance(row, dict):
+        return None
+    fixture = row.get("fixture")
+    if isinstance(fixture, dict):
+        return fixture.get("date")
+    return row.get("date")
 
-    Legacy in-memory rows do not carry ``_available_at`` and keep the original
-    kickoff-only behaviour. Dataset adapter rows carry ``_available_at`` (their
-    validated fetched_at timestamp); such a row may enter feature history only
-    when that timestamp is strictly before the evaluation event kickoff.
+
+def _available_history_rows(
+    history_rows: Sequence[Any],
+    event: Dict[str, Any],
+    *,
+    strict: bool = False,
+) -> List[Any]:
+    """Filter history rows by the point-in-time availability contract.
+
+    Strict mode (required for pipeline-backed rows) requires every row to be a
+    mapping with a valid, timezone-aware ``_available_at`` timestamp strictly
+    before the evaluation kickoff. Both the historical kickoff and the
+    availability timestamp must be strictly before that kickoff.
+
+    Legacy mode keeps the old kickoff-only behaviour for rows that do not carry
+    ``_available_at``. Rows that do carry it are always filtered.
     """
     filtered: List[Any] = []
     kickoff_dt = event.get("kickoff_dt")
     for row in history_rows:
-        if not isinstance(row, dict) or "_available_at" not in row:
-            filtered.append(row)
+        if not isinstance(row, dict):
+            continue
+        if "_available_at" not in row:
+            if not strict:
+                filtered.append(row)
             continue
         available_dt = time_utils.parse_utc_datetime(row.get("_available_at"))
         if available_dt is None or kickoff_dt is None or available_dt >= kickoff_dt:
+            continue
+        historical_kickoff_dt = time_utils.parse_utc_datetime(
+            _history_row_kickoff(row)
+        )
+        if historical_kickoff_dt is None or historical_kickoff_dt >= kickoff_dt:
             continue
         filtered.append(row)
     return filtered
@@ -924,6 +947,7 @@ def _reconstruct(
     seed: int = 20260101,
     include_records: bool = False,
     repository_commit: Optional[str] = None,
+    strict_availability: Optional[bool] = None,
 ) -> Dict[str, Any]:
     if sport not in SUPPORTED_SPORTS:
         raise ValueError(f"unsupported sport: {sport!r}")
@@ -953,6 +977,22 @@ def _reconstruct(
 
     rows = list(rows)
     _assert_row_sport(sport, rows)
+    pipeline_backed = any(
+        isinstance(row, dict)
+        and (
+            "_dataset_event_key" in row
+            or row.get("_requires_availability") is True
+        )
+        for row in rows
+    )
+    if strict_availability is None:
+        strict_availability = pipeline_backed
+    elif not isinstance(strict_availability, bool):
+        raise ValueError("strict_availability must be a boolean when provided.")
+    elif pipeline_backed and not strict_availability:
+        raise ValueError(
+            "pipeline-backed rows require strict point-in-time availability checks."
+        )
     params, training_cutoff_text, training_cutoff_dt = _validate_candidate_artifact(
         sport, candidate_artifact
     )
@@ -1032,7 +1072,9 @@ def _reconstruct(
             _exclude(event["row_index"], event["row"], "DUPLICATE_EVENT_KEY")
             continue
         history_rows = _available_history_rows(
-            history_by_competition.get(event["competition"], []), event
+            history_by_competition.get(event["competition"], []),
+            event,
+            strict=strict_availability,
         )
         finish_fn = (
             _finish_football_event if sport == FOOTBALL else _finish_basketball_event
@@ -1185,6 +1227,14 @@ def _reconstruct(
             "exact_historical_reproduction": False,
             "sport": sport,
             "candidate_training_cutoff": training_cutoff_text,
+            "availability_contract": {
+                "strict": bool(strict_availability),
+                "pipeline_backed": bool(pipeline_backed),
+                "rule": (
+                    "historical kickoff and _available_at must both be strictly "
+                    "before the evaluation event kickoff"
+                ),
+            },
             "training_cutoff_rule": (
                 "Evaluation events must have kickoff at or after the candidate "
                 "training cutoff; model_training.build_dataset rejects rows at "
@@ -1279,6 +1329,7 @@ def reconstruct_football(
     seed: int = 20260101,
     include_records: bool = False,
     repository_commit: Optional[str] = None,
+    strict_availability: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Reconstruct the football legacy v3.0.0 incumbent and compare a candidate."""
     return _reconstruct(
@@ -1292,6 +1343,7 @@ def reconstruct_football(
         seed=seed,
         include_records=include_records,
         repository_commit=repository_commit,
+        strict_availability=strict_availability,
     )
 
 
@@ -1306,6 +1358,7 @@ def reconstruct_basketball(
     seed: int = 20260101,
     include_records: bool = False,
     repository_commit: Optional[str] = None,
+    strict_availability: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Reconstruct the basketball legacy v3.0.0 incumbent and compare a candidate."""
     return _reconstruct(
@@ -1319,6 +1372,7 @@ def reconstruct_basketball(
         seed=seed,
         include_records=include_records,
         repository_commit=repository_commit,
+        strict_availability=strict_availability,
     )
 
 
@@ -1334,6 +1388,7 @@ def reconstruct_baseline(
     seed: int = 20260101,
     include_records: bool = False,
     repository_commit: Optional[str] = None,
+    strict_availability: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Dispatch reconstruction for one sport; sports cannot be mixed."""
     if sport == FOOTBALL:
@@ -1347,6 +1402,7 @@ def reconstruct_baseline(
             seed=seed,
             include_records=include_records,
             repository_commit=repository_commit,
+            strict_availability=strict_availability,
         )
     if sport == BASKETBALL:
         return reconstruct_basketball(
@@ -1359,6 +1415,7 @@ def reconstruct_baseline(
             seed=seed,
             include_records=include_records,
             repository_commit=repository_commit,
+            strict_availability=strict_availability,
         )
     raise ValueError(f"unsupported sport: {sport!r}")
 

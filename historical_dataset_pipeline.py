@@ -81,6 +81,10 @@ REASON_INVALID_AVAILABILITY = "INVALID_AVAILABILITY_TIMESTAMP"
 REASON_MISSING_TEAM_IDENTITY = "MISSING_TEAM_IDENTITY"
 REASON_INVALID_TEAM_IDENTITY = "INVALID_TEAM_IDENTITY"
 REASON_UNRESOLVED_CANONICAL = "UNRESOLVED_CANONICAL_IDENTITY"
+REASON_UNKNOWN_CANONICAL = "UNKNOWN_CANONICAL_IDENTITY"
+REASON_IDENTITY_MAPPING_CONFLICT = "CONFLICTING_IDENTITY_MAPPING"
+REASON_IDENTITY_CANONICAL_MISMATCH = "CANONICAL_IDENTITY_MAPPING_MISMATCH"
+REASON_MISSING_IDENTITY_MAPPING = "MISSING_IDENTITY_SNAPSHOT_ENTRY"
 REASON_INVALID_CANONICAL = "INVALID_CANONICAL_IDENTITY"
 REASON_NOT_SETTLED = "NOT_SETTLED"
 REASON_AMBIGUOUS_TARGET = "AMBIGUOUS_OR_MISSING_TARGET"
@@ -225,15 +229,115 @@ def _parse_raw_payload(value: Any) -> Tuple[Any, Optional[str]]:
     return None, REASON_MISSING_RAW_PAYLOAD
 
 
-def _identity_index(identity_rows: Iterable[Mapping[str, Any]]) -> Dict[Tuple[str, str, str], str]:
+def _normalize_identity_row(row: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(row, Mapping):
+        return None
+    sport = str(row.get("sport") or "").strip().lower()
+    canonical = _text(row.get("canonical_id"))
+    provider = str(row.get("provider") or "").strip().lower()
+    provider_id = _text(row.get("provider_team_id"))
+    if not (sport and canonical and provider and provider_id):
+        return None
+    return _jsonable(
+        {
+            "sport": sport,
+            "canonical_id": canonical,
+            "provider": provider,
+            "provider_team_id": provider_id,
+            "normalized_name": row.get("normalized_name"),
+            "display_name": row.get("display_name"),
+            "league_id": row.get("league_id"),
+        }
+    )
+
+
+def _build_identity_snapshot(
+    sport: str, identity_rows: Iterable[Any]
+) -> Dict[str, Any]:
+    """Build a strict, sport-isolated identity index from the exported snapshot.
+
+    Duplicate identical mappings are recorded. Conflicting mappings (one
+    provider key mapped to different canonical IDs) are never overwritten.
+    """
+    rows: List[Dict[str, Any]] = []
+    malformed = 0
+    ignored_other_sport = 0
+    occurrences: Dict[Tuple[str, str, str], Dict[str, int]] = {}
+    known_canonicals: set = set()
+    for raw in identity_rows:
+        normalized = _normalize_identity_row(raw)
+        if normalized is None:
+            malformed += 1
+            continue
+        if normalized["sport"] != sport:
+            ignored_other_sport += 1
+            continue
+        rows.append(normalized)
+        known_canonicals.add(normalized["canonical_id"])
+        key = (
+            sport,
+            normalized["provider"],
+            normalized["provider_team_id"],
+        )
+        counts = occurrences.setdefault(key, {})
+        counts[normalized["canonical_id"]] = (
+            counts.get(normalized["canonical_id"], 0) + 1
+        )
+    rows.sort(
+        key=lambda item: (
+            str(item.get("sport") or ""),
+            str(item.get("provider") or ""),
+            str(item.get("provider_team_id") or ""),
+            str(item.get("canonical_id") or ""),
+        )
+    )
     index: Dict[Tuple[str, str, str], str] = {}
+    conflicts: set = set()
+    duplicate_identical: set = set()
+    for key, counts in occurrences.items():
+        if len(counts) > 1:
+            conflicts.add(key)
+        elif next(iter(counts.values())) > 1:
+            duplicate_identical.add(key)
+            index[key] = next(iter(counts))
+        else:
+            index[key] = next(iter(counts))
+
+    def _issue(key: Tuple[str, str, str]) -> Dict[str, Any]:
+        return {
+            "sport": key[0],
+            "provider": key[1],
+            "provider_team_id": key[2],
+            "canonical_ids": sorted(occurrences[key]),
+        }
+
+    issues = {
+        "duplicate_identical_mappings": [_issue(key) for key in sorted(duplicate_identical)],
+        "conflicting_mappings": [_issue(key) for key in sorted(conflicts)],
+        "malformed_rows": malformed,
+        "ignored_other_sport_rows": ignored_other_sport,
+    }
+    return {
+        "sport": sport,
+        "rows": rows,
+        "index": index,
+        "canonical_ids": frozenset(known_canonicals),
+        "conflicts": frozenset(conflicts),
+        "duplicate_identical": frozenset(duplicate_identical),
+        "issues": issues,
+    }
+
+
+def _identity_index(identity_rows: Iterable[Mapping[str, Any]]) -> Dict[Tuple[str, str, str], str]:
+    """Compatibility helper returning only non-conflicting mappings."""
+    grouped: Dict[str, List[Mapping[str, Any]]] = {}
     for row in identity_rows:
-        sport = str(row.get("sport") or "").strip().lower()
-        canonical = _text(row.get("canonical_id"))
-        provider = str(row.get("provider") or "").strip().lower()
-        provider_id = _text(row.get("provider_team_id"))
-        if sport and canonical and provider and provider_id:
-            index[(sport, provider, provider_id)] = canonical
+        if isinstance(row, Mapping):
+            grouped.setdefault(str(row.get("sport") or "").strip().lower(), []).append(row)
+    index: Dict[Tuple[str, str, str], str] = {}
+    for sport in grouped:
+        snapshot = _build_identity_snapshot(sport, grouped[sport])
+        index.update(snapshot["index"])
     return index
 
 
@@ -265,24 +369,49 @@ def _provider_candidates(raw_payload: Any, source: str, record: Mapping[str, Any
 
 def _resolve_canonical(
     sport: str,
-    index: Mapping[Tuple[str, str, str], str],
+    snapshot: Mapping[str, Any],
     raw_payload: Any,
     source: str,
     team_id: Any,
     stored_canonical: Any,
     record: Mapping[str, Any],
-) -> Optional[str]:
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve one team identity against the verified snapshot only.
+
+    A stored canonical ID is never trusted on its own. It must be present in
+    the snapshot and must agree with the unique provider mapping.
+    """
     stored = _text(stored_canonical)
-    if stored:
-        return stored
+    known = snapshot["canonical_ids"]
+    if stored and stored not in known:
+        return None, REASON_UNKNOWN_CANONICAL
     team_id_text = _text(team_id)
     if not team_id_text:
-        return None
-    for provider in _provider_candidates(raw_payload, source, record):
-        canonical = index.get((sport, provider, team_id_text))
-        if canonical:
-            return canonical
-    return None
+        return None, REASON_MISSING_TEAM_IDENTITY
+    providers = _provider_candidates(raw_payload, source, record)
+    resolved_values: set = set()
+    conflicts = snapshot["conflicts"]
+    index = snapshot["index"]
+    for provider in providers:
+        key = (sport, provider, team_id_text)
+        if key in conflicts:
+            return None, REASON_IDENTITY_MAPPING_CONFLICT
+        canonical = index.get(key)
+        if canonical is None:
+            continue
+        if canonical not in known:
+            return None, REASON_UNKNOWN_CANONICAL
+        resolved_values.add(canonical)
+    if not resolved_values:
+        if stored:
+            return None, REASON_MISSING_IDENTITY_MAPPING
+        return None, REASON_UNRESOLVED_CANONICAL
+    if len(resolved_values) > 1:
+        return None, REASON_IDENTITY_MAPPING_CONFLICT
+    resolved = next(iter(resolved_values))
+    if stored and stored != resolved:
+        return None, REASON_IDENTITY_CANONICAL_MISMATCH
+    return resolved, None
 
 
 def _event_key(
@@ -312,7 +441,7 @@ def _base_excluded_record(raw_row: Any) -> Dict[str, Any]:
 def _normalize_row(
     sport: str,
     raw_row: Any,
-    identities: Mapping[Tuple[str, str, str], str],
+    identities: Mapping[str, Any],
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Return (valid_record, excluded_entry). Exactly one result is non-None."""
     if not isinstance(raw_row, Mapping):
@@ -389,7 +518,7 @@ def _normalize_row(
     if str(home_team_id) == str(away_team_id):
         return _exclude(REASON_INVALID_TEAM_IDENTITY)
 
-    canonical_home = _resolve_canonical(
+    canonical_home, home_identity_reason = _resolve_canonical(
         sport,
         identities,
         raw_payload,
@@ -398,7 +527,9 @@ def _normalize_row(
         stored_canonical_home,
         raw_row,
     )
-    canonical_away = _resolve_canonical(
+    if home_identity_reason is not None:
+        return _exclude(home_identity_reason)
+    canonical_away, away_identity_reason = _resolve_canonical(
         sport,
         identities,
         raw_payload,
@@ -407,6 +538,8 @@ def _normalize_row(
         stored_canonical_away,
         raw_row,
     )
+    if away_identity_reason is not None:
+        return _exclude(away_identity_reason)
     if canonical_home is None or canonical_away is None:
         return _exclude(REASON_UNRESOLVED_CANONICAL)
     if canonical_home == canonical_away:
@@ -555,12 +688,12 @@ def build_dataset_export(
         raise ValueError("exported_at must be a valid timezone-aware timestamp.")
     exported_text = time_utils.format_utc_iso(exported_dt)
 
-    identity_index = _identity_index(identity_rows)
+    identity_snapshot_data = _build_identity_snapshot(sport, identity_rows)
     valid_records: List[Dict[str, Any]] = []
     excluded: List[Dict[str, Any]] = []
 
     for raw_row in rows:
-        record, excluded_entry = _normalize_row(sport, raw_row, identity_index)
+        record, excluded_entry = _normalize_row(sport, raw_row, identity_snapshot_data)
         if record is not None:
             valid_records.append(record)
         else:
@@ -610,18 +743,17 @@ def build_dataset_export(
         (normalize_candidate_artifact_row(row) for row in artifact_rows),
         key=lambda item: (str(item.get("version") or ""), str(item.get("sport") or "")),
     )
-    identity_snapshot = sorted(
-        (_jsonable(dict(row)) for row in identity_rows),
-        key=lambda item: (
-            str(item.get("sport") or ""),
-            str(item.get("provider") or ""),
-            str(item.get("provider_team_id") or ""),
-            str(item.get("canonical_id") or ""),
-        ),
-    )
-    database = dict(DEFAULT_DATABASE_IDENTITY)
-    if database_identity:
-        database.update(_jsonable(dict(database_identity)))
+    identity_snapshot = identity_snapshot_data["rows"]
+    if database_identity is None:
+        database: Dict[str, Any] = {
+            "tables": list(DEFAULT_DATABASE_IDENTITY["tables"]),
+            "verification_status": "UNVERIFIED",
+            "verification_method": None,
+        }
+    else:
+        database = _jsonable(dict(database_identity))
+        database.setdefault("verification_status", "UNVERIFIED")
+        database.setdefault("verification_method", None)
     resolved_selection = _jsonable(dict(selection)) if selection else {
         "sport": sport,
         "competition_ids": None,
@@ -652,6 +784,7 @@ def build_dataset_export(
         "records": records,
         "excluded_records": excluded,
         "identity_snapshot": identity_snapshot,
+        "identity_snapshot_issues": identity_snapshot_data["issues"],
         "candidate_artifacts": candidate_artifacts,
         "counts": {
             "total_input_records": len(records) + len(excluded),
@@ -678,15 +811,91 @@ def _validate_dsn(dsn: Optional[str]) -> str:
     return dsn
 
 
+_IDENTITY_METADATA_SELECT = (
+    "SELECT current_database(), current_user, "
+    "coalesce(inet_server_addr()::text, ''), "
+    "coalesce(current_setting('neon.project_id', true), ''), "
+    "coalesce(current_setting('neon.branch_id', true), ''), "
+    "coalesce(current_setting('neon.endpoint_id', true), '')"
+)
+
+
+def _verify_connection_identity(
+    fetch: Any,
+    expected_identity: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Verify database, role, project and branch from server metadata.
+
+    Expected values are checks, not proof. If Neon project/branch metadata is
+    absent from the server session, the export fails closed.
+    """
+    rows = fetch(_IDENTITY_METADATA_SELECT)
+    if not rows or not isinstance(rows[0], (list, tuple)) or len(rows[0]) != 6:
+        raise DatasetValidationError(
+            "database identity metadata could not be read from the server."
+        )
+    row = rows[0]
+    observed = {
+        "database": _text(row[0]),
+        "role": _text(row[1]),
+        "server_address": _text(row[2]),
+        "project_id": _text(row[3]),
+        "branch_id": _text(row[4]),
+        "endpoint_id": _text(row[5]),
+    }
+    expected = {
+        "database": _text(expected_identity.get("database")),
+        "role": _text(expected_identity.get("role")),
+        "project_id": _text(expected_identity.get("project_id")),
+        "branch_id": _text(expected_identity.get("branch_id")),
+        "endpoint_id": _text(expected_identity.get("endpoint_id")),
+    }
+    if expected["database"] and observed["database"] != expected["database"]:
+        raise DatasetValidationError(
+            f"database {observed['database']!r} does not match required database {expected['database']!r}."
+        )
+    if expected["role"] and observed["role"] != expected["role"]:
+        raise DatasetValidationError(
+            f"database session role {observed['role']!r} does not match required read-only role {expected['role']!r}."
+        )
+    if not observed["project_id"] or not observed["branch_id"]:
+        raise DatasetValidationError(
+            "Neon project/branch identity could not be verified from server metadata."
+        )
+    if expected["project_id"] and observed["project_id"] != expected["project_id"]:
+        raise DatasetValidationError(
+            "Neon project identity from server metadata does not match the expected production project."
+        )
+    if expected["branch_id"] and observed["branch_id"] != expected["branch_id"]:
+        raise DatasetValidationError(
+            "Neon branch identity from server metadata does not match the expected production branch."
+        )
+    if expected["endpoint_id"] and observed["endpoint_id"] != expected["endpoint_id"]:
+        raise DatasetValidationError(
+            "Neon endpoint identity from server metadata does not match the expected endpoint."
+        )
+    return {
+        "project_id": observed["project_id"],
+        "branch_id": observed["branch_id"],
+        "database": observed["database"],
+        "role": observed["role"],
+        "endpoint_id": observed["endpoint_id"] or None,
+        "server_address": observed["server_address"] or None,
+        "tables": list(DEFAULT_DATABASE_IDENTITY["tables"]),
+        "verification_status": "VERIFIED",
+        "verification_method": "server_metadata",
+    }
+
+
 def export_from_connection(
     sport: str,
     connection: Any,
     *,
     expected_role: str = "football_audit_ro",
+    expected_identity: Optional[Mapping[str, Any]] = None,
     competition_ids: Optional[Sequence[int]] = None,
     seasons: Optional[Sequence[int]] = None,
     exported_at: Optional[str] = None,
-    database_identity: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Export one sport through an already-open read-only connection.
 
@@ -704,12 +913,16 @@ def export_from_connection(
             cur.execute(sql, params)
             return list(cur.fetchall())
 
-    role_rows = _fetch("SELECT current_user")
-    current_role = _text(role_rows[0][0]) if role_rows and role_rows[0] else None
-    if expected_role and current_role != expected_role:
-        raise DatasetValidationError(
-            f"database session role {current_role!r} does not match required read-only role {expected_role!r}."
-        )
+    expected = {
+        "project_id": DEFAULT_DATABASE_IDENTITY["project_id"],
+        "branch_id": DEFAULT_DATABASE_IDENTITY["branch_id"],
+        "database": DEFAULT_DATABASE_IDENTITY["database"],
+        "role": expected_role or DEFAULT_DATABASE_IDENTITY["role"],
+    }
+    if expected_identity:
+        expected.update(_jsonable(dict(expected_identity)))
+    identity = _verify_connection_identity(_fetch, expected)
+    current_role = identity["role"]
 
     if sport == "football":
         base_sql = _FOOTBALL_SELECT
@@ -743,10 +956,6 @@ def export_from_connection(
         dict(zip(_ARTIFACT_FIELDS, row))
         for row in _fetch(_ARTIFACT_SELECT, (sport,))
     ]
-    identity = dict(DEFAULT_DATABASE_IDENTITY)
-    if database_identity:
-        identity.update(_jsonable(dict(database_identity)))
-    identity["role"] = current_role
     selection = {
         "sport": sport,
         "competition_ids": [int(v) for v in competition_ids] if competition_ids else None,
@@ -774,6 +983,7 @@ def export_from_dsn(
     dsn: Optional[str],
     *,
     expected_role: str = "football_audit_ro",
+    expected_identity: Optional[Mapping[str, Any]] = None,
     competition_ids: Optional[Sequence[int]] = None,
     seasons: Optional[Sequence[int]] = None,
     exported_at: Optional[str] = None,
@@ -796,6 +1006,7 @@ def export_from_dsn(
             sport,
             connection,
             expected_role=expected_role,
+            expected_identity=expected_identity,
             competition_ids=competition_ids,
             seasons=seasons,
             exported_at=exported_at,
@@ -814,7 +1025,9 @@ def _require(condition: bool, message: str) -> None:
         raise DatasetValidationError(message)
 
 
-def _validate_record(sport: str, record: Any, seen_keys: set) -> None:
+def _validate_record(
+    sport: str, record: Any, seen_keys: set, snapshot: Mapping[str, Any]
+) -> None:
     _require(isinstance(record, dict), "record is not an object")
     required = (
         "event_key", "sport", "event_id", "source", "league_id", "season",
@@ -868,6 +1081,32 @@ def _validate_record(sport: str, record: Any, seen_keys: set) -> None:
     )
     raw_payload = record.get("raw_json")
     _require(isinstance(raw_payload, (dict, list)) and bool(raw_payload), "record raw_json payload is missing")
+    resolved_home, home_reason = _resolve_canonical(
+        sport,
+        snapshot,
+        raw_payload,
+        record["source"],
+        record["home_team_id"],
+        home_canonical,
+        record,
+    )
+    _require(
+        home_reason is None and resolved_home == home_canonical,
+        f"record canonical_home_id is not verified by the identity snapshot ({home_reason or 'MISMATCH'})",
+    )
+    resolved_away, away_reason = _resolve_canonical(
+        sport,
+        snapshot,
+        raw_payload,
+        record["source"],
+        record["away_team_id"],
+        away_canonical,
+        record,
+    )
+    _require(
+        away_reason is None and resolved_away == away_canonical,
+        f"record canonical_away_id is not verified by the identity snapshot ({away_reason or 'MISMATCH'})",
+    )
 
 
 def _validate_excluded(entry: Any) -> None:
@@ -887,7 +1126,8 @@ def validate_dataset(payload: Any) -> Dict[str, Any]:
     _require(sport in SUPPORTED_SPORTS, "dataset sport is missing or unsupported")
     for key in (
         "exported_at", "source_database", "selection", "contract", "records",
-        "excluded_records", "counts", "dataset_fingerprint", "content_checksum",
+        "excluded_records", "identity_snapshot", "counts", "dataset_fingerprint",
+        "content_checksum",
     ):
         _require(key in payload, f"dataset is missing required field {key!r}")
     _require(
@@ -897,6 +1137,8 @@ def validate_dataset(payload: Any) -> Dict[str, Any]:
     _require(isinstance(payload.get("source_database"), dict), "dataset source_database is invalid")
     _require(isinstance(payload.get("records"), list), "dataset records must be a list")
     _require(isinstance(payload.get("excluded_records"), list), "dataset excluded_records must be a list")
+    _require(isinstance(payload.get("identity_snapshot"), list), "dataset identity_snapshot must be a list")
+    snapshot = _build_identity_snapshot(sport, payload["identity_snapshot"])
     _require(isinstance(payload.get("dataset_fingerprint"), str), "dataset fingerprint is missing")
     _require(isinstance(payload.get("content_checksum"), str), "dataset checksum is missing")
 
@@ -913,7 +1155,7 @@ def validate_dataset(payload: Any) -> Dict[str, Any]:
 
     seen_keys: set = set()
     for record in payload["records"]:
-        _validate_record(sport, record, seen_keys)
+        _validate_record(sport, record, seen_keys, snapshot)
     for entry in payload["excluded_records"]:
         _validate_excluded(entry)
 
@@ -966,44 +1208,66 @@ def _select_candidate_cutoff(
     candidate_version: Optional[str],
     candidate_training_cutoff: Optional[str],
 ) -> Tuple[Optional[str], Optional[str], str]:
+    """Require an explicit candidate version or explicit training cutoff.
+
+    Ambiguous, missing, wrong-sport or invalid selections fail closed. The
+    newest candidate is never selected automatically.
+    """
     sport = payload.get("sport")
     artifacts = payload.get("candidate_artifacts") or []
-    selected: Optional[Mapping[str, Any]] = None
-    if candidate_version is not None:
+    if not isinstance(artifacts, list):
+        raise DatasetValidationError("candidate_artifacts must be a list.")
+    version_text = _text(candidate_version)
+    if candidate_version is not None and version_text is None:
+        raise DatasetValidationError("candidate version must be a non-empty string.")
+    if version_text is not None:
         matches = [
             item for item in artifacts
-            if isinstance(item, Mapping)
-            and item.get("version") == candidate_version
-            and item.get("sport") == sport
+            if isinstance(item, Mapping) and _text(item.get("version")) == version_text
         ]
-        if len(matches) != 1:
+        if len(matches) == 0:
             raise DatasetValidationError(
-                f"candidate version {candidate_version!r} was not found exactly once for {sport}."
+                f"candidate version {version_text!r} was not found in the dataset artifacts."
+            )
+        if len(matches) > 1:
+            raise DatasetValidationError(
+                f"candidate version {version_text!r} appears more than once; selection is ambiguous."
             )
         selected = matches[0]
-    elif candidate_training_cutoff is None:
-        candidates = [
-            item for item in artifacts
-            if isinstance(item, Mapping)
-            and item.get("sport") == sport
-            and str(item.get("status") or "").lower() == "candidate"
-        ]
-        if len(candidates) == 1:
-            selected = candidates[0]
+        selected_sport = _text(selected.get("sport"))
+        if selected_sport != sport:
+            raise DatasetValidationError(
+                f"candidate version {version_text!r} belongs to sport {selected_sport!r}, not {sport!r}."
+            )
+        artifact_cutoff = time_utils.parse_utc_datetime(selected.get("training_cutoff"))
+        if artifact_cutoff is None:
+            raise DatasetValidationError(
+                f"candidate version {version_text!r} has a missing, invalid or timezone-naive training cutoff."
+            )
+        artifact_cutoff_text = time_utils.format_utc_iso(artifact_cutoff)
+        if candidate_training_cutoff is not None:
+            provided = time_utils.parse_utc_datetime(candidate_training_cutoff)
+            if provided is None:
+                raise DatasetValidationError(
+                    "candidate training cutoff is invalid or timezone-naive."
+                )
+            if time_utils.format_utc_iso(provided) != artifact_cutoff_text:
+                raise DatasetValidationError(
+                    f"explicit candidate training cutoff does not match candidate version {version_text!r}."
+                )
+        return version_text, artifact_cutoff_text, "APPLIED"
 
-    cutoff_value = candidate_training_cutoff
-    version = candidate_version
-    if selected is not None:
-        if version is None:
-            version = selected.get("version")
-        if cutoff_value is None:
-            cutoff_value = selected.get("training_cutoff")
-    if cutoff_value is None:
-        return version, None, "NOT_PROVIDED"
-    parsed = time_utils.parse_utc_datetime(cutoff_value)
+    if candidate_training_cutoff is None:
+        raise DatasetValidationError(
+            "candidate selection is missing; provide --candidate-version or "
+            "--candidate-training-cutoff explicitly."
+        )
+    parsed = time_utils.parse_utc_datetime(candidate_training_cutoff)
     if parsed is None:
-        raise DatasetValidationError("candidate training cutoff is invalid or timezone-naive.")
-    return version, time_utils.format_utc_iso(parsed), "APPLIED"
+        raise DatasetValidationError(
+            "candidate training cutoff is invalid or timezone-naive."
+        )
+    return None, time_utils.format_utc_iso(parsed), "APPLIED"
 
 
 def _history_available_at(record: Mapping[str, Any], evaluation_kickoff: Any) -> bool:
@@ -1036,6 +1300,7 @@ def build_quality_report(
 
     records: List[Mapping[str, Any]] = list(dataset["records"])
     excluded: List[Mapping[str, Any]] = list(dataset["excluded_records"])
+    identity_snapshot_data = _build_identity_snapshot(sport, dataset["identity_snapshot"])
 
     exclusion_counts: Dict[str, int] = {}
     for entry in excluded:
@@ -1081,6 +1346,7 @@ def build_quality_report(
         candidate_version=candidate_version,
         candidate_training_cutoff=candidate_training_cutoff,
     )
+    selection_source = "candidate_version" if version is not None else "explicit_training_cutoff"
     cutoff_dt = time_utils.parse_utc_datetime(cutoff_text) if cutoff_text else None
 
     # Point-in-time and minimum-history evaluation per competition.
@@ -1193,7 +1459,24 @@ def build_quality_report(
             "total": _reason_count(REASON_INVALID_KICKOFF, REASON_INVALID_AVAILABILITY),
         },
         "missing_raw_payloads": exclusion_counts.get(REASON_MISSING_RAW_PAYLOAD, 0),
-        "unresolved_canonical_identities": exclusion_counts.get(REASON_UNRESOLVED_CANONICAL, 0),
+        "unresolved_canonical_identities": _reason_count(
+            REASON_UNRESOLVED_CANONICAL,
+            REASON_UNKNOWN_CANONICAL,
+            REASON_MISSING_IDENTITY_MAPPING,
+            REASON_IDENTITY_CANONICAL_MISMATCH,
+            REASON_IDENTITY_MAPPING_CONFLICT,
+        ),
+        "unknown_canonical_identities": exclusion_counts.get(REASON_UNKNOWN_CANONICAL, 0),
+        "conflicting_identity_mappings": exclusion_counts.get(
+            REASON_IDENTITY_MAPPING_CONFLICT, 0
+        ),
+        "identity_snapshot_issues": identity_snapshot_data["issues"],
+        "identity_snapshot_duplicate_mappings": len(
+            identity_snapshot_data["duplicate_identical"]
+        ),
+        "identity_snapshot_conflicting_mappings": len(
+            identity_snapshot_data["conflicts"]
+        ),
         "ambiguous_or_missing_targets": exclusion_counts.get(REASON_AMBIGUOUS_TARGET, 0),
         "not_settled_exclusions": exclusion_counts.get(REASON_NOT_SETTLED, 0),
         "duplicate_candidates": exclusion_counts.get(REASON_DUPLICATE_EVENT, 0),
@@ -1211,6 +1494,7 @@ def build_quality_report(
         "insufficient_history_by_competition": insufficient_by_competition,
         "candidate_training_cutoff_exclusions": {
             "status": cutoff_status,
+            "selection_source": selection_source,
             "candidate_version": version,
             "candidate_training_cutoff": cutoff_text,
             "rule": (
@@ -1228,6 +1512,11 @@ def build_quality_report(
         "dataset_sha256_fingerprint": dataset["dataset_fingerprint"],
         "export_timestamp": dataset["exported_at"],
         "source_database_identity": dataset["source_database"],
+        "source_database_identity_verification_status": (
+            dataset["source_database"].get("verification_status", "UNVERIFIED")
+            if isinstance(dataset["source_database"], Mapping)
+            else "UNVERIFIED"
+        ),
     }
     return report
 
@@ -1289,6 +1578,7 @@ def comparator_rows(sport: str, dataset: Mapping[str, Any]) -> List[Dict[str, An
                 "fetched_at": record["fetched_at"],
                 "_available_at": record["fetched_at"],
                 "_dataset_event_key": record["event_key"],
+                "_requires_availability": True,
             }
             if isinstance(score_breakdown, dict):
                 row["score"] = copy.deepcopy(score_breakdown)
@@ -1321,6 +1611,7 @@ def comparator_rows(sport: str, dataset: Mapping[str, Any]) -> List[Dict[str, An
                 "fetched_at": record["fetched_at"],
                 "_available_at": record["fetched_at"],
                 "_dataset_event_key": record["event_key"],
+                "_requires_availability": True,
             }
         rows.append(row)
     return rows

@@ -20,6 +20,14 @@ FOOTBALL_TEAMS = [(101, "alpha"), (102, "bravo"), (103, "charlie"), (104, "delta
 BASKETBALL_TEAMS = [(201, "Lakers"), (202, "Celtics"), (203, "Bulls"), (204, "Heat")]
 FOOTBALL_SOURCE = "synthetic_football"
 BASKETBALL_SOURCE = "synthetic_basketball"
+DEFAULT_CUTOFF = "2025-01-01T00:00:00+00:00"
+PRODUCTION_IDENTITY = {
+    "project_id": "dark-hall-82163232",
+    "branch_id": "br-long-mountain-b5zwly7k",
+    "database": "neondb",
+    "role": "football_audit_ro",
+    "endpoint_id": "ep-test-endpoint",
+}
 
 
 def _football_canonical(slug: str, league: int = FOOTBALL_LEAGUE) -> str:
@@ -159,6 +167,48 @@ def _basketball_identity_rows() -> list[dict]:
     ]
 
 
+def _football_identity_rows(rows=None) -> list[dict]:
+    entries = {}
+
+    def _add(provider, team_id, canonical, name=None, league=FOOTBALL_LEAGUE):
+        if not team_id or not canonical:
+            return
+        provider_key = str(provider).strip().lower()
+        team_key = str(team_id).strip()
+        if not provider_key or not team_key:
+            return
+        entries[(provider_key, team_key)] = {
+            "sport": "football",
+            "canonical_id": str(canonical),
+            "provider": provider_key,
+            "provider_team_id": team_key,
+            "normalized_name": (name or team_key).lower(),
+            "display_name": name or team_key,
+            "league_id": league,
+        }
+
+    for team_id, name in FOOTBALL_TEAMS:
+        _add(
+            FOOTBALL_SOURCE,
+            team_id,
+            _football_canonical(name),
+            name.title(),
+        )
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        provider = row.get("source") or FOOTBALL_SOURCE
+        for side in ("home", "away"):
+            _add(
+                provider,
+                row.get(f"{side}_team_id"),
+                row.get(f"canonical_{side}_id"),
+                row.get(f"{side}_team"),
+                row.get("league_id") or FOOTBALL_LEAGUE,
+            )
+    return list(entries.values())
+
+
 def _football_history_rows() -> list[dict]:
     a, b, c, d = FOOTBALL_TEAMS
     schedule = [
@@ -226,10 +276,15 @@ def _basketball_full_rows() -> list[dict]:
 
 
 def _export_football(rows=None, **kwargs):
+    effective_rows = _football_full_rows() if rows is None else rows
+    if "identity_rows" in kwargs:
+        identity_rows = kwargs.pop("identity_rows")
+    else:
+        identity_rows = _football_identity_rows(effective_rows)
     return pipeline.build_dataset_export(
         "football",
-        _football_full_rows() if rows is None else rows,
-        kwargs.pop("identity_rows", []),
+        effective_rows,
+        identity_rows,
         kwargs.pop("artifact_rows", []),
         exported_at=kwargs.pop("exported_at", "2026-12-17T00:00:00+00:00"),
         **kwargs,
@@ -321,7 +376,7 @@ def test_missing_malformed_and_timezone_naive_timestamps_are_rejected():
     rows.append(naive_kickoff)
 
     payload = _export_football(rows)
-    report = pipeline.build_quality_report(payload)
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
     assert payload["counts"]["records"] == 0
     assert payload["counts"]["excluded_records"] == 4
     assert report["exclusion_reasons"][pipeline.REASON_MISSING_AVAILABILITY] == 1
@@ -377,18 +432,26 @@ def test_result_fetched_after_evaluation_kickoff_is_excluded_from_features():
         fetched_at="2025-01-02T17:00:00+00:00",
     )
     late = pipeline.build_dataset_export(
-        "football", [prior, evaluation], [], [], exported_at="2026-12-17T00:00:00+00:00"
+        "football",
+        [prior, evaluation],
+        _football_identity_rows([prior, evaluation]),
+        [],
+        exported_at="2026-12-17T00:00:00+00:00",
     )
-    late_report = pipeline.build_quality_report(late)
+    late_report = pipeline.build_quality_report(late, candidate_training_cutoff=DEFAULT_CUTOFF)
     assert late_report["point_in_time_availability_exclusions"]["history_row_exclusions"] == 1
     assert late_report["point_in_time_availability_exclusions"]["events_with_excluded_history"] == 1
 
     early_prior = copy.deepcopy(prior)
     early_prior["fetched_at"] = "2025-01-02T14:00:00+00:00"
     early = pipeline.build_dataset_export(
-        "football", [early_prior, evaluation], [], [], exported_at="2026-12-17T00:00:00+00:00"
+        "football",
+        [early_prior, evaluation],
+        _football_identity_rows([early_prior, evaluation]),
+        [],
+        exported_at="2026-12-17T00:00:00+00:00",
     )
-    early_report = pipeline.build_quality_report(early)
+    early_report = pipeline.build_quality_report(early, candidate_training_cutoff=DEFAULT_CUTOFF)
     assert early_report["point_in_time_availability_exclusions"]["history_row_exclusions"] == 0
 
     # The comparator adapter carries the availability timestamp and the
@@ -432,9 +495,13 @@ def test_same_day_event_ordering_uses_strict_kickoff_and_availability():
         fetched_at="2025-01-05T19:00:00+00:00",
     )
     payload = pipeline.build_dataset_export(
-        "football", [later, early], [], [], exported_at="2026-12-17T00:00:00+00:00"
+        "football",
+        [later, early],
+        _football_identity_rows([later, early]),
+        [],
+        exported_at="2026-12-17T00:00:00+00:00",
     )
-    report = pipeline.build_quality_report(payload)
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
     # The 15:00 result was fetched at 16:00, before the 18:00 kickoff.
     assert report["point_in_time_availability_exclusions"]["history_row_exclusions"] == 0
     assert list(payload["records"][0]["event_key"].split("|")[2:3]) == [
@@ -448,11 +515,11 @@ def test_same_day_event_ordering_uses_strict_kickoff_and_availability():
     payload2 = pipeline.build_dataset_export(
         "football",
         [early_late_fetch, later],
-        [],
+        _football_identity_rows([early_late_fetch, later]),
         [],
         exported_at="2026-12-17T00:00:00+00:00",
     )
-    report2 = pipeline.build_quality_report(payload2)
+    report2 = pipeline.build_quality_report(payload2, candidate_training_cutoff=DEFAULT_CUTOFF)
     # Equality is not "before", so the same-time availability is excluded.
     assert report2["point_in_time_availability_exclusions"]["history_row_exclusions"] == 1
 
@@ -470,6 +537,8 @@ def test_competition_isolation_prevents_cross_league_history():
                 1,
                 0,
                 league=40,
+                canonical_home=_football_canonical("alpha"),
+                canonical_away=_football_canonical("bravo"),
             )
         )
     rows.append(
@@ -484,7 +553,9 @@ def test_competition_isolation_prevents_cross_league_history():
         )
     )
     payload = _export_football(rows)
-    report = pipeline.build_quality_report(payload, min_prior_matches=5)
+    report = pipeline.build_quality_report(
+        payload, candidate_training_cutoff=DEFAULT_CUTOFF, min_prior_matches=5
+    )
     assert report["insufficient_history_by_competition"]["39"] == 1
     # League 40 has six sequential events; the first five lack five prior rows.
     assert report["insufficient_history_by_competition"]["40"] == 5
@@ -510,7 +581,7 @@ def test_unresolved_canonical_identities_are_excluded_for_both_sports():
         canonical_home=None,
         canonical_away=None,
     )
-    football_payload = _export_football([football])
+    football_payload = _export_football([football], identity_rows=[])
     assert football_payload["records"] == []
     assert football_payload["excluded_records"][0]["reason"] == pipeline.REASON_UNRESOLVED_CANONICAL
 
@@ -539,7 +610,7 @@ def test_ambiguous_football_regulation_target_is_excluded():
     payload = _export_football([ambiguous])
     assert payload["records"] == []
     assert payload["excluded_records"][0]["reason"] == pipeline.REASON_AMBIGUOUS_TARGET
-    report = pipeline.build_quality_report(payload)
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
     assert report["ambiguous_or_missing_targets"] == 1
 
     explicit = _football_raw_row(
@@ -570,7 +641,7 @@ def test_duplicate_event_candidates_are_reported_and_excluded():
     assert {entry["reason"] for entry in payload["excluded_records"]} == {
         pipeline.REASON_DUPLICATE_EVENT
     }
-    report = pipeline.build_quality_report(payload)
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
     assert report["duplicate_candidates"] == 2
     assert report["duplicate_event_groups"] == 1
 
@@ -581,7 +652,7 @@ def test_missing_raw_payload_is_excluded_and_counted():
     )
     row["raw_json"] = None
     payload = _export_football([row])
-    report = pipeline.build_quality_report(payload)
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
     assert payload["records"] == []
     assert payload["excluded_records"][0]["reason"] == pipeline.REASON_MISSING_RAW_PAYLOAD
     assert report["missing_raw_payloads"] == 1
@@ -634,10 +705,13 @@ def test_export_import_round_trip_and_deterministic_fingerprints(tmp_path):
     pipeline.write_dataset_file(first, path)
     imported = pipeline.import_dataset_file(path)
     assert imported == first
-    report = pipeline.build_quality_report(imported)
+    report = pipeline.build_quality_report(
+        imported, candidate_training_cutoff=DEFAULT_CUTOFF
+    )
     assert report["dataset_sha256_fingerprint"] == first["dataset_fingerprint"]
     assert report["export_timestamp"] == "2026-12-17T00:00:00+00:00"
-    assert report["source_database_identity"]["project_id"] == "dark-hall-82163232"
+    assert report["source_database_identity"]["verification_status"] == "UNVERIFIED"
+    assert "project_id" not in report["source_database_identity"]
 
     # Any changed record changes the fingerprint deterministically.
     changed_rows = _football_full_rows()
@@ -646,7 +720,20 @@ def test_export_import_round_trip_and_deterministic_fingerprints(tmp_path):
     assert changed["dataset_fingerprint"] != first["dataset_fingerprint"]
 
 
-def test_exporter_runs_only_selects_on_a_read_only_session_and_never_commits():
+def _fake_export_connection(metadata=None, rows=None, identity_rows=None):
+    default_metadata = (
+        "neondb",
+        "football_audit_ro",
+        "10.0.0.1",
+        "dark-hall-82163232",
+        "br-long-mountain-b5zwly7k",
+        "ep-test-endpoint",
+    )
+    metadata = default_metadata if metadata is None else metadata
+    rows = _football_full_rows() if rows is None else rows
+    if identity_rows is None:
+        identity_rows = _football_identity_rows(rows)
+
     class FakeCursor:
         def __init__(self, connection):
             self.connection = connection
@@ -660,15 +747,18 @@ def test_exporter_runs_only_selects_on_a_read_only_session_and_never_commits():
 
         def execute(self, sql, params=()):
             self.connection.executed.append((sql.strip(), tuple(params)))
-            if "current_user" in sql:
-                self._rows = [("football_audit_ro",)]
+            if "current_database()" in sql and "current_setting" in sql:
+                self._rows = [metadata]
             elif "historical_fixtures" in sql:
-                self._rows = [tuple(
-                    _football_full_rows()[0].get(field)
-                    for field in pipeline._FOOTBALL_FIELDS
-                )]
+                self._rows = [
+                    tuple(row.get(field) for field in pipeline._FOOTBALL_FIELDS)
+                    for row in rows
+                ]
             elif "team_identities" in sql:
-                self._rows = []
+                self._rows = [
+                    tuple(row.get(field) for field in pipeline._IDENTITY_FIELDS)
+                    for row in identity_rows
+                ]
             else:
                 self._rows = []
 
@@ -691,28 +781,120 @@ def test_exporter_runs_only_selects_on_a_read_only_session_and_never_commits():
         def commit(self):
             self.commit_called = True
 
-    connection = FakeConnection()
+    return FakeConnection()
+
+
+def test_exporter_runs_only_selects_on_a_read_only_session_and_never_commits():
+    connection = _fake_export_connection()
     payload = pipeline.export_from_connection("football", connection)
     assert connection.read_only is True
     assert connection.rollback_called is True
     assert connection.commit_called is False
     assert connection.executed
     assert all(sql.upper().startswith("SELECT") for sql, _ in connection.executed)
-    assert payload["source_database"]["role"] == "football_audit_ro"
+    identity = payload["source_database"]
+    assert identity["project_id"] == "dark-hall-82163232"
+    assert identity["branch_id"] == "br-long-mountain-b5zwly7k"
+    assert identity["database"] == "neondb"
+    assert identity["role"] == "football_audit_ro"
+    assert identity["verification_status"] == "VERIFIED"
+    assert identity["verification_method"] == "server_metadata"
+    serialized = json.dumps(payload, sort_keys=True)
+    assert "postgresql://" not in serialized
+    assert "password" not in serialized.lower()
 
-    wrong_role = FakeConnection()
-    wrong_role.cursor = lambda: FakeCursor(wrong_role)
-    original_execute = FakeCursor.execute
 
-    class WrongRoleCursor(FakeCursor):
-        def execute(self, sql, params=()):
-            original_execute(self, sql, params)
-            if "current_user" in sql:
-                self._rows = [("neondb_owner",)]
+def test_exporter_rejects_wrong_database():
+    metadata = (
+        "wrong_database",
+        "football_audit_ro",
+        "10.0.0.1",
+        "dark-hall-82163232",
+        "br-long-mountain-b5zwly7k",
+        "ep-test-endpoint",
+    )
+    connection = _fake_export_connection(metadata=metadata)
+    with pytest.raises(pipeline.DatasetValidationError, match="does not match required database"):
+        pipeline.export_from_connection("football", connection)
 
-    wrong_role.cursor = lambda: WrongRoleCursor(wrong_role)
+
+def test_exporter_rejects_wrong_role():
+    metadata = (
+        "neondb",
+        "neondb_owner",
+        "10.0.0.1",
+        "dark-hall-82163232",
+        "br-long-mountain-b5zwly7k",
+        "ep-test-endpoint",
+    )
+    connection = _fake_export_connection(metadata=metadata)
     with pytest.raises(pipeline.DatasetValidationError, match="read-only role"):
-        pipeline.export_from_connection("football", wrong_role)
+        pipeline.export_from_connection("football", connection)
+
+
+def test_exporter_rejects_wrong_project_or_branch():
+    wrong_project = (
+        "neondb",
+        "football_audit_ro",
+        "10.0.0.1",
+        "other-project-12345",
+        "br-long-mountain-b5zwly7k",
+        "ep-test-endpoint",
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="project identity"):
+        pipeline.export_from_connection(
+            "football", _fake_export_connection(metadata=wrong_project)
+        )
+    wrong_branch = (
+        "neondb",
+        "football_audit_ro",
+        "10.0.0.1",
+        "dark-hall-82163232",
+        "br-other-branch-999",
+        "ep-test-endpoint",
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="branch identity"):
+        pipeline.export_from_connection(
+            "football", _fake_export_connection(metadata=wrong_branch)
+        )
+
+
+def test_exporter_rejects_missing_or_unverifiable_identity():
+    unverifiable = (
+        "neondb",
+        "football_audit_ro",
+        "10.0.0.1",
+        "",
+        "",
+        "ep-test-endpoint",
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="could not be verified"):
+        pipeline.export_from_connection(
+            "football", _fake_export_connection(metadata=unverifiable)
+        )
+    malformed = ("neondb", "football_audit_ro")
+    with pytest.raises(pipeline.DatasetValidationError, match="metadata could not be read"):
+        pipeline.export_from_connection(
+            "football", _fake_export_connection(metadata=malformed)
+        )
+
+
+def test_export_connection_failure_never_exposes_credentials(monkeypatch):
+    import sys
+    import types
+
+    secret = "postgresql://football_audit_ro:super-secret-password@ep-x.neon.tech/neondb"
+
+    class FailingPsycopg:
+        @staticmethod
+        def connect(url, autocommit=False):
+            raise RuntimeError(f"connection failed for {url}")
+
+    monkeypatch.setitem(sys.modules, "psycopg", FailingPsycopg)
+    with pytest.raises(pipeline.DatasetValidationError) as excinfo:
+        pipeline.export_from_dsn("football", secret)
+    assert "super-secret-password" not in str(excinfo.value)
+    assert "postgresql://" not in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
@@ -733,7 +915,9 @@ def test_candidate_training_cutoff_leakage_is_reported_and_equality_is_allowed()
         }
     ]
     payload = _export_football(artifact_rows=artifact_rows)
-    report = pipeline.build_quality_report(payload)
+    report = pipeline.build_quality_report(
+        payload, candidate_version="football-candidate-test"
+    )
     cutoff = report["candidate_training_cutoff_exclusions"]
     assert cutoff["status"] == "APPLIED"
     assert cutoff["candidate_training_cutoff"] == "2025-01-07T15:00:00+00:00"
@@ -828,8 +1012,12 @@ def test_comparator_integration_preserves_identical_paired_cohorts_and_cutoff():
 
 
 def test_quality_report_matches_required_fields_for_both_sports():
-    football = pipeline.build_quality_report(_export_football())
-    basketball = pipeline.build_quality_report(_export_basketball())
+    football = pipeline.build_quality_report(
+        _export_football(), candidate_training_cutoff=DEFAULT_CUTOFF
+    )
+    basketball = pipeline.build_quality_report(
+        _export_basketball(), candidate_training_cutoff=DEFAULT_CUTOFF
+    )
     for report, sport in ((football, "football"), (basketball, "basketball")):
         assert report["sport"] == sport
         assert report["model_comparison_performed"] is False
@@ -859,4 +1047,340 @@ def test_quality_report_matches_required_fields_for_both_sports():
         assert report["eligible_events_by_competition"] == {
             str(FOOTBALL_LEAGUE if sport == "football" else BASKETBALL_LEAGUE): 3
         }
-        assert report["source_database_identity"]["role"] == "football_audit_ro"
+        assert report["source_database_identity"]["verification_status"] == "UNVERIFIED"
+        assert report["source_database_identity_verification_status"] == "UNVERIFIED"
+
+
+# ---------------------------------------------------------------------------
+# Identity snapshot validation
+# ---------------------------------------------------------------------------
+
+
+def _football_identity(team_id, canonical, provider=FOOTBALL_SOURCE):
+    return {
+        "sport": "football",
+        "canonical_id": canonical,
+        "provider": provider,
+        "provider_team_id": str(team_id),
+        "normalized_name": "alpha",
+        "display_name": "Alpha",
+        "league_id": FOOTBALL_LEAGUE,
+    }
+
+
+def test_known_canonical_identity_is_accepted():
+    a, b = FOOTBALL_TEAMS[0], FOOTBALL_TEAMS[1]
+    row = _football_raw_row(
+        8101, "2025-01-10T15:00:00+00:00", a, b, 1, 0
+    )
+    payload = _export_football([row])
+    assert len(payload["records"]) == 1
+    assert payload["records"][0]["canonical_home_id"] == _football_canonical("alpha")
+
+
+def test_unknown_stored_canonical_identity_is_rejected():
+    a, b = FOOTBALL_TEAMS[0], FOOTBALL_TEAMS[1]
+    row = _football_raw_row(
+        8102,
+        "2025-01-10T15:00:00+00:00",
+        a,
+        b,
+        1,
+        0,
+        canonical_home="football_team_39_not_in_snapshot",
+    )
+    payload = _export_football([row], identity_rows=_football_identity_rows())
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] == pipeline.REASON_UNKNOWN_CANONICAL
+    assert payload["excluded_records"][0]["record"]["fixture_id"] == 8102
+
+
+def test_conflicting_provider_mappings_are_rejected_and_not_overwritten():
+    a, b = FOOTBALL_TEAMS[0], FOOTBALL_TEAMS[1]
+    row = _football_raw_row(
+        8103, "2025-01-10T15:00:00+00:00", a, b, 1, 0
+    )
+    identities = _football_identity_rows([row]) + [
+        _football_identity(a[0], _football_canonical("other_team"))
+    ]
+    payload = _export_football([row], identity_rows=identities)
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] == pipeline.REASON_IDENTITY_MAPPING_CONFLICT
+    canonical_values = {
+        entry["canonical_id"]
+        for entry in payload["identity_snapshot"]
+        if entry["provider_team_id"] == str(a[0])
+    }
+    assert canonical_values == {
+        _football_canonical("alpha"),
+        _football_canonical("other_team"),
+    }
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
+    assert report["identity_snapshot_conflicting_mappings"] == 1
+    assert report["excluded_records"] == 1
+
+
+def test_duplicate_identical_identity_mappings_are_detected():
+    a, b = FOOTBALL_TEAMS[0], FOOTBALL_TEAMS[1]
+    row = _football_raw_row(
+        8104, "2025-01-10T15:00:00+00:00", a, b, 1, 0
+    )
+    identities = _football_identity_rows([row]) + [
+        _football_identity(a[0], _football_canonical("alpha"))
+    ]
+    payload = _export_football([row], identity_rows=identities)
+    assert len(payload["records"]) == 1
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
+    assert report["identity_snapshot_duplicate_mappings"] == 1
+    assert report["identity_snapshot_conflicting_mappings"] == 0
+
+
+def test_cross_sport_identity_mapping_collision_is_isolated():
+    a, b = FOOTBALL_TEAMS[0], FOOTBALL_TEAMS[1]
+    football_row = _football_raw_row(
+        8105, "2025-01-10T15:00:00+00:00", a, b, 1, 0
+    )
+    basketball_row = _football_identity(
+        a[0], "basketball_team_12_collision", provider=FOOTBALL_SOURCE
+    )
+    basketball_row["sport"] = "basketball"
+    payload = _export_football(
+        [football_row],
+        identity_rows=_football_identity_rows([football_row]) + [basketball_row],
+    )
+    assert len(payload["records"]) == 1
+    assert payload["records"][0]["canonical_home_id"] == _football_canonical("alpha")
+    assert all(entry["sport"] == "football" for entry in payload["identity_snapshot"])
+
+    unresolved_row = _football_raw_row(
+        8106,
+        "2025-01-10T15:00:00+00:00",
+        a,
+        b,
+        1,
+        0,
+        canonical_home=None,
+        canonical_away=None,
+    )
+    basketball_only = _export_football(
+        [unresolved_row], identity_rows=[basketball_row]
+    )
+    assert basketball_only["records"] == []
+    assert basketball_only["excluded_records"][0]["reason"] == pipeline.REASON_UNRESOLVED_CANONICAL
+
+
+def test_missing_identity_snapshot_entry_is_rejected():
+    a, b = FOOTBALL_TEAMS[0], FOOTBALL_TEAMS[1]
+    row = _football_raw_row(
+        8107, "2025-01-10T15:00:00+00:00", a, b, 1, 0
+    )
+    row["home_team_id"] = 999
+    identities = [
+        _football_identity(a[0], _football_canonical("alpha")),
+        _football_identity(b[0], _football_canonical("bravo")),
+    ]
+    payload = _export_football([row], identity_rows=identities)
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] == pipeline.REASON_MISSING_IDENTITY_MAPPING
+
+
+def test_import_rejects_record_not_verified_by_identity_snapshot():
+    payload = _export_football()
+    altered = copy.deepcopy(payload)
+    altered["identity_snapshot"] = [
+        entry
+        for entry in altered["identity_snapshot"]
+        if not (
+            entry["provider_team_id"] == str(FOOTBALL_TEAMS[0][0])
+            and entry["canonical_id"] == _football_canonical("alpha")
+        )
+    ]
+    altered["dataset_fingerprint"] = pipeline.dataset_fingerprint(altered)
+    altered["content_checksum"] = pipeline.content_checksum(altered)
+    with pytest.raises(
+        pipeline.DatasetValidationError, match="not verified by the identity snapshot"
+    ):
+        pipeline.validate_dataset(altered)
+
+
+# ---------------------------------------------------------------------------
+# Explicit candidate selection
+# ---------------------------------------------------------------------------
+
+
+def _artifact_row(version, sport="football", cutoff="2025-01-07T15:00:00+00:00"):
+    return {
+        "version": version,
+        "sport": sport,
+        "status": "candidate",
+        "training_cutoff": cutoff,
+        "dataset_fingerprint": f"fingerprint-{version}",
+        "feature_version": config.FEATURE_VERSION,
+        "created_at": "2026-12-01T00:00:00+00:00",
+    }
+
+
+def test_multiple_candidates_without_selection_fail_closed():
+    payload = _export_football(
+        artifact_rows=[
+            _artifact_row("candidate-a"),
+            _artifact_row("candidate-b"),
+        ]
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="selection is missing"):
+        pipeline.build_quality_report(payload)
+
+
+def test_explicit_valid_candidate_version_is_selected():
+    payload = _export_football(
+        artifact_rows=[
+            _artifact_row("candidate-a"),
+            _artifact_row("candidate-b"),
+        ]
+    )
+    report = pipeline.build_quality_report(payload, candidate_version="candidate-b")
+    cutoff = report["candidate_training_cutoff_exclusions"]
+    assert cutoff["candidate_version"] == "candidate-b"
+    assert cutoff["candidate_training_cutoff"] == "2025-01-07T15:00:00+00:00"
+    assert cutoff["selection_source"] == "candidate_version"
+    assert cutoff["status"] == "APPLIED"
+
+
+def test_candidate_belonging_to_wrong_sport_is_rejected():
+    payload = _export_football(
+        artifact_rows=[_artifact_row("basketball-candidate", sport="basketball")]
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="belongs to sport"):
+        pipeline.build_quality_report(payload, candidate_version="basketball-candidate")
+
+
+def test_missing_candidate_is_rejected():
+    payload = _export_football(artifact_rows=[_artifact_row("candidate-a")])
+    with pytest.raises(pipeline.DatasetValidationError, match="was not found"):
+        pipeline.build_quality_report(payload, candidate_version="missing-candidate")
+
+
+def test_invalid_or_naive_candidate_cutoff_is_rejected():
+    for bad in (
+        "2025-01-01T00:00:00",
+        "not-a-timestamp",
+        "",
+    ):
+        payload = _export_football()
+        with pytest.raises(
+            pipeline.DatasetValidationError, match="invalid or timezone-naive"
+        ):
+            pipeline.build_quality_report(payload, candidate_training_cutoff=bad)
+
+
+def test_explicit_cutoff_without_candidate_version_is_allowed():
+    payload = _export_football()
+    report = pipeline.build_quality_report(
+        payload, candidate_training_cutoff="2025-01-07T15:00:00Z"
+    )
+    cutoff = report["candidate_training_cutoff_exclusions"]
+    assert cutoff["candidate_version"] is None
+    assert cutoff["candidate_training_cutoff"] == "2025-01-07T15:00:00+00:00"
+    assert cutoff["selection_source"] == "explicit_training_cutoff"
+    assert cutoff["status"] == "APPLIED"
+
+
+def test_candidate_selection_is_never_automatic_even_with_one_candidate():
+    payload = _export_football(artifact_rows=[_artifact_row("only-candidate")])
+    with pytest.raises(pipeline.DatasetValidationError, match="selection is missing"):
+        pipeline.build_quality_report(payload)
+
+
+# ---------------------------------------------------------------------------
+# Strict availability contract for both sports
+# ---------------------------------------------------------------------------
+
+
+def _history_row(sport, kickoff, available_at=None, *, include_available=True):
+    if sport == "football":
+        row = {
+            "fixture": {"id": 1, "date": kickoff, "status": {"short": "FT"}},
+            "league": {"id": FOOTBALL_LEAGUE, "season": 2025},
+            "teams": {
+                "home": {"id": FOOTBALL_TEAMS[0][0], "name": "Alpha"},
+                "away": {"id": FOOTBALL_TEAMS[1][0], "name": "Bravo"},
+            },
+        }
+    else:
+        row = {
+            "id": 1,
+            "date": kickoff,
+            "status": {"short": "FT"},
+            "league": {"id": BASKETBALL_LEAGUE, "season": 2025},
+            "teams": {
+                "home": {"id": BASKETBALL_TEAMS[0][0], "name": "Lakers"},
+                "away": {"id": BASKETBALL_TEAMS[1][0], "name": "Celtics"},
+            },
+        }
+    if include_available:
+        row["_available_at"] = available_at
+    return row
+
+
+def test_strict_availability_excludes_missing_invalid_equal_and_late_rows_for_both_sports():
+    import time_utils
+
+    evaluation_kickoff = "2025-01-10T15:00:00+00:00"
+    event = {
+        "kickoff_dt": time_utils.parse_utc_datetime(evaluation_kickoff),
+        "competition": str(FOOTBALL_LEAGUE),
+    }
+    for sport in ("football", "basketball"):
+        prior_kickoff = "2025-01-09T15:00:00+00:00"
+        cases = [
+            (_history_row(sport, prior_kickoff, include_available=False), False),
+            (_history_row(sport, prior_kickoff, "not-a-timestamp"), False),
+            (_history_row(sport, prior_kickoff, "2025-01-09T16:00:00"), False),
+            (_history_row(sport, prior_kickoff, "2025-01-10T15:00:00+00:00"), False),
+            (_history_row(sport, prior_kickoff, "2025-01-10T16:00:00+00:00"), False),
+            (_history_row(sport, prior_kickoff, "2025-01-09T16:00:00+00:00"), True),
+            (_history_row(sport, evaluation_kickoff, "2025-01-09T16:00:00+00:00"), False),
+        ]
+        for row, expected in cases:
+            result = br._available_history_rows([row], event, strict=True)
+            assert (len(result) == 1) is expected, (sport, row, result)
+
+        legacy = _history_row(sport, prior_kickoff, include_available=False)
+        assert br._available_history_rows([legacy], event) == [legacy]
+        assert br._available_history_rows([legacy], event, strict=True) == []
+
+
+def test_pipeline_backed_rows_cannot_bypass_strict_availability():
+    football_payload = _export_football()
+    football_rows = pipeline.comparator_rows("football", football_payload)
+    assert all(row.get("_requires_availability") is True for row in football_rows)
+    artifact = _football_artifact()
+    artifact["training_cutoff"] = DEFAULT_CUTOFF
+    with pytest.raises(ValueError, match="require strict point-in-time availability"):
+        br.reconstruct_football(
+            football_rows,
+            artifact,
+            evaluation_cutoff="2025-01-09T00:00:00+00:00",
+            window_start="2025-01-06T00:00:00+00:00",
+            resamples=50,
+            repository_commit="test-commit-sha",
+            strict_availability=False,
+        )
+    report = br.reconstruct_football(
+        football_rows,
+        artifact,
+        evaluation_cutoff="2025-01-09T00:00:00+00:00",
+        window_start="2025-01-06T00:00:00+00:00",
+        resamples=50,
+        repository_commit="test-commit-sha",
+    )
+    assert report["provenance"]["availability_contract"]["strict"] is True
+    assert report["provenance"]["availability_contract"]["pipeline_backed"] is True
+
+    basketball_payload = _export_basketball()
+    basketball_rows = pipeline.comparator_rows("basketball", basketball_payload)
+    assert all(row.get("_requires_availability") is True for row in basketball_rows)
+    assert all("_available_at" in row for row in basketball_rows)
+    assert br._available_history_rows(
+        basketball_rows, {"kickoff_dt": None, "competition": str(BASKETBALL_LEAGUE)}, strict=True
+    ) == []
