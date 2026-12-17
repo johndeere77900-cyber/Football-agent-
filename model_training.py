@@ -1258,7 +1258,12 @@ def compare_candidate(
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return math.isfinite(float(value))
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        # An integer too large for a float is not a usable score, so reject it
+        # instead of letting conversion crash the promotion validation.
+        return False
 
 
 def _accuracy_reasons(metrics: Dict[str, Any], label: str) -> List[str]:
