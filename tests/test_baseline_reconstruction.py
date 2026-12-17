@@ -119,6 +119,15 @@ def _football_artifact() -> dict:
                 ("delta", 0.98),
             )
         },
+        "team_matches": {_football_canonical(slug): 10 for _, slug in FOOTBALL_TEAMS},
+        "competitions": {
+            "39": {
+                "rows": 100,
+                "teams": 4,
+                "median_matches_per_team": 10,
+                "eligible": True,
+            }
+        },
     }
     return {
         "version": "football-candidate-test",
@@ -199,6 +208,7 @@ def _basketball_artifact() -> dict:
         "margin_std_dev": 12.0,
         "offence": {str(team_id): 1.0 for team_id, _ in BASKETBALL_TEAMS},
         "defence": {str(team_id): 1.0 for team_id, _ in BASKETBALL_TEAMS},
+        "team_matches": {str(team_id): 10 for team_id, _ in BASKETBALL_TEAMS},
     }
     return {
         "version": "basketball-candidate-test",
@@ -212,9 +222,10 @@ def _basketball_artifact() -> dict:
 
 
 def _football_report(rows=None, **kwargs):
+    artifact = kwargs.pop("artifact", None)
     return br.reconstruct_football(
         _football_rows() if rows is None else rows,
-        _football_artifact(),
+        _football_artifact() if artifact is None else artifact,
         evaluation_cutoff=kwargs.pop("evaluation_cutoff", FOOTBALL_EVAL_CUTOFF),
         window_start=kwargs.pop("window_start", FOOTBALL_WINDOW_START),
         resamples=kwargs.pop("resamples", 100),
@@ -224,9 +235,10 @@ def _football_report(rows=None, **kwargs):
 
 
 def _basketball_report(rows=None, **kwargs):
+    artifact = kwargs.pop("artifact", None)
     return br.reconstruct_basketball(
         _basketball_rows() if rows is None else rows,
-        _basketball_artifact(),
+        _basketball_artifact() if artifact is None else artifact,
         evaluation_cutoff=kwargs.pop("evaluation_cutoff", BASKETBALL_EVAL_CUTOFF),
         window_start=kwargs.pop("window_start", BASKETBALL_WINDOW_START),
         resamples=kwargs.pop("resamples", 100),
@@ -593,7 +605,9 @@ def test_identical_inputs_produce_deterministic_fingerprints_and_results():
     assert first == second
     provenance = first["provenance"]
     assert provenance["repository_commit"] == "fixed-sha"
-    assert provenance["baseline_type"] == "reconstructed"
+    assert provenance["baseline_type"] == "CURRENT-CODE RECONSTRUCTED LEGACY-PATH PROXY"
+    assert provenance["baseline_label"] == "CURRENT-CODE RECONSTRUCTED LEGACY-PATH PROXY"
+    assert provenance["exact_historical_reproduction"] is False
     assert "not proof of historical deployment" in provenance["baseline_warning"]
     assert len(provenance["dataset_fingerprint"]) == 64
     assert len(provenance["model_configuration_fingerprint"]) == 64
@@ -671,3 +685,295 @@ def test_small_or_incomplete_competition_samples_are_labelled_without_bypassing_
     assert competition["sample_assessment"]["meets_production_min_eval_samples"] is False
     assert competition["sample_assessment"]["min_competition_sample_threshold"] == 30
     assert report["provenance"]["comparison_is_promotion_decision"] is False
+
+
+# ---------------------------------------------------------------------------
+# Production candidate eligibility parity
+# ---------------------------------------------------------------------------
+
+
+def _artifact_with(artifact: dict, **changes) -> dict:
+    updated = copy.deepcopy(artifact)
+    updated.update(changes)
+    return updated
+
+
+def test_football_team_with_four_historical_samples_abstains_and_five_scores():
+    assert config.MIN_HISTORICAL_SAMPLE == 5
+    thin = _football_artifact()
+    thin["params"]["team_matches"][_football_canonical("alpha")] = 4
+    thin_report = _football_report(artifact=thin, include_records=True)
+    assert thin_report["coverage"]["eligible_events"] == 3
+    assert thin_report["coverage"]["paired_scored_events"] == 1
+    assert thin_report["coverage"]["candidate_predicted_events"] == 1
+    assert thin_report["coverage"]["incumbent_predicted_events"] == 3
+    assert thin_report["abstentions"]["candidate"].get("candidate_not_eligible") == 2
+    assert thin_report["metrics"]["samples"] == thin_report["coverage"]["paired_scored_events"]
+    assert thin_report["metrics"]["candidate"]["samples"] == 1
+    assert thin_report["metrics"]["incumbent"]["samples"] == 1
+    assert thin_report["metrics"]["paired_log_loss"]["pairs"] == 1
+    assert all(
+        _football_canonical("alpha") not in record["event_key"]
+        for record in thin_report["records"]
+    )
+    assert thin_report["per_competition"]["39"]["scored_events"] == 1
+
+    enough = _football_artifact()
+    enough["params"]["team_matches"][_football_canonical("alpha")] = 5
+    enough_report = _football_report(artifact=enough)
+    assert enough_report["coverage"]["paired_scored_events"] == 3
+    assert enough_report["coverage"]["paired_coverage"] == pytest.approx(1.0)
+    assert enough_report["abstentions"]["candidate"] == {}
+
+
+def test_football_ineligible_or_missing_competition_metadata_abstains():
+    ineligible = _football_artifact()
+    ineligible["params"]["competitions"]["39"]["eligible"] = False
+    report = _football_report(artifact=ineligible)
+    assert report["status"] == "NO_SCORED_EVENTS"
+    assert report["abstentions"]["candidate"].get("candidate_competition_ineligible") == 3
+    assert report["coverage"]["candidate_predicted_events"] == 0
+    assert report["coverage"]["incumbent_predicted_events"] == 3
+    assert report["metrics"]["samples"] == 0
+    assert report["metrics"]["incumbent"]["samples"] == 0
+
+    missing = _football_artifact()
+    del missing["params"]["competitions"]
+    report_missing = _football_report(artifact=missing)
+    assert report_missing["status"] == "NO_SCORED_EVENTS"
+    assert (
+        report_missing["abstentions"]["candidate"].get(
+            "candidate_competition_metadata_missing"
+        )
+        == 3
+    )
+    assert report_missing["metrics"]["samples"] == 0
+
+    empty = _football_artifact()
+    empty["params"]["competitions"] = {}
+    assert _football_report(artifact=empty)["metrics"]["samples"] == 0
+
+
+def test_basketball_team_with_four_historical_samples_abstains_and_five_scores():
+    thin = _basketball_artifact()
+    thin["params"]["team_matches"]["201"] = 4
+    thin_report = _basketball_report(artifact=thin, include_records=True)
+    assert thin_report["coverage"]["eligible_events"] == 3
+    assert thin_report["coverage"]["paired_scored_events"] == 1
+    assert thin_report["coverage"]["candidate_coverage"] == pytest.approx(1 / 3)
+    assert thin_report["coverage"]["incumbent_coverage"] == pytest.approx(1.0)
+    assert thin_report["abstentions"]["candidate"].get("candidate_not_eligible") == 2
+    assert thin_report["metrics"]["samples"] == 1
+    assert thin_report["metrics"]["candidate"]["samples"] == 1
+    assert thin_report["metrics"]["incumbent"]["samples"] == 1
+    assert thin_report["metrics"]["paired_log_loss"]["pairs"] == 1
+    assert all("201" not in record["event_key"] for record in thin_report["records"])
+    assert thin_report["per_competition"]["12"]["scored_events"] == 1
+    assert sum(
+        entry["scored_events"] for entry in thin_report["per_competition"].values()
+    ) == thin_report["coverage"]["paired_scored_events"]
+
+    enough = _basketball_artifact()
+    enough["params"]["team_matches"]["201"] = 5
+    enough_report = _basketball_report(artifact=enough)
+    assert enough_report["coverage"]["paired_scored_events"] == 3
+    assert enough_report["abstentions"]["candidate"] == {}
+
+
+def test_candidate_eligibility_matches_active_model_adapter():
+    import active_model
+
+    football = _football_artifact()
+    event = {
+        "competition": "39",
+        "canonical_home_id": _football_canonical("alpha"),
+        "canonical_away_id": _football_canonical("bravo"),
+        "home_id": 101,
+        "away_id": 102,
+        "home_name": "Alpha",
+        "away_name": "Bravo",
+    }
+    adapter_keys = (
+        [_football_canonical("alpha"), 101, "Alpha"],
+        [_football_canonical("bravo"), 102, "Bravo"],
+    )
+    cases = [football]
+    thin = copy.deepcopy(football)
+    thin["params"]["team_matches"][_football_canonical("alpha")] = 4
+    cases.append(thin)
+    ineligible = copy.deepcopy(football)
+    ineligible["params"]["competitions"]["39"]["eligible"] = False
+    cases.append(ineligible)
+    for artifact in cases:
+        output, _reason = br._candidate_adapter_output("football", artifact, event)
+        reference = active_model.football_features(
+            artifact, adapter_keys[0], adapter_keys[1], league_id=39
+        )
+        assert (output is not None) == (reference is not None)
+        if output is None:
+            assert reference is None
+
+    missing_metadata = copy.deepcopy(football)
+    del missing_metadata["params"]["competitions"]
+    output, reason = br._candidate_adapter_output("football", missing_metadata, event)
+    assert output is None
+    assert reason == "candidate_competition_metadata_missing"
+
+    basketball = _basketball_artifact()
+    game_event = {
+        "home_id": 201,
+        "away_id": 202,
+        "home_name": "Lakers",
+        "away_name": "Celtics",
+    }
+    for artifact in (basketball, _basketball_artifact()):
+        if artifact is not basketball:
+            artifact["params"]["team_matches"]["201"] = 4
+        output, _reason = br._candidate_adapter_output(
+            "basketball", artifact, game_event
+        )
+        reference = active_model.basketball_points(
+            artifact, [201, "Lakers"], [202, "Celtics"]
+        )
+        assert (output is not None) == (reference is not None)
+        if output is None:
+            assert reference is None
+
+
+# ---------------------------------------------------------------------------
+# Candidate training cutoff
+# ---------------------------------------------------------------------------
+
+
+def test_football_candidate_training_cutoff_excludes_before_and_allows_at_and_after():
+    cutoff = "2025-01-07T15:00:00+00:00"
+    artifact = _artifact_with(_football_artifact(), training_cutoff=cutoff)
+    report = _football_report(artifact=artifact, include_records=True)
+    assert report["provenance"]["candidate_training_cutoff"] == cutoff
+    assert (
+        report["provenance"]["exclusion_reasons"].get(
+            "BEFORE_CANDIDATE_TRAINING_CUTOFF"
+        )
+        == 1
+    )
+    assert report["coverage"]["eligible_events"] == 2
+    assert report["coverage"]["paired_scored_events"] == 2
+    assert report["metrics"]["samples"] == 2
+    assert report["metrics"]["candidate"]["samples"] == 2
+    assert report["metrics"]["incumbent"]["samples"] == 2
+    assert report["metrics"]["paired_log_loss"]["pairs"] == 2
+    kickoffs = sorted(record["kickoff"] for record in report["records"])
+    assert kickoffs == ["2025-01-07T15:00:00+00:00", "2025-01-08T15:00:00+00:00"]
+    assert all(record["kickoff"] >= cutoff for record in report["records"])
+    assert any(
+        item["reason"] == "BEFORE_CANDIDATE_TRAINING_CUTOFF"
+        and item["projection"]["kickoff"] == "2025-01-06T15:00:00+00:00"
+        for item in report["excluded_records"]
+    )
+    assert report["per_competition"]["39"]["scored_events"] == 2
+
+
+def test_basketball_candidate_training_cutoff_excludes_before_and_allows_at_and_after():
+    cutoff = "2025-01-07T23:00:00+00:00"
+    artifact = _artifact_with(_basketball_artifact(), training_cutoff=cutoff)
+    report = _basketball_report(artifact=artifact, include_records=True)
+    assert report["provenance"]["candidate_training_cutoff"] == cutoff
+    assert (
+        report["provenance"]["exclusion_reasons"].get(
+            "BEFORE_CANDIDATE_TRAINING_CUTOFF"
+        )
+        == 1
+    )
+    assert report["coverage"]["eligible_events"] == 2
+    assert report["coverage"]["paired_scored_events"] == 2
+    assert report["metrics"]["samples"] == 2
+    assert report["metrics"]["candidate"]["samples"] == 2
+    assert report["metrics"]["incumbent"]["samples"] == 2
+    assert report["metrics"]["paired_log_loss"]["pairs"] == 2
+    kickoffs = sorted(record["kickoff"] for record in report["records"])
+    assert kickoffs == ["2025-01-07T23:00:00+00:00", "2025-01-08T23:00:00+00:00"]
+    assert all(record["kickoff"] >= cutoff for record in report["records"])
+    assert any(
+        item["reason"] == "BEFORE_CANDIDATE_TRAINING_CUTOFF"
+        and item["projection"]["kickoff"] == "2025-01-06T23:00:00+00:00"
+        for item in report["excluded_records"]
+    )
+    assert report["per_competition"]["12"]["scored_events"] == 2
+
+
+def test_missing_or_invalid_candidate_training_cutoff_rejects_evaluation():
+    for base, report_fn in (
+        (_football_artifact(), _football_report),
+        (_basketball_artifact(), _basketball_report),
+    ):
+        missing = copy.deepcopy(base)
+        del missing["training_cutoff"]
+        with pytest.raises(ValueError, match="training_cutoff"):
+            report_fn(artifact=missing)
+        for bad in (None, "", "not-a-timestamp", "2025-01-01T00:00:00", 12345):
+            invalid = _artifact_with(base, training_cutoff=bad)
+            with pytest.raises(ValueError, match="training_cutoff"):
+                report_fn(artifact=invalid)
+
+
+def test_training_cutoff_rule_matches_build_dataset_inclusion():
+    cutoff = "2025-01-07T15:00:00+00:00"
+    football_rows = []
+    for index, kickoff in enumerate(
+        [
+            "2025-01-06T15:00:00+00:00",
+            "2025-01-07T15:00:00+00:00",
+            "2025-01-08T15:00:00+00:00",
+        ]
+    ):
+        football_rows.append(
+            {
+                "fixture_id": index,
+                "source": "synthetic",
+                "league_id": 39,
+                "season": 2025,
+                "kickoff_at": kickoff,
+                "status_short": "FT",
+                "home_team": "Alpha",
+                "away_team": "Bravo",
+                "canonical_home_id": "football_team_39_alpha",
+                "canonical_away_id": "football_team_39_bravo",
+                "home_goals": 1,
+                "away_goals": 0,
+            }
+        )
+    football_dataset = mt.build_dataset("football", football_rows, cutoff)
+    assert football_dataset["rejected"]["at_or_after_cutoff"] == 2
+    assert [row["kickoff"] for row in football_dataset["rows"]] == [
+        "2025-01-06T15:00:00+00:00"
+    ]
+
+    basketball_rows = []
+    for index, kickoff in enumerate(
+        [
+            "2025-01-06T23:00:00+00:00",
+            "2025-01-07T15:00:00+00:00",
+            "2025-01-08T23:00:00+00:00",
+        ]
+    ):
+        basketball_rows.append(
+            {
+                "game_id": index,
+                "source": "synthetic",
+                "league_id": 12,
+                "season": 2025,
+                "game_date": kickoff,
+                "status_short": "FT",
+                "home_team": "Lakers",
+                "away_team": "Celtics",
+                "home_team_id": "201",
+                "away_team_id": "202",
+                "home_points": 110,
+                "away_points": 100,
+            }
+        )
+    basketball_dataset = mt.build_dataset("basketball", basketball_rows, cutoff)
+    assert basketball_dataset["rejected"]["at_or_after_cutoff"] == 2
+    assert [row["kickoff"] for row in basketball_dataset["rows"]] == [
+        "2025-01-06T23:00:00+00:00"
+    ]

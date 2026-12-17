@@ -5,9 +5,10 @@ and basketball from *explicit in-memory rows* and compares a frozen candidate
 artifact against them on the same eligible events. It is a research comparator,
 not a promotion decision.
 
-The baseline is a RECONSTRUCTION from repository code and configuration. It is
-not proof of historical deployment. No database, artifact status, activation,
-calibration or production state is read or written.
+The baseline is a CURRENT-CODE RECONSTRUCTED LEGACY-PATH PROXY built from
+repository code and configuration. It is not proof of historical deployment.
+No database, artifact status, activation, calibration or production state is
+read or written.
 
 Football incumbent (authoritative existing path, called directly):
     backtest._historical_prediction_for_fixture()
@@ -23,8 +24,12 @@ Basketball incumbent (authoritative existing path, called directly):
         calibrator=None,
     )
 
-Candidate predictions use the frozen artifact parameters through
+Candidate predictions first pass the production adapter eligibility checks
+(``active_model.football_features`` / ``active_model.basketball_points``) for
+the explicit frozen artifact, then use the frozen parameters through
 ``model_training.predict``. The artifact is never activated, saved or mutated.
+Evaluation events before the candidate artifact's ``training_cutoff`` are
+excluded because training includes only rows strictly before that cutoff.
 
 Competition boundaries are preserved: an event only uses historical rows from
 its own competition as feature evidence. Features only use rows strictly before
@@ -42,6 +47,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import active_model
 import backtest
 import basketball_model
 import calibration
@@ -55,11 +61,11 @@ import model_training as mt
 import time_utils
 
 SCHEMA_VERSION = "baseline-reconstruction-v1"
-BASELINE_TYPE = "reconstructed"
+BASELINE_TYPE = "CURRENT-CODE RECONSTRUCTED LEGACY-PATH PROXY"
 BASELINE_WARNING = (
-    "Reconstructed baseline from repository code and configuration. "
-    "It is not proof of historical deployment unless exact historical "
-    "deployment evidence is independently recovered."
+    "CURRENT-CODE RECONSTRUCTED LEGACY-PATH PROXY from repository code and "
+    "configuration. It is not proof of historical deployment unless exact "
+    "historical deployment evidence is independently recovered."
 )
 
 FOOTBALL = "football"
@@ -356,7 +362,9 @@ def _basketball_configuration(min_prior_matches: int) -> Tuple[Dict[str, Any], D
     return model, features
 
 
-def _validate_candidate_artifact(sport: str, artifact: Any) -> Dict[str, Any]:
+def _validate_candidate_artifact(
+    sport: str, artifact: Any
+) -> Tuple[Dict[str, Any], str, Any]:
     if not isinstance(artifact, dict):
         raise ValueError("candidate artifact must be a dictionary.")
     artifact_sport = artifact.get("sport")
@@ -367,6 +375,13 @@ def _validate_candidate_artifact(sport: str, artifact: Any) -> Dict[str, Any]:
     params = artifact.get("params")
     if not isinstance(params, dict):
         raise ValueError("candidate artifact is missing a params dictionary.")
+    raw_cutoff = artifact.get("training_cutoff")
+    cutoff_dt = time_utils.parse_utc_datetime(raw_cutoff)
+    if cutoff_dt is None:
+        raise ValueError(
+            "candidate artifact training_cutoff is missing or invalid."
+        )
+    cutoff_text = time_utils.format_utc_iso(cutoff_dt)
     verification = mt.artifact_verification(artifact)
     if not verification.get("verified"):
         raise ValueError(
@@ -377,7 +392,7 @@ def _validate_candidate_artifact(sport: str, artifact: Any) -> Dict[str, Any]:
         raise ValueError(
             "football candidate artifact must be verified for the regulation target."
         )
-    return params
+    return params, cutoff_text, cutoff_dt
 
 
 def _artifact_snapshot(artifact: Dict[str, Any]) -> Dict[str, Any]:
@@ -445,6 +460,8 @@ def _base_football_event(
         "season": league.get("season") if league.get("season") is not None else row.get("season"),
         "home_id": home_id,
         "away_id": away_id,
+        "home_name": home.get("name"),
+        "away_name": away.get("name"),
         "canonical_home_id": canonical_home,
         "canonical_away_id": canonical_away,
         "fixture_id": fixture_id,
@@ -498,6 +515,8 @@ def _base_basketball_event(
         "league_id": league_id,
         "home_id": home_id,
         "away_id": away_id,
+        "home_name": home.get("name"),
+        "away_name": away.get("name"),
         "home_key": str(home_id),
         "away_key": str(away_id),
         "game_id": game_id,
@@ -678,13 +697,88 @@ def _basketball_incumbent(event: Dict[str, Any]) -> Tuple[Optional[Dict[str, flo
     return distribution, None
 
 
+def _football_competition_decision(
+    params: Dict[str, Any], competition: str
+) -> Tuple[bool, Optional[str]]:
+    """Explicit competition eligibility, stricter than missing metadata passing."""
+    competitions = params.get("competitions")
+    if not isinstance(competitions, dict):
+        return False, "candidate_competition_metadata_missing"
+    entry = competitions.get(str(competition))
+    if entry is None:
+        return False, "candidate_competition_metadata_missing"
+    if not isinstance(entry, dict) or not isinstance(entry.get("eligible"), bool):
+        return False, "candidate_competition_metadata_invalid"
+    if entry.get("eligible") is not True:
+        return False, "candidate_competition_ineligible"
+    return True, None
+
+
+def _candidate_adapter_output(
+    sport: str,
+    artifact: Dict[str, Any],
+    event: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Run the production adapter checks without activating the artifact.
+
+    ``active_model.football_features`` and ``active_model.basketball_points``
+    already accept an explicit artifact and never load or promote an active
+    model. A football competition must also be explicitly eligible in the
+    artifact's competition metadata; missing metadata fails closed here even
+    though the production adapter treats an absent entry as unknown.
+    """
+    params = artifact.get("params") or {}
+    if sport == FOOTBALL:
+        allowed, reason = _football_competition_decision(params, event["competition"])
+        if not allowed:
+            return None, reason
+        try:
+            output = active_model.football_features(
+                artifact,
+                [
+                    event["canonical_home_id"],
+                    event["home_id"],
+                    event.get("home_name"),
+                ],
+                [
+                    event["canonical_away_id"],
+                    event["away_id"],
+                    event.get("away_name"),
+                ],
+                league_id=_maybe_int(event["competition"]),
+            )
+        except Exception as exc:
+            return None, f"candidate_error:{type(exc).__name__}"
+    else:
+        try:
+            output = active_model.basketball_points(
+                artifact,
+                [event["home_id"], event.get("home_name")],
+                [event["away_id"], event.get("away_name")],
+            )
+        except Exception as exc:
+            return None, f"candidate_error:{type(exc).__name__}"
+    if not isinstance(output, dict):
+        return None, "candidate_not_eligible"
+    return output, None
+
+
 def _candidate_prediction(
     sport: str,
-    params: Dict[str, Any],
+    artifact: Dict[str, Any],
     event: Dict[str, Any],
 ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
-    home = event.get("canonical_home_id") if sport == FOOTBALL else event["home_key"]
-    away = event.get("canonical_away_id") if sport == FOOTBALL else event["away_key"]
+    params = artifact.get("params") or {}
+    adapter, adapter_reason = _candidate_adapter_output(sport, artifact, event)
+    if adapter is None:
+        return None, adapter_reason
+    team_key = adapter.get("team_key")
+    if not isinstance(team_key, dict):
+        return None, "candidate_not_eligible"
+    home = team_key.get("home")
+    away = team_key.get("away")
+    if not home or not away or home == away:
+        return None, "candidate_not_eligible"
     try:
         prediction = mt.predict(params, sport, home, away)
     except Exception as exc:
@@ -831,7 +925,9 @@ def _reconstruct(
 
     rows = list(rows)
     _assert_row_sport(sport, rows)
-    params = _validate_candidate_artifact(sport, candidate_artifact)
+    params, training_cutoff_text, training_cutoff_dt = _validate_candidate_artifact(
+        sport, candidate_artifact
+    )
     artifact_before = _artifact_snapshot(candidate_artifact)
 
     history_by_competition: Dict[str, List[Dict[str, Any]]] = {}
@@ -890,6 +986,12 @@ def _reconstruct(
         if kickoff_dt > cutoff_dt or (start_dt is not None and kickoff_dt < start_dt):
             _exclude(index, row, "OUTSIDE_EVALUATION_WINDOW")
             continue
+        # Training includes only rows strictly before its cutoff, so an event
+        # before the candidate training cutoff could have been used to fit the
+        # candidate. Exclude it from both models and from paired statistics.
+        if kickoff_dt < training_cutoff_dt:
+            _exclude(index, row, "BEFORE_CANDIDATE_TRAINING_CUTOFF")
+            continue
         base_events.append(event)
 
     key_counts: Dict[str, int] = {}
@@ -929,7 +1031,9 @@ def _reconstruct(
             incumbent, incumbent_reason = _football_incumbent(event, min_prior_matches)
         else:
             incumbent, incumbent_reason = _basketball_incumbent(event)
-        candidate, candidate_reason = _candidate_prediction(sport, params, event)
+        candidate, candidate_reason = _candidate_prediction(
+            sport, candidate_artifact, event
+        )
         if incumbent is not None:
             incumbent_present += 1
         if candidate is not None:
@@ -1046,8 +1150,16 @@ def _reconstruct(
         "provenance": {
             "repository_commit": commit,
             "baseline_type": BASELINE_TYPE,
+            "baseline_label": BASELINE_TYPE,
             "baseline_warning": BASELINE_WARNING,
+            "exact_historical_reproduction": False,
             "sport": sport,
+            "candidate_training_cutoff": training_cutoff_text,
+            "training_cutoff_rule": (
+                "Evaluation events must have kickoff at or after the candidate "
+                "training cutoff; model_training.build_dataset rejects rows at "
+                "or after the cutoff."
+            ),
             "model_configuration": model_config,
             "model_configuration_fingerprint": _sha256(model_config),
             "feature_configuration": feature_config,
@@ -1072,7 +1184,11 @@ def _reconstruct(
             "exclusion_reasons": dict(sorted(exclusion_counts.items())),
             "prediction_method": {
                 "incumbent": incumbent_method,
-                "candidate": "model_training.predict(frozen artifact params); no activation",
+                "candidate": (
+                    "active_model.football_features / active_model.basketball_points "
+                    "eligibility checks with the explicit frozen artifact, then "
+                    "model_training.predict(frozen artifact params); no activation"
+                ),
             },
             "calibration_status": {
                 "status": "NONE",
