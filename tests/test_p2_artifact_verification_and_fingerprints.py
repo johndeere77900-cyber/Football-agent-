@@ -336,3 +336,84 @@ def test_regulation_and_full_artifact_versions_cannot_collide():
     trained = mt.train_candidate("football", dataset, settings=SPEED, persist=False)
     assert trained["version"] == regulation_version
     assert trained["training_target"] == "regulation"
+
+
+# ----------------------------------------------------------------- basketball
+# eligibility-policy consistency (reconstruction vs production)
+
+def _valid_basketball_artifact():
+    return {
+        "sport": "basketball",
+        "params": {
+            "kind": "basketball_offence_defence",
+            "training_target": "final",
+            "model_eligibility_policy_version": (
+                fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+            ),
+            "offence": {"x": 1.0, "y": 1.0},
+            "defence": {"x": 1.0, "y": 1.0},
+            "league_average_points": 110.0,
+            "home_edge": 2.0,
+            "margin_std_dev": 12.0,
+            "team_matches": {"x": 10, "y": 10},
+        },
+    }
+
+
+def test_basketball_policy_consistency_valid_artifact_passes_verification():
+    artifact = _valid_basketball_artifact()
+    result = mt.artifact_verification(artifact)
+    assert result["verified"] is True
+    assert result["reasons"] == []
+
+
+def test_basketball_policy_consistency_valid_artifact_produces_features():
+    artifact = _valid_basketball_artifact()
+    features = active_model.basketball_points(
+        artifact, ["x"], ["y"]
+    )
+    assert features is not None
+
+
+def test_basketball_policy_consistency_missing_version_rejected():
+    artifact = _valid_basketball_artifact()
+    del artifact["params"]["model_eligibility_policy_version"]
+    result = mt.artifact_verification(artifact)
+    assert result["verified"] is False
+    assert result["reasons"] == [
+        "UNVERIFIED_MODEL_ELIGIBILITY_POLICY_VERSION"
+    ]
+
+
+def test_basketball_policy_consistency_stale_version_rejected():
+    artifact = _valid_basketball_artifact()
+    artifact["params"]["model_eligibility_policy_version"] = "model-eligibility-v0"
+    result = mt.artifact_verification(artifact)
+    assert result["verified"] is False
+
+
+def test_basketball_policy_consistency_unknown_version_rejected():
+    artifact = _valid_basketball_artifact()
+    artifact["params"]["model_eligibility_policy_version"] = "model-eligibility-unknown"
+    result = mt.artifact_verification(artifact)
+    assert result["verified"] is False
+
+
+def test_basketball_policy_consistency_invalid_artifact_no_features():
+    artifact = _valid_basketball_artifact()
+    artifact["params"]["model_eligibility_policy_version"] = "model-eligibility-v0"
+    assert active_model.basketball_points(artifact, ["x"], ["y"]) is None
+
+
+def test_basketball_policy_consistency_missing_version_no_features():
+    artifact = _valid_basketball_artifact()
+    del artifact["params"]["model_eligibility_policy_version"]
+    assert active_model.basketball_points(artifact, ["x"], ["y"]) is None
+
+
+def test_basketball_policy_consistency_rejected_artifact_unchanged():
+    artifact = _valid_basketball_artifact()
+    artifact["params"]["model_eligibility_policy_version"] = "model-eligibility-v0"
+    # verification does not mutate
+    mt.artifact_verification(artifact)
+    assert artifact["params"]["model_eligibility_policy_version"] == "model-eligibility-v0"

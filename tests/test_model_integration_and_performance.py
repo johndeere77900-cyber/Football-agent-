@@ -109,6 +109,7 @@ def _basketball_artifact(team_matches):
         "params": {
             "kind": "basketball_offence_defence",
             "training_target": "final",
+            "model_eligibility_policy_version": mt.fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
             "offence": {"celtics": 1.1, "lakers": 0.9},
             "defence": {"celtics": 0.95, "lakers": 1.05},
             "league_average_points": 110.0,

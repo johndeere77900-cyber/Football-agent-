@@ -194,7 +194,7 @@ def basketball_points(
     if not artifact:
         return None
     params = artifact.get("params") or {}
-    if params.get("kind") != "basketball_offence_defence":
+    if not model_training.basketball_params_verified(params):
         return None
     offence = params.get("offence") or {}
     defence = params.get("defence") or {}
