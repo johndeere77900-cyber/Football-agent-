@@ -1842,6 +1842,43 @@ def test_comparator_boundary_reverifies_authenticated_envelope(monkeypatch):
         _reconstruct_football_with(tampered_envelope)
 
 
+def test_comparator_row_tampering_is_rejected_after_recomputing_rows_checksum_football():
+    payload = _verified_football_export()
+    rows = pipeline.comparator_rows("football", payload)
+    original_manifest = copy.deepcopy(payload["export_manifest"])
+
+    rows[0]["goals"]["home"] = 999
+    rows.rows_checksum = pipeline._rows_checksum(rows)
+    assert payload["export_manifest"] == original_manifest
+
+    with pytest.raises(pipeline.DatasetValidationError, match="authenticated source data"):
+        pipeline.verify_verified_dataset_rows(rows, sport="football")
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        _reconstruct_football_with(rows)
+
+
+def test_comparator_row_tampering_is_rejected_after_recomputing_rows_checksum_basketball():
+    payload = _export_basketball(database_identity=VERIFIED_DATABASE_IDENTITY)
+    rows = pipeline.comparator_rows("basketball", payload)
+    original_manifest = copy.deepcopy(payload["export_manifest"])
+
+    rows[0]["scores"]["home"]["total"] = 999
+    rows.rows_checksum = pipeline._rows_checksum(rows)
+    assert payload["export_manifest"] == original_manifest
+
+    with pytest.raises(pipeline.DatasetValidationError, match="authenticated source data"):
+        pipeline.verify_verified_dataset_rows(rows, sport="basketball")
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        br.reconstruct_basketball(
+            rows,
+            _basketball_candidate_artifact(),
+            evaluation_cutoff="2025-01-09T00:00:00+00:00",
+            window_start="2025-01-06T00:00:00+00:00",
+            resamples=50,
+            repository_commit="test-commit-sha",
+        )
+
+
 def _strip_all_pipeline_fields(rows):
     return [
         {key: value for key, value in row.items() if not str(key).startswith("_")}

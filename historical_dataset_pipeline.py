@@ -707,12 +707,28 @@ def content_checksum(payload: Mapping[str, Any]) -> str:
 
 
 class VerifiedDatasetRows(list):
-    """Comparator rows carrying an authenticated export-manifest trust result."""
+    """Comparator rows carrying an authenticated export-manifest trust result.
 
-    def __init__(self, rows=(), *, trust_result=None, rows_checksum=None):
+    ``source_dataset`` retains the authenticated export payload so the exact
+    comparator representation can be regenerated and checked at the trust
+    boundary. The mutable ``rows_checksum`` is only diagnostic; it is never
+    treated as proof of row integrity.
+    """
+
+    def __init__(
+        self,
+        rows=(),
+        *,
+        trust_result=None,
+        rows_checksum=None,
+        source_dataset=None,
+        allow_unverified=False,
+    ):
         super().__init__(rows)
         self.trust_result = trust_result
         self.rows_checksum = rows_checksum
+        self.source_dataset = source_dataset
+        self.allow_unverified = bool(allow_unverified)
 
 
 def _rows_checksum(rows: Sequence[Any]) -> str:
@@ -918,32 +934,78 @@ def verify_export_manifest(payload: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def verify_verified_dataset_rows(rows: Any, *, sport: Optional[str] = None) -> Dict[str, Any]:
-    """Re-verify an authenticated comparator envelope at the trust boundary."""
+    """Re-verify an authenticated comparator envelope at the trust boundary.
+
+    The supplied rows are never trusted directly. The authenticated source
+    payload is revalidated, its manifest is checked against externally trusted
+    keys, and the comparator representation is regenerated from that payload.
+    The caller's rows must exactly match the regenerated representation.
+    """
     if not isinstance(rows, VerifiedDatasetRows):
         raise DatasetValidationError("verified dataset envelope is missing.")
     trust = getattr(rows, "trust_result", None)
     if not isinstance(trust, Mapping) or not isinstance(trust.get("manifest"), Mapping):
         raise DatasetValidationError("verified dataset trust result is malformed.")
-    verified_trust = _verify_manifest_core(trust["manifest"])
     manifest = trust["manifest"]
+    verified_trust = _verify_manifest_core(manifest)
     if sport is not None and manifest.get("sport") != sport:
         raise DatasetValidationError(
             f"verified dataset sport {manifest.get('sport')!r} does not match requested sport {sport!r}."
         )
-    expected_rows_checksum = getattr(rows, "rows_checksum", None)
-    if (
-        not isinstance(expected_rows_checksum, str)
-        or expected_rows_checksum != _rows_checksum(rows)
-    ):
+
+    source_dataset = getattr(rows, "source_dataset", None)
+    if not isinstance(source_dataset, Mapping):
         raise DatasetValidationError(
-            "verified dataset rows do not match the authenticated comparator envelope."
+            "verified dataset source payload is missing or invalid."
         )
+    allow_unverified = getattr(rows, "allow_unverified", False)
+    if not isinstance(allow_unverified, bool):
+        raise DatasetValidationError(
+            "verified dataset allowance flag is invalid."
+        )
+
+    # The manifest in the envelope must be the manifest of the retained source.
+    try:
+        source_trust = verify_export_manifest(source_dataset)
+    except DatasetValidationError as exc:
+        raise DatasetValidationError(
+            f"verified dataset source payload failed manifest verification: {exc}"
+        ) from exc
+    if source_trust.get("export_id") != verified_trust.get("export_id"):
+        raise DatasetValidationError(
+            "verified dataset source payload does not match the authenticated manifest."
+        )
+    if source_trust.get("key_id") != verified_trust.get("key_id"):
+        raise DatasetValidationError(
+            "verified dataset source payload does not match the authenticated manifest."
+        )
+    if source_trust.get("manifest", {}).get("signature") != manifest.get("signature"):
+        raise DatasetValidationError(
+            "verified dataset source payload does not match the authenticated manifest."
+        )
+
+    # Regenerate the exact comparator representation from authenticated data.
+    try:
+        canonical_rows = comparator_rows(
+            sport if sport is not None else str(manifest.get("sport")),
+            source_dataset,
+            test_only_allow_unverified_dataset=allow_unverified,
+        )
+    except Exception as exc:
+        raise DatasetValidationError(
+            f"verified dataset source payload could not be converted: {exc}"
+        ) from exc
+    if list(canonical_rows) != list(rows):
+        raise DatasetValidationError(
+            "verified dataset rows do not match the authenticated source data."
+        )
+
     counts = manifest.get("counts")
     if not isinstance(counts, Mapping) or counts.get("records") != len(rows):
         raise DatasetValidationError(
             "verified dataset row count does not match the authenticated manifest."
         )
-    verified_trust["rows_checksum"] = expected_rows_checksum
+    verified_trust["rows_checksum"] = _rows_checksum(rows)
     return verified_trust
 
 
@@ -1977,6 +2039,8 @@ def comparator_rows(
         rows,
         trust_result=manifest_trust,
         rows_checksum=_rows_checksum(rows),
+        source_dataset=copy.deepcopy(validated),
+        allow_unverified=bool(test_only_allow_unverified_dataset),
     )
 
 

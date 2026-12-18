@@ -45,7 +45,7 @@ import json
 import math
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import active_model
 import backtest
@@ -428,10 +428,21 @@ def _dataset_input_trust(
         else None
     )
     if verified_container is not None:
+        canonical_rows = None
         try:
             trust = dataset_pipeline.verify_verified_dataset_rows(
                 verified_container, sport=sport
             )
+            source_dataset = getattr(verified_container, "source_dataset", None)
+            allow_unverified = getattr(
+                verified_container, "allow_unverified", False
+            )
+            if isinstance(source_dataset, Mapping):
+                canonical_rows = dataset_pipeline.comparator_rows(
+                    sport,
+                    source_dataset,
+                    test_only_allow_unverified_dataset=bool(allow_unverified),
+                )
         except Exception as exc:
             raise ValueError(
                 "dataset verification metadata is missing, invalid or mixed: "
@@ -456,7 +467,7 @@ def _dataset_input_trust(
                 "manifest_signature_algorithm": trust.get("signature_algorithm"),
                 "source_identity_verified": verified,
             },
-        }
+        }, canonical_rows
 
     # Plain rows are not implicitly legacy or pipeline-backed. Any leftover
     # pipeline/verification marker is malformed/partial metadata and fails
@@ -495,7 +506,7 @@ def _dataset_input_trust(
             "source_identity_verified": None,
             "test_only_legacy_allowance": True,
         },
-    }
+    }, None
 
 
 def _history_row_kickoff(row: Any) -> Optional[str]:
@@ -1082,13 +1093,15 @@ def _reconstruct(
         raise ValueError(
             "test_only_allow_legacy_rows must be a boolean when provided."
         )
-    dataset_trust = _dataset_input_trust(
+    dataset_trust, canonical_rows = _dataset_input_trust(
         input_container,
         rows,
         sport,
         test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
         test_only_allow_legacy_rows=test_only_allow_legacy_rows,
     )
+    if canonical_rows is not None:
+        rows = list(canonical_rows)
     pipeline_backed = bool(dataset_trust["pipeline_backed"])
     dataset_verification = dataset_trust["verification"]
     if strict_availability is None:

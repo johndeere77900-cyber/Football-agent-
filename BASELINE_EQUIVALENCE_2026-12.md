@@ -152,10 +152,11 @@ Key setup, storage and rotation:
 
 Verification occurs twice: during import/validation (`validate_dataset()`,
 `import_dataset_file()`, `build_quality_report()`, `comparator_rows()`) and
-again at the comparator trust boundary (`baseline_reconstruction.py`). The
-comparator requires a `VerifiedDatasetRows` envelope produced by the adapter,
-re-verifies the manifest signature with external trusted keys, checks the sport,
-row count and a comparator-row digest, and rejects raw/legacy rows by default.
+again at the comparator trust boundary (`baseline_reconstruction.py`). The comparator requires a `VerifiedDatasetRows` envelope produced by the adapter,
+re-verifies the manifest signature with external trusted keys, regenerates the
+exact comparator rows from the authenticated source payload, and rejects any
+supplied row that differs from that authenticated representation. It also checks
+sport, row count and the source manifest, and rejects raw/legacy rows by default.
 Row-local markers such as `_dataset_event_key` and `_requires_availability` are
 not proof of pipeline provenance; stripped markers cannot turn pipeline rows
 into accepted legacy input.
