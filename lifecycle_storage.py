@@ -32,44 +32,121 @@ import time_utils
 # point config.DB_PATH at a different SQLite file without inheriting a stale flag.
 _SCHEMA_READY_FOR = set()
 
-# Every storage helper normally opens its own connection. A discovery pass makes
-# many lifecycle reads/writes in one bounded run, so a connection scope reuses
-# one connection for that run instead of paying connection setup per fixture.
+# Every storage helper normally opens its own connection. A bounded persistence
+# batch makes many lifecycle reads/writes, so a connection scope reuses one
+# connection only for database work. A scope must never cover an external
+# provider request: the caller opens it after acquisition has finished.
 _ACTIVE_CONNECTION = contextvars.ContextVar("lifecycle_active_connection", default=None)
+
+
+class _ConnectionScope:
+    __slots__ = ("conn", "db_type")
+
+    def __init__(self, conn, db_type):
+        self.conn = conn
+        self.db_type = db_type
+
+
+def _connection_is_closed(conn) -> bool:
+    try:
+        closed = getattr(conn, "closed", None)
+    except Exception:
+        return True
+    if closed is None:
+        return False
+    try:
+        return bool(closed)
+    except Exception:
+        return True
+
+
+def _close_quietly(conn) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 @contextmanager
 def connection_scope():
-    """Reuse one database connection for a bounded batch of lifecycle work."""
+    """Reuse one database connection for bounded persistence/read work.
+
+    The scope must wrap database operations only, never a provider network
+    request. It releases the connection on success, on any exception and on
+    cancellation (``BaseException``), and rolls back an unfinished transaction
+    on failure.
+    """
     if _ACTIVE_CONNECTION.get() is not None:
         yield
         return
     conn, db_type = storage._connect()
-    token = _ACTIVE_CONNECTION.set((conn, db_type))
+    scope = _ConnectionScope(conn, db_type)
+    token = _ACTIVE_CONNECTION.set(scope)
     try:
         yield
-    except Exception:
+    except BaseException:
         try:
-            conn.rollback()
+            if scope.conn is not None:
+                scope.conn.rollback()
         except Exception:
             pass
         raise
     finally:
         _ACTIVE_CONNECTION.reset(token)
-        conn.close()
+        _close_quietly(scope.conn)
+        scope.conn = None
+
+
+def active_connection_scope() -> bool:
+    """True while a scoped persistence connection is active in this context."""
+    return _ACTIVE_CONNECTION.get() is not None
+
+
+def invalidate_active_connection() -> None:
+    """Drop a failed scoped connection so the next operation reconnects.
+
+    Pending writes must already be idempotent: a retry reloads existing rows
+    and reuses stable event keys, so a reconnect cannot duplicate rows/events.
+    """
+    scope = _ACTIVE_CONNECTION.get()
+    if scope is None:
+        return
+    conn = scope.conn
+    scope.conn = None
+    _close_quietly(conn)
 
 
 def _acquire_connection():
-    active = _ACTIVE_CONNECTION.get()
-    if active is not None:
-        return active[0], active[1], False
+    scope = _ACTIVE_CONNECTION.get()
+    if scope is not None:
+        if scope.conn is None or _connection_is_closed(scope.conn):
+            conn, db_type = storage._connect()
+            scope.conn, scope.db_type = conn, db_type
+        return scope.conn, scope.db_type, False
     conn, db_type = storage._connect()
     return conn, db_type, True
 
 
+def is_connection_error(exc: BaseException) -> bool:
+    """True for a dropped/broken database connection, not a logical SQL error."""
+    try:
+        import psycopg
+
+        if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+            return True
+    except Exception:
+        pass
+    sqlstate = str(getattr(exc, "sqlstate", "") or "")
+    if sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "57P03"}:
+        return True
+    return isinstance(exc, ConnectionError)
+
+
 def _release_connection(conn, owned: bool) -> None:
     if owned:
-        conn.close()
+        _close_quietly(conn)
 
 
 class Phase2SchemaMissing(RuntimeError):

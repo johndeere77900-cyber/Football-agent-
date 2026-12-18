@@ -1069,41 +1069,40 @@ def discover(
         team_identity = None
 
     try:
-        # One connection for the whole bounded discovery pass: per-fixture
-        # connection setup was the dominant cost against Neon.
-        with lstore.connection_scope():
-            result = _discover_days(
-                sports,
-                horizon_days=horizon_days,
-                start_date=start_date,
-                rows=rows,
-                counters={
-                    "identity_failures": 0,
-                    "identity_resolved": 0,
-                    "deferred_placeholders": 0,
-                    "persisted": 0,
-                    "merged_fixtures": 0,
-                    "unmatched_fixtures": 0,
-                    "provider_conflicts": 0,
-                    "new_fixtures": 0,
-                    "rediscovered_fixtures": 0,
-                    "persistence_attempts": 0,
-                    "rows_inserted": 0,
-                    "rows_updated": 0,
-                    "rows_unchanged": 0,
-                    "deferred_placeholder_records": 0,
-                    "accepted_records": 0,
-                    "attempt_records_processed": 0,
-                    "provider_record_counts": {},
-                    "accepted_provider_counts": {},
-                    "_deferred_keys": set(),
-                },
-                provider_attempts=provider_attempts,
-                errors=errors,
-                provider_counts=provider_counts,
-                timings_ms=timings_ms,
-                elapsed=_elapsed,
-            )
+        # Discovery acquires provider data outside any connection scope. Only
+        # the bounded persistence phase inside _discover_days opens one.
+        result = _discover_days(
+            sports,
+            horizon_days=horizon_days,
+            start_date=start_date,
+            rows=rows,
+            counters={
+                "identity_failures": 0,
+                "identity_resolved": 0,
+                "deferred_placeholders": 0,
+                "persisted": 0,
+                "merged_fixtures": 0,
+                "unmatched_fixtures": 0,
+                "provider_conflicts": 0,
+                "new_fixtures": 0,
+                "rediscovered_fixtures": 0,
+                "persistence_attempts": 0,
+                "rows_inserted": 0,
+                "rows_updated": 0,
+                "rows_unchanged": 0,
+                "deferred_placeholder_records": 0,
+                "accepted_records": 0,
+                "attempt_records_processed": 0,
+                "provider_record_counts": {},
+                "accepted_provider_counts": {},
+                "_deferred_keys": set(),
+            },
+            provider_attempts=provider_attempts,
+            errors=errors,
+            provider_counts=provider_counts,
+            timings_ms=timings_ms,
+            elapsed=_elapsed,
+        )
         result["timings_ms"]["total"] = round(_elapsed(run_started), 1)
         return result
     finally:
@@ -1112,6 +1111,29 @@ def discover(
                 team_identity.end_resolution_scope()
             except Exception:  # pragma: no cover - defensive
                 pass
+
+
+def _run_with_connection_retry(operation, *args, retries: int = 2, **kwargs):
+    """Retry a bounded idempotent DB operation after a dropped connection.
+
+    Only connection-loss errors are retried. The failed connection is dropped
+    from the active scope and the next call reconnects; existing rows and stable
+    event keys make the retry safe against duplicates.
+    """
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            return operation(*args, **kwargs)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= retries - 1 or not lstore.is_connection_error(exc):
+                raise
+            lstore.invalidate_active_connection()
+    raise last_exc
+
+
+def _persist_identity_with_retry(identity: Dict[str, Any]) -> Dict[str, Any]:
+    return _run_with_connection_retry(_persist_identity, identity)
 
 
 def _discover_days(
@@ -1189,7 +1211,11 @@ def _discover_days(
             elif action in ("updated", "unchanged"):
                 rediscovered_fixtures += 1
 
+    # Phase 1: external provider acquisition. No lifecycle connection scope is
+    # open here, so a slow ESPN request never holds a database connection.
+    acquired: List[Dict[str, Any]] = []
     for day in calendar_days(horizon_days, start_date=start_date):
+        day_payload: Dict[str, Any] = {"day": day, "football": None, "basketball": None}
         if "football" in sports:
             acquisition_started = dt.datetime.now(dt.timezone.utc)
             football = _football_fixtures_for_date(day)
@@ -1201,56 +1227,7 @@ def _discover_days(
             provider_conflicts += len(football.get("conflicts") or [])
             for provider in football["providers_used"]:
                 provider_counts[provider] = provider_counts.get(provider, 0) + 1
-            for fixture in football["fixtures"]:
-                _note_accepted(
-                    (fixture.get("provider_provenance") or {}).get("provider")
-                    or fixture.get("source")
-                    or DEFAULT_PROVIDER.get("football")
-                )
-                identity = _football_identity(fixture)
-                if identity is None:
-                    identity_failures += 1
-                    lstore.record_event(
-                        "identity_unresolved",
-                        sport="football",
-                        outcome="missing_fixture_or_league_identity",
-                        detail={"date": day},
-                        event_key=f"identity-unresolved|football|{day}|{_fixture_native_key(fixture, 'football')}",
-                    )
-                    continue
-                if _fixture_has_placeholder(fixture, "football"):
-                    deferred_placeholder_records += 1
-                    persistence_attempts += 1
-                    placeholder_started = dt.datetime.now(dt.timezone.utc)
-                    placeholder_row = _persist_deferred_placeholder(identity, "football", day)
-                    placeholder_ms = elapsed(placeholder_started)
-                    timings_ms["identity_and_persistence"] += placeholder_ms
-                    timings_ms["persistence"] += placeholder_ms
-                    if (
-                        isinstance(placeholder_row, dict)
-                        and placeholder_row.get("lifecycle_id")
-                        and placeholder_row.get("error_class") == "deferred_placeholder_participant"
-                    ):
-                        deferred_keys.add(placeholder_row["lifecycle_id"])
-                    _note_persist_action(placeholder_row, track_fixture=False)
-                    continue
-                identity_started = dt.datetime.now(dt.timezone.utc)
-                row = _persist_identity(identity)
-                persistence_attempts += 1
-                timings_ms["identity_and_persistence"] += elapsed(identity_started)
-                if isinstance(row, dict):
-                    timings_ms["identity_resolution"] += float(row.get("_discovery_identity_ms") or 0.0)
-                    timings_ms["persistence"] += float(row.get("_discovery_persistence_ms") or 0.0)
-                _note_persist_action(row)
-                if row and row.get("home_team_id") and row.get("away_team_id"):
-                    identity_resolved += 1
-                persisted += 1
-                rows.append(row)
-                if row:
-                    event_key = (row.get("lifecycle_id"), row.get("stage"))
-                    if event_key not in recorded_identity_events:
-                        recorded_identity_events.add(event_key)
-                        _record_identity_event(row, "football", identity)
+            day_payload["football"] = football
         if "basketball" in sports:
             acquisition_started = dt.datetime.now(dt.timezone.utc)
             basketball = _basketball_games_for_date(day)
@@ -1262,56 +1239,129 @@ def _discover_days(
             provider_conflicts += len(basketball.get("conflicts") or [])
             for provider in basketball["providers_used"]:
                 provider_counts[provider] = provider_counts.get(provider, 0) + 1
-            for game in basketball["games"]:
-                _note_accepted(
-                    (game.get("provider_provenance") or {}).get("provider")
-                    or game.get("source")
-                    or DEFAULT_PROVIDER.get("basketball")
-                )
-                identity = _basketball_identity(game)
-                if identity is None:
-                    identity_failures += 1
-                    lstore.record_event(
-                        "identity_unresolved",
-                        sport="basketball",
-                        outcome="missing_game_or_league_identity",
-                        detail={"date": day},
-                        event_key=f"identity-unresolved|basketball|{day}|{_fixture_native_key(game, 'basketball')}",
-                    )
-                    continue
-                if _fixture_has_placeholder(game, "basketball"):
-                    deferred_placeholder_records += 1
-                    persistence_attempts += 1
-                    placeholder_started = dt.datetime.now(dt.timezone.utc)
-                    placeholder_row = _persist_deferred_placeholder(identity, "basketball", day)
-                    placeholder_ms = elapsed(placeholder_started)
-                    timings_ms["identity_and_persistence"] += placeholder_ms
-                    timings_ms["persistence"] += placeholder_ms
-                    if (
-                        isinstance(placeholder_row, dict)
-                        and placeholder_row.get("lifecycle_id")
-                        and placeholder_row.get("error_class") == "deferred_placeholder_participant"
-                    ):
-                        deferred_keys.add(placeholder_row["lifecycle_id"])
-                    _note_persist_action(placeholder_row, track_fixture=False)
-                    continue
-                identity_started = dt.datetime.now(dt.timezone.utc)
-                row = _persist_identity(identity)
-                persistence_attempts += 1
-                timings_ms["identity_and_persistence"] += elapsed(identity_started)
-                if isinstance(row, dict):
-                    timings_ms["identity_resolution"] += float(row.get("_discovery_identity_ms") or 0.0)
-                    timings_ms["persistence"] += float(row.get("_discovery_persistence_ms") or 0.0)
-                _note_persist_action(row)
-                if row and row.get("home_team_id") and row.get("away_team_id"):
-                    identity_resolved += 1
-                persisted += 1
-                rows.append(row)
-                if row:
-                    event_key = (row.get("lifecycle_id"), row.get("stage"))
-                    if event_key not in recorded_identity_events:
-                        recorded_identity_events.add(event_key)
-                        _record_identity_event(row, "basketball", identity)
+            day_payload["basketball"] = basketball
+        acquired.append(day_payload)
+
+    # Phase 2: bounded persistence/read work. One connection is reused only for
+    # this DB phase; it is released before discovery returns or raises.
+    if acquired:
+        with lstore.connection_scope():
+            for day_payload in acquired:
+                day = day_payload["day"]
+                football = day_payload["football"]
+                if football is not None:
+                    for fixture in football["fixtures"]:
+                        _note_accepted(
+                            (fixture.get("provider_provenance") or {}).get("provider")
+                            or fixture.get("source")
+                            or DEFAULT_PROVIDER.get("football")
+                        )
+                        identity = _football_identity(fixture)
+                        if identity is None:
+                            identity_failures += 1
+                            _run_with_connection_retry(
+                                lstore.record_event,
+                                "identity_unresolved",
+                                sport="football",
+                                outcome="missing_fixture_or_league_identity",
+                                detail={"date": day},
+                                event_key=f"identity-unresolved|football|{day}|{_fixture_native_key(fixture, 'football')}",
+                            )
+                            continue
+                        if _fixture_has_placeholder(fixture, "football"):
+                            deferred_placeholder_records += 1
+                            persistence_attempts += 1
+                            placeholder_started = dt.datetime.now(dt.timezone.utc)
+                            placeholder_row = _run_with_connection_retry(
+                                _persist_deferred_placeholder, identity, "football", day
+                            )
+                            placeholder_ms = elapsed(placeholder_started)
+                            timings_ms["identity_and_persistence"] += placeholder_ms
+                            timings_ms["persistence"] += placeholder_ms
+                            if (
+                                isinstance(placeholder_row, dict)
+                                and placeholder_row.get("lifecycle_id")
+                                and placeholder_row.get("error_class") == "deferred_placeholder_participant"
+                            ):
+                                deferred_keys.add(placeholder_row["lifecycle_id"])
+                            _note_persist_action(placeholder_row, track_fixture=False)
+                            continue
+                        identity_started = dt.datetime.now(dt.timezone.utc)
+                        row = _persist_identity_with_retry(identity)
+                        persistence_attempts += 1
+                        timings_ms["identity_and_persistence"] += elapsed(identity_started)
+                        if isinstance(row, dict):
+                            timings_ms["identity_resolution"] += float(row.get("_discovery_identity_ms") or 0.0)
+                            timings_ms["persistence"] += float(row.get("_discovery_persistence_ms") or 0.0)
+                        _note_persist_action(row)
+                        if row and row.get("home_team_id") and row.get("away_team_id"):
+                            identity_resolved += 1
+                        persisted += 1
+                        rows.append(row)
+                        if row:
+                            event_key = (row.get("lifecycle_id"), row.get("stage"))
+                            if event_key not in recorded_identity_events:
+                                recorded_identity_events.add(event_key)
+                                _run_with_connection_retry(
+                                    _record_identity_event, row, "football", identity
+                                )
+                basketball = day_payload["basketball"]
+                if basketball is not None:
+                    for game in basketball["games"]:
+                        _note_accepted(
+                            (game.get("provider_provenance") or {}).get("provider")
+                            or game.get("source")
+                            or DEFAULT_PROVIDER.get("basketball")
+                        )
+                        identity = _basketball_identity(game)
+                        if identity is None:
+                            identity_failures += 1
+                            _run_with_connection_retry(
+                                lstore.record_event,
+                                "identity_unresolved",
+                                sport="basketball",
+                                outcome="missing_game_or_league_identity",
+                                detail={"date": day},
+                                event_key=f"identity-unresolved|basketball|{day}|{_fixture_native_key(game, 'basketball')}",
+                            )
+                            continue
+                        if _fixture_has_placeholder(game, "basketball"):
+                            deferred_placeholder_records += 1
+                            persistence_attempts += 1
+                            placeholder_started = dt.datetime.now(dt.timezone.utc)
+                            placeholder_row = _run_with_connection_retry(
+                                _persist_deferred_placeholder, identity, "basketball", day
+                            )
+                            placeholder_ms = elapsed(placeholder_started)
+                            timings_ms["identity_and_persistence"] += placeholder_ms
+                            timings_ms["persistence"] += placeholder_ms
+                            if (
+                                isinstance(placeholder_row, dict)
+                                and placeholder_row.get("lifecycle_id")
+                                and placeholder_row.get("error_class") == "deferred_placeholder_participant"
+                            ):
+                                deferred_keys.add(placeholder_row["lifecycle_id"])
+                            _note_persist_action(placeholder_row, track_fixture=False)
+                            continue
+                        identity_started = dt.datetime.now(dt.timezone.utc)
+                        row = _persist_identity_with_retry(identity)
+                        persistence_attempts += 1
+                        timings_ms["identity_and_persistence"] += elapsed(identity_started)
+                        if isinstance(row, dict):
+                            timings_ms["identity_resolution"] += float(row.get("_discovery_identity_ms") or 0.0)
+                            timings_ms["persistence"] += float(row.get("_discovery_persistence_ms") or 0.0)
+                        _note_persist_action(row)
+                        if row and row.get("home_team_id") and row.get("away_team_id"):
+                            identity_resolved += 1
+                        persisted += 1
+                        rows.append(row)
+                        if row:
+                            event_key = (row.get("lifecycle_id"), row.get("stage"))
+                            if event_key not in recorded_identity_events:
+                                recorded_identity_events.add(event_key)
+                                _run_with_connection_retry(
+                                    _record_identity_event, row, "basketball", identity
+                                )
 
     unique = {row["lifecycle_id"]: row for row in rows if row}
     deferred_placeholders = len(deferred_keys) if deferred_keys else deferred_placeholder_records

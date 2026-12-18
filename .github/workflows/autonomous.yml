@@ -14,9 +14,12 @@ name: Autonomous Match Lifecycle
 #
 # Discovery and pre-match are separate jobs so a slow discovery pass cannot
 # consume the pre-match execution budget. Both share the autonomous-prematch
-# concurrency group, so runs stay serialized and cannot overlap or duplicate
-# predictions. Pre-match only runs after a successful discovery (or an explicit
-# manual prematch dispatch), so a failed discovery cannot look like a successful
+# concurrency group with queue: max, so runs stay serialized, an already
+# pending pre-match job is never replaced by a newer discovery job, and up to
+# 100 pending jobs wait in FIFO order. If the queue overflows, GitHub cancels
+# the additional job and the notify job reports it as failed, never success.
+# Pre-match only runs after a successful discovery (or an explicit manual
+# prematch dispatch), so a failed discovery cannot look like a successful
 # prediction refresh.
 #
 # ``cycle`` runs every stage, so ``results`` depends on ``prematch`` and
@@ -105,6 +108,7 @@ jobs:
     concurrency:
       group: autonomous-prematch
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -147,6 +151,7 @@ jobs:
     concurrency:
       group: autonomous-prematch
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

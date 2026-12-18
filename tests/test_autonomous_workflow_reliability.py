@@ -118,13 +118,177 @@ def test_prematch_requires_successful_discovery_or_explicit_prematch_dispatch():
     assert "!cancelled()" in prematch
 
 
+def _job_concurrency(text, name):
+    """Read the job's concurrency block from the workflow source.
+
+    The workflow tests avoid PyYAML because CI installs only pytest. This small
+    parser is used by the scheduling model below, so the model tests the same
+    group, cancellation and queue policy the workflow actually declares.
+    """
+    block = _job_block(text, name)
+    lines = block.splitlines()
+    config = {}
+    for index, line in enumerate(lines):
+        if line.strip() != "concurrency:":
+            continue
+        indent = len(line) - len(line.lstrip())
+        for child in lines[index + 1 :]:
+            if not child.strip():
+                continue
+            child_indent = len(child) - len(child.lstrip())
+            if child_indent <= indent:
+                break
+            key, _, value = child.strip().partition(":")
+            config[key.strip()] = value.strip().strip('"').strip("'")
+        break
+    return config
+
+
 def test_discovery_and_prematch_share_a_non_cancelling_concurrency_group():
     text = _workflow_text()
     for name in ("discover", "prematch"):
         block = _job_block(text, name)
+        config = _job_concurrency(text, name)
         assert "concurrency:" in block
-        assert "group: autonomous-prematch" in block
-        assert "cancel-in-progress: false" in block
+        assert config["group"] == "autonomous-prematch"
+        assert config["cancel-in-progress"] == "false"
+        assert config.get("queue") == "max"
+
+
+class _ConcurrencyGroupModel:
+    """Documented GitHub Actions concurrency behavior for one group.
+
+    queue single (default): one running and one pending; a new arrival cancels
+    the pending job and replaces it.
+    queue max: one running and up to 100 pending in FIFO order; the 101st
+    pending arrival is cancelled, while running and pending jobs are retained.
+    """
+
+    MAX_QUEUE = 100
+
+    def __init__(self, config):
+        self.group = config["group"]
+        self.cancel_in_progress = config.get("cancel-in-progress", "false") == "true"
+        self.queue_mode = config.get("queue", "single")
+        if self.queue_mode not in ("single", "max"):
+            raise ValueError(f"unsupported queue mode: {self.queue_mode}")
+        if self.queue_mode == "max" and self.cancel_in_progress:
+            raise ValueError("queue: max cannot be combined with cancel-in-progress: true")
+        self.capacity = self.MAX_QUEUE if self.queue_mode == "max" else 1
+        self.running = None
+        self.pending = []
+        self.cancelled = []
+        self.finished = []
+        self.started = []
+
+    def submit(self, job):
+        if self.running is None:
+            self.running = job
+            self.started.append(job)
+            return "running"
+        if self.cancel_in_progress:
+            self.cancelled.append(self.running)
+            self.cancelled.extend(self.pending)
+            self.pending = []
+            self.running = job
+            self.started.append(job)
+            return "running"
+        if self.queue_mode == "single":
+            # Default behavior: the new arrival replaces the single pending job.
+            self.cancelled.extend(self.pending)
+            self.pending = []
+        elif len(self.pending) >= self.capacity:
+            # Finite queue overflow: the additional job is cancelled.
+            self.cancelled.append(job)
+            return "cancelled"
+        self.pending.append(job)
+        return "pending"
+
+    def finish_running(self):
+        if self.running is None:
+            return None
+        self.finished.append(self.running)
+        self.running = None
+        if self.pending:
+            self.running = self.pending.pop(0)
+            self.started.append(self.running)
+        return self.running
+
+
+def _prematch_concurrency_model():
+    text = _workflow_text()
+    discover = _job_concurrency(text, "discover")
+    prematch = _job_concurrency(text, "prematch")
+    assert discover == prematch
+    return _ConcurrencyGroupModel(discover)
+
+
+def test_queue_policy_does_not_replace_pending_prematch_with_new_discovery():
+    model = _prematch_concurrency_model()
+    assert model.submit("discover:A") == "running"
+    assert model.submit("discover:B") == "pending"
+    # A succeeded, so A's pre-match job becomes eligible and waits in the group.
+    assert model.submit("prematch:A") == "pending"
+    assert model.submit("discover:C") == "pending"
+
+    assert model.cancelled == []
+    assert model.pending == ["discover:B", "prematch:A", "discover:C"]
+    assert model.finish_running() == "discover:B"
+    assert model.finish_running() == "prematch:A"
+    assert model.finish_running() == "discover:C"
+    assert model.started == [
+        "discover:A",
+        "discover:B",
+        "prematch:A",
+        "discover:C",
+    ]
+    assert model.cancelled == []
+
+
+def test_default_single_queue_would_discard_the_pending_prematch_job():
+    single = _ConcurrencyGroupModel(
+        {"group": "autonomous-prematch", "cancel-in-progress": "false"}
+    )
+    single.submit("discover:A")
+    single.submit("discover:B")
+    single.submit("prematch:A")
+    # The default single queue would cancel prematch:A here.
+    single.submit("discover:C")
+    assert "prematch:A" in single.cancelled
+    assert single.pending == ["discover:C"]
+
+
+def test_queue_overflow_cancels_extra_job_and_notify_reports_failure(tmp_path):
+    model = _prematch_concurrency_model()
+    model.submit("discover:A")
+    for index in range(model.capacity):
+        assert model.submit(f"discover:pending-{index}") == "pending"
+    assert model.submit("discover:overflow") == "cancelled"
+    assert model.running == "discover:A"
+    assert len(model.pending) == model.capacity
+    assert model.cancelled == ["discover:overflow"]
+
+    status, summary, _ = _run_notify(
+        tmp_path,
+        DISCOVER_RESULT="cancelled",
+        PREMATCH_RESULT="skipped",
+        RESULTS_RESULT="success",
+    )
+    assert status == "failed"
+    assert "discover=cancelled" in summary
+    assert "prematch=skipped" in summary
+    assert "failed: discover" in summary
+
+
+def test_failed_discovery_skips_dependent_prematch_and_reports_failure(tmp_path):
+    status, summary, _ = _run_notify(
+        tmp_path,
+        DISCOVER_RESULT="failure",
+        PREMATCH_RESULT="skipped",
+    )
+    assert status == "failed"
+    assert "prematch=skipped" in summary
+    assert "failed: discover" in summary
 
 
 def test_notify_depends_on_discovery_and_prematch_and_receives_both_results():
