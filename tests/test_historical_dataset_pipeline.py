@@ -28,6 +28,11 @@ PRODUCTION_IDENTITY = {
     "role": "football_audit_ro",
     "endpoint_id": "ep-test-endpoint",
 }
+VERIFIED_DATABASE_IDENTITY = {
+    **PRODUCTION_IDENTITY,
+    "verification_status": "VERIFIED",
+    "verification_method": "server_metadata",
+}
 
 
 def _football_canonical(slug: str, league: int = FOOTBALL_LEAGUE) -> str:
@@ -456,7 +461,9 @@ def test_result_fetched_after_evaluation_kickoff_is_excluded_from_features():
 
     # The comparator adapter carries the availability timestamp and the
     # comparator filters the unavailable prior row out of feature history.
-    adapter_rows = pipeline.comparator_rows("football", late)
+    adapter_rows = pipeline.comparator_rows(
+        "football", late, test_only_allow_unverified_dataset=True
+    )
     event = {
         "competition": str(FOOTBALL_LEAGUE),
         "kickoff_dt": __import__("time_utils").parse_utc_datetime(
@@ -468,7 +475,9 @@ def test_result_fetched_after_evaluation_kickoff_is_excluded_from_features():
     available = br._available_history_rows(adapter_rows, event)
     assert available == []
 
-    early_rows = pipeline.comparator_rows("football", early)
+    early_rows = pipeline.comparator_rows(
+        "football", early, test_only_allow_unverified_dataset=True
+    )
     available_early = br._available_history_rows(early_rows, event)
     assert len(available_early) == 1
     assert available_early[0]["fixture"]["id"] == prior["fixture_id"]
@@ -932,7 +941,9 @@ def test_candidate_training_cutoff_leakage_is_reported_and_equality_is_allowed()
 
 def test_comparator_integration_preserves_identical_paired_cohorts_and_cutoff():
     football_payload = _export_football()
-    football_rows = pipeline.comparator_rows("football", football_payload)
+    football_rows = pipeline.comparator_rows(
+        "football", football_payload, test_only_allow_unverified_dataset=True
+    )
     football_report = br.reconstruct_football(
         football_rows,
         _football_artifact(),
@@ -941,6 +952,7 @@ def test_comparator_integration_preserves_identical_paired_cohorts_and_cutoff():
         resamples=50,
         include_records=True,
         repository_commit="test-commit-sha",
+        test_only_allow_unverified_dataset=True,
     )
     assert football_report["status"] == "EVALUATED"
     assert football_report["metrics"]["samples"] == 3
@@ -967,6 +979,7 @@ def test_comparator_integration_preserves_identical_paired_cohorts_and_cutoff():
         window_start="2025-01-06T00:00:00+00:00",
         resamples=50,
         repository_commit="test-commit-sha",
+        test_only_allow_unverified_dataset=True,
     )
     assert cutoff_report["provenance"]["exclusion_reasons"].get(
         "BEFORE_CANDIDATE_TRAINING_CUTOFF"
@@ -976,7 +989,9 @@ def test_comparator_integration_preserves_identical_paired_cohorts_and_cutoff():
 
     # Basketball adapter also feeds the comparator with identical paired cohorts.
     basketball_payload = _export_basketball()
-    basketball_rows = pipeline.comparator_rows("basketball", basketball_payload)
+    basketball_rows = pipeline.comparator_rows(
+        "basketball", basketball_payload, test_only_allow_unverified_dataset=True
+    )
     basketball_artifact = {
         "version": "basketball-candidate-test",
         "sport": "basketball",
@@ -1003,6 +1018,7 @@ def test_comparator_integration_preserves_identical_paired_cohorts_and_cutoff():
         window_start="2025-01-06T00:00:00+00:00",
         resamples=50,
         repository_commit="test-commit-sha",
+        test_only_allow_unverified_dataset=True,
     )
     assert basketball_report["status"] == "EVALUATED"
     assert basketball_report["metrics"]["samples"] == 3
@@ -1352,7 +1368,9 @@ def test_strict_availability_excludes_missing_invalid_equal_and_late_rows_for_bo
 
 def test_pipeline_backed_rows_cannot_bypass_strict_availability():
     football_payload = _export_football()
-    football_rows = pipeline.comparator_rows("football", football_payload)
+    football_rows = pipeline.comparator_rows(
+        "football", football_payload, test_only_allow_unverified_dataset=True
+    )
     assert all(row.get("_requires_availability") is True for row in football_rows)
     artifact = _football_artifact()
     artifact["training_cutoff"] = DEFAULT_CUTOFF
@@ -1365,6 +1383,7 @@ def test_pipeline_backed_rows_cannot_bypass_strict_availability():
             resamples=50,
             repository_commit="test-commit-sha",
             strict_availability=False,
+            test_only_allow_unverified_dataset=True,
         )
     report = br.reconstruct_football(
         football_rows,
@@ -1373,14 +1392,211 @@ def test_pipeline_backed_rows_cannot_bypass_strict_availability():
         window_start="2025-01-06T00:00:00+00:00",
         resamples=50,
         repository_commit="test-commit-sha",
+        test_only_allow_unverified_dataset=True,
     )
     assert report["provenance"]["availability_contract"]["strict"] is True
     assert report["provenance"]["availability_contract"]["pipeline_backed"] is True
 
     basketball_payload = _export_basketball()
-    basketball_rows = pipeline.comparator_rows("basketball", basketball_payload)
+    basketball_rows = pipeline.comparator_rows(
+        "basketball", basketball_payload, test_only_allow_unverified_dataset=True
+    )
     assert all(row.get("_requires_availability") is True for row in basketball_rows)
     assert all("_available_at" in row for row in basketball_rows)
     assert br._available_history_rows(
         basketball_rows, {"kickoff_dt": None, "competition": str(BASKETBALL_LEAGUE)}, strict=True
     ) == []
+
+
+# ---------------------------------------------------------------------------
+# Candidate artifact status (Finding 1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["active", "archived", "rejected", "candidate-pending", "unknown", "", None],
+)
+def test_non_candidate_artifact_status_is_rejected(status):
+    artifact = _artifact_row("status-candidate")
+    if status is None:
+        del artifact["status"]
+    else:
+        artifact["status"] = status
+    payload = _export_football(artifact_rows=[artifact])
+    with pytest.raises(
+        pipeline.DatasetValidationError,
+        match=r"has status .*only artifacts with status 'candidate' may be selected",
+    ):
+        pipeline.build_quality_report(payload, candidate_version="status-candidate")
+
+
+def test_valid_candidate_artifact_status_is_accepted():
+    payload = _export_football(artifact_rows=[_artifact_row("valid-candidate")])
+    report = pipeline.build_quality_report(payload, candidate_version="valid-candidate")
+    cutoff = report["candidate_training_cutoff_exclusions"]
+    assert cutoff["candidate_version"] == "valid-candidate"
+    assert cutoff["status"] == "APPLIED"
+
+
+def test_duplicate_candidate_version_selection_remains_fail_closed():
+    payload = _export_football(
+        artifact_rows=[
+            _artifact_row("duplicate-candidate"),
+            _artifact_row("duplicate-candidate"),
+        ]
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="appears more than once"):
+        pipeline.build_quality_report(payload, candidate_version="duplicate-candidate")
+
+
+# ---------------------------------------------------------------------------
+# Verified source identity gate for production comparison (Finding 2)
+# ---------------------------------------------------------------------------
+
+
+def _verified_football_export():
+    return _export_football(database_identity=VERIFIED_DATABASE_IDENTITY)
+
+
+def _reconstruct_football_with(rows, **kwargs):
+    artifact = _football_artifact()
+    return br.reconstruct_football(
+        rows,
+        artifact,
+        evaluation_cutoff=kwargs.pop("evaluation_cutoff", "2025-01-09T00:00:00+00:00"),
+        window_start=kwargs.pop("window_start", "2025-01-06T00:00:00+00:00"),
+        resamples=kwargs.pop("resamples", 50),
+        repository_commit=kwargs.pop("repository_commit", "test-commit-sha"),
+        **kwargs,
+    )
+
+
+def test_verified_production_dataset_is_accepted_by_comparator():
+    payload = _verified_football_export()
+    assert payload["source_database"]["verification_status"] == "VERIFIED"
+    assert pipeline.dataset_identity_verified(payload) is True
+    rows = pipeline.comparator_rows("football", payload)
+    assert all(row["_dataset_identity_verified"] is True for row in rows)
+    assert all(
+        row["_dataset_identity_verification_status"] == "VERIFIED" for row in rows
+    )
+    assert all(row["_dataset_test_only_allowance"] is False for row in rows)
+    report = _reconstruct_football_with(rows)
+    assert report["status"] == "EVALUATED"
+    verification = report["provenance"]["dataset_identity_verification"]
+    assert verification["status"] == "VERIFIED"
+    assert verification["verified"] is True
+    assert verification["test_only_allowance"] is False
+
+
+def test_unverified_dataset_is_rejected_by_default_for_production_comparison():
+    payload = _export_football()
+    assert payload["source_database"]["verification_status"] == "UNVERIFIED"
+    assert pipeline.dataset_identity_verified(payload) is False
+    with pytest.raises(pipeline.DatasetValidationError, match="not VERIFIED"):
+        pipeline.comparator_rows("football", payload)
+
+
+def test_missing_verification_metadata_is_rejected():
+    payload = _verified_football_export()
+    del payload["source_database"]["verification_status"]
+    payload["dataset_fingerprint"] = pipeline.dataset_fingerprint(payload)
+    payload["content_checksum"] = pipeline.content_checksum(payload)
+    assert pipeline.dataset_identity_verified(payload) is False
+    with pytest.raises(pipeline.DatasetValidationError, match="not VERIFIED"):
+        pipeline.comparator_rows("football", payload)
+
+    missing_section = _verified_football_export()
+    del missing_section["source_database"]
+    missing_section["dataset_fingerprint"] = pipeline.dataset_fingerprint(
+        missing_section
+    )
+    missing_section["content_checksum"] = pipeline.content_checksum(missing_section)
+    with pytest.raises(pipeline.DatasetValidationError, match="missing required field"):
+        pipeline.comparator_rows("football", missing_section)
+
+
+def test_pipeline_rows_without_verification_metadata_are_rejected_by_comparator():
+    rows = pipeline.comparator_rows("football", _verified_football_export())
+    stripped = [
+        {
+            key: value
+            for key, value in row.items()
+            if not key.startswith("_dataset_identity")
+        }
+        for row in rows
+    ]
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        _reconstruct_football_with(stripped)
+
+
+def test_explicit_synthetic_test_allowance_works():
+    payload = _export_football()
+    rows = pipeline.comparator_rows(
+        "football", payload, test_only_allow_unverified_dataset=True
+    )
+    assert all(row["_dataset_identity_verified"] is False for row in rows)
+    assert all(
+        row["_dataset_identity_verification_status"] == "UNVERIFIED" for row in rows
+    )
+    assert all(row["_dataset_test_only_allowance"] is True for row in rows)
+    report = _reconstruct_football_with(
+        rows, test_only_allow_unverified_dataset=True
+    )
+    assert report["status"] == "EVALUATED"
+    verification = report["provenance"]["dataset_identity_verification"]
+    assert verification["status"] == "UNVERIFIED"
+    assert verification["verified"] is False
+    assert verification["test_only_allowance"] is True
+    assert report["provenance"]["availability_contract"]["strict"] is True
+
+
+def test_test_allowance_cannot_be_activated_implicitly():
+    payload = _export_football()
+    for bad in (1, "yes", object()):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            pipeline.comparator_rows(
+                "football", payload, test_only_allow_unverified_dataset=bad
+            )
+
+    rows = pipeline.comparator_rows(
+        "football", payload, test_only_allow_unverified_dataset=True
+    )
+    # The adapter allowance does not silently enable the comparator gate.
+    with pytest.raises(ValueError, match="unverified dataset source identity"):
+        _reconstruct_football_with(rows)
+    for bad in (1, "yes"):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            _reconstruct_football_with(
+                rows, test_only_allow_unverified_dataset=bad
+            )
+
+    # The allowance cannot mask missing verification metadata.
+    stripped = [
+        {
+            key: value
+            for key, value in row.items()
+            if not key.startswith("_dataset_identity")
+        }
+        for row in rows
+    ]
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        _reconstruct_football_with(
+            stripped, test_only_allow_unverified_dataset=True
+        )
+
+
+def test_direct_comparator_invocation_cannot_bypass_production_verification_gate():
+    unverified_rows = pipeline.comparator_rows(
+        "football", _export_football(), test_only_allow_unverified_dataset=True
+    )
+    with pytest.raises(ValueError, match="unverified dataset source identity"):
+        _reconstruct_football_with(unverified_rows)
+
+    raw_pipeline_row = copy.deepcopy(unverified_rows[0])
+    for key in list(raw_pipeline_row):
+        if key.startswith("_dataset_identity") or key.startswith("_dataset_test"):
+            del raw_pipeline_row[key]
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        _reconstruct_football_with([raw_pipeline_row])

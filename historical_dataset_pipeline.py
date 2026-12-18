@@ -1234,6 +1234,12 @@ def _select_candidate_cutoff(
                 f"candidate version {version_text!r} appears more than once; selection is ambiguous."
             )
         selected = matches[0]
+        selected_status = _text(selected.get("status"))
+        if selected_status != "candidate":
+            raise DatasetValidationError(
+                f"candidate version {version_text!r} has status {selected_status!r}; "
+                "only artifacts with status 'candidate' may be selected."
+            )
         selected_sport = _text(selected.get("sport"))
         if selected_sport != sport:
             raise DatasetValidationError(
@@ -1526,19 +1532,70 @@ def build_quality_report(
 # ---------------------------------------------------------------------------
 
 
-def comparator_rows(sport: str, dataset: Mapping[str, Any]) -> List[Dict[str, Any]]:
+_DATASET_IDENTITY_REQUIRED_FIELDS = (
+    "project_id",
+    "branch_id",
+    "database",
+    "role",
+)
+
+
+def dataset_identity_verified(dataset: Mapping[str, Any]) -> bool:
+    """Return True only for a dataset with server-verified source identity."""
+    source = dataset.get("source_database")
+    if not isinstance(source, Mapping):
+        return False
+    if source.get("verification_status") != "VERIFIED":
+        return False
+    if source.get("verification_method") != "server_metadata":
+        return False
+    return all(
+        _text(source.get(key)) is not None
+        for key in _DATASET_IDENTITY_REQUIRED_FIELDS
+    )
+
+
+def comparator_rows(
+    sport: str,
+    dataset: Mapping[str, Any],
+    *,
+    test_only_allow_unverified_dataset: bool = False,
+) -> List[Dict[str, Any]]:
     """Convert validated export records to baseline_reconstruction input rows.
 
     The adapter attaches ``_available_at`` from the validated ``fetched_at``.
     ``baseline_reconstruction`` filters optional ``_available_at`` rows out of
     feature history when that timestamp is not strictly before the evaluation
     kickoff. Model eligibility and training-cutoff rules stay unchanged.
+
+    Production comparison requires a dataset whose source identity is VERIFIED
+    from server metadata. Synthetic test fixtures may set
+    ``test_only_allow_unverified_dataset=True`` explicitly; this allowance is
+    never enabled by default and never inferred from missing metadata.
     """
+    if not isinstance(test_only_allow_unverified_dataset, bool):
+        raise ValueError(
+            "test_only_allow_unverified_dataset must be a boolean when provided."
+        )
     validated = validate_dataset(dataset)
     if validated["sport"] != sport:
         raise ValueError(
             f"dataset sport {validated['sport']!r} does not match requested sport {sport!r}."
         )
+    verified = dataset_identity_verified(validated)
+    if not verified and not test_only_allow_unverified_dataset:
+        raise DatasetValidationError(
+            "dataset source identity is not VERIFIED; production comparison requires "
+            "a verified source identity from server metadata. Use only an explicit "
+            "test-only allowance for synthetic fixtures."
+        )
+    verification_metadata = {
+        "_dataset_identity_verified": verified,
+        "_dataset_identity_verification_status": "VERIFIED" if verified else "UNVERIFIED",
+        "_dataset_test_only_allowance": bool(
+            test_only_allow_unverified_dataset and not verified
+        ),
+    }
     rows: List[Dict[str, Any]] = []
     for record in validated["records"]:
         raw_payload = record.get("raw_json")
@@ -1579,6 +1636,7 @@ def comparator_rows(sport: str, dataset: Mapping[str, Any]) -> List[Dict[str, An
                 "_available_at": record["fetched_at"],
                 "_dataset_event_key": record["event_key"],
                 "_requires_availability": True,
+                **verification_metadata,
             }
             if isinstance(score_breakdown, dict):
                 row["score"] = copy.deepcopy(score_breakdown)
@@ -1612,6 +1670,7 @@ def comparator_rows(sport: str, dataset: Mapping[str, Any]) -> List[Dict[str, An
                 "_available_at": record["fetched_at"],
                 "_dataset_event_key": record["event_key"],
                 "_requires_availability": True,
+                **verification_metadata,
             }
         rows.append(row)
     return rows

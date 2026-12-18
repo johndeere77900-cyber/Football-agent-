@@ -404,6 +404,69 @@ def _artifact_snapshot(artifact: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _pipeline_dataset_verification(rows: Sequence[Any]) -> Dict[str, Any]:
+    """Inspect dataset identity verification metadata on pipeline-backed rows.
+
+    Legacy rows (plain comparator rows) are not pipeline-backed and are not
+    subject to the dataset verification gate. Pipeline-backed rows must carry
+    explicit verification metadata and are fail-closed when it is missing or
+    malformed.
+    """
+    statuses: List[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        pipeline_row = (
+            "_dataset_event_key" in row
+            or row.get("_requires_availability") is True
+        )
+        if not pipeline_row:
+            continue
+        if (
+            "_dataset_identity_verified" not in row
+            or "_dataset_identity_verification_status" not in row
+        ):
+            return {
+                "status": "MISSING",
+                "verified": False,
+                "pipeline_rows": True,
+            }
+        verified_flag = row.get("_dataset_identity_verified")
+        status = row.get("_dataset_identity_verification_status")
+        if not isinstance(verified_flag, bool) or status not in ("VERIFIED", "UNVERIFIED"):
+            return {
+                "status": "INVALID",
+                "verified": False,
+                "pipeline_rows": True,
+            }
+        if (status == "VERIFIED") != verified_flag:
+            return {
+                "status": "INVALID",
+                "verified": False,
+                "pipeline_rows": True,
+            }
+        statuses.append(status)
+    if not statuses:
+        return {
+            "status": "NOT_APPLICABLE",
+            "verified": None,
+            "pipeline_rows": False,
+        }
+    unique = set(statuses)
+    if len(unique) != 1:
+        return {
+            "status": "MIXED",
+            "verified": False,
+            "pipeline_rows": True,
+        }
+    status = next(iter(unique))
+    return {
+        "status": status,
+        "verified": status == "VERIFIED",
+        "pipeline_rows": True,
+    }
+
+
 def _history_row_kickoff(row: Any) -> Optional[str]:
     if not isinstance(row, dict):
         return None
@@ -948,6 +1011,7 @@ def _reconstruct(
     include_records: bool = False,
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
+    test_only_allow_unverified_dataset: bool = False,
 ) -> Dict[str, Any]:
     if sport not in SUPPORTED_SPORTS:
         raise ValueError(f"unsupported sport: {sport!r}")
@@ -993,6 +1057,26 @@ def _reconstruct(
         raise ValueError(
             "pipeline-backed rows require strict point-in-time availability checks."
         )
+    if not isinstance(test_only_allow_unverified_dataset, bool):
+        raise ValueError(
+            "test_only_allow_unverified_dataset must be a boolean when provided."
+        )
+    dataset_verification = _pipeline_dataset_verification(rows)
+    if pipeline_backed:
+        if dataset_verification["status"] in ("MISSING", "INVALID", "MIXED"):
+            raise ValueError(
+                "pipeline-backed rows have missing, invalid or mixed dataset identity "
+                "verification metadata."
+            )
+        if (
+            dataset_verification["status"] != "VERIFIED"
+            and not test_only_allow_unverified_dataset
+        ):
+            raise ValueError(
+                "unverified dataset source identity is not allowed in production "
+                "comparison; verified source identity is required. An explicit "
+                "test-only allowance must be passed for synthetic fixtures."
+            )
     params, training_cutoff_text, training_cutoff_dt = _validate_candidate_artifact(
         sport, candidate_artifact
     )
@@ -1235,6 +1319,14 @@ def _reconstruct(
                     "before the evaluation event kickoff"
                 ),
             },
+            "dataset_identity_verification": {
+                "status": dataset_verification["status"],
+                "verified": dataset_verification["verified"],
+                "pipeline_backed": bool(pipeline_backed),
+                "test_only_allowance": bool(
+                    test_only_allow_unverified_dataset and pipeline_backed
+                ),
+            },
             "training_cutoff_rule": (
                 "Evaluation events must have kickoff at or after the candidate "
                 "training cutoff; model_training.build_dataset rejects rows at "
@@ -1330,6 +1422,7 @@ def reconstruct_football(
     include_records: bool = False,
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
+    test_only_allow_unverified_dataset: bool = False,
 ) -> Dict[str, Any]:
     """Reconstruct the football legacy v3.0.0 incumbent and compare a candidate."""
     return _reconstruct(
@@ -1344,6 +1437,7 @@ def reconstruct_football(
         include_records=include_records,
         repository_commit=repository_commit,
         strict_availability=strict_availability,
+        test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
     )
 
 
@@ -1359,6 +1453,7 @@ def reconstruct_basketball(
     include_records: bool = False,
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
+    test_only_allow_unverified_dataset: bool = False,
 ) -> Dict[str, Any]:
     """Reconstruct the basketball legacy v3.0.0 incumbent and compare a candidate."""
     return _reconstruct(
@@ -1373,6 +1468,7 @@ def reconstruct_basketball(
         include_records=include_records,
         repository_commit=repository_commit,
         strict_availability=strict_availability,
+        test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
     )
 
 
@@ -1389,6 +1485,7 @@ def reconstruct_baseline(
     include_records: bool = False,
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
+    test_only_allow_unverified_dataset: bool = False,
 ) -> Dict[str, Any]:
     """Dispatch reconstruction for one sport; sports cannot be mixed."""
     if sport == FOOTBALL:
@@ -1403,6 +1500,7 @@ def reconstruct_baseline(
             include_records=include_records,
             repository_commit=repository_commit,
             strict_availability=strict_availability,
+            test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
         )
     if sport == BASKETBALL:
         return reconstruct_basketball(
@@ -1416,6 +1514,7 @@ def reconstruct_baseline(
             include_records=include_records,
             repository_commit=repository_commit,
             strict_availability=strict_availability,
+            test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
         )
     raise ValueError(f"unsupported sport: {sport!r}")
 
