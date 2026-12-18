@@ -7,10 +7,17 @@ name: Autonomous Match Lifecycle
 #
 # Lifecycle order that must be preserved:
 #
-#   discovery -> pre-match prediction   (same job, in that order)
+#   discovery -> pre-match prediction   (separate jobs with their own budgets)
 #   result verification -> grading       (one stage)
 #   learning                             (only after grading has run)
 #   live monitoring                      (independent of all of the above)
+#
+# Discovery and pre-match are separate jobs so a slow discovery pass cannot
+# consume the pre-match execution budget. Both share the autonomous-prematch
+# concurrency group, so runs stay serialized and cannot overlap or duplicate
+# predictions. Pre-match only runs after a successful discovery (or an explicit
+# manual prematch dispatch), so a failed discovery cannot look like a successful
+# prediction refresh.
 #
 # ``cycle`` runs every stage, so ``results`` depends on ``prematch`` and
 # ``learning`` depends on ``results``: a cycle can no longer start learning
@@ -88,13 +95,13 @@ jobs:
           set -euo pipefail
           python3 main.py --autonomous live
 
-  prematch:
-    name: Discovery and pre-match snapshots
+  discover:
+    name: Discover fixtures
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '*/20 * * * *' && vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true')
-      || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'discover' || inputs.stage == 'prematch' || inputs.stage == 'cycle'))
+      || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'discover' || inputs.stage == 'cycle'))
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     concurrency:
       group: autonomous-prematch
       cancel-in-progress: false
@@ -117,6 +124,39 @@ jobs:
         run: |
           set -euo pipefail
           python3 main.py --autonomous discover --horizon-days "${{ inputs.horizon_days || '14' }}"
+
+  prematch:
+    name: Pre-match predictions and snapshots
+    needs: [discover]
+    # Pre-match has its own execution budget. It runs after a successful
+    # discovery on the schedule/cycle, or alone when explicitly dispatched.
+    # A failed or cancelled discovery skips it instead of reporting success.
+    if: >-
+      !cancelled() && (
+        (
+          (
+            (github.event_name == 'schedule' && github.event.schedule == '*/20 * * * *' && vars.AUTONOMOUS_SCHEDULES_ENABLED == 'true')
+            || (github.event_name == 'workflow_dispatch' && inputs.stage == 'cycle')
+          )
+          && needs.discover.result == 'success'
+        )
+        || (github.event_name == 'workflow_dispatch' && inputs.stage == 'prematch')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: autonomous-prematch
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
       - name: Generate pre-match predictions and snapshots
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
@@ -206,7 +246,7 @@ jobs:
     # every stage and always runs, so a timed-out discovery still reaches the
     # durable outbox. It reports outcomes only; it never turns a missing stage
     # into a reported success.
-    needs: [live, prematch, results, learning]
+    needs: [live, discover, prematch, results, learning]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -227,6 +267,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           LIVE_RESULT: ${{ needs.live.result }}
+          DISCOVER_RESULT: ${{ needs.discover.result }}
           PREMATCH_RESULT: ${{ needs.prematch.result }}
           RESULTS_RESULT: ${{ needs.results.result }}
           LEARNING_RESULT: ${{ needs.learning.result }}
@@ -235,7 +276,7 @@ jobs:
         run: |
           set -euo pipefail
           # success | failure | cancelled | skipped, exactly as GitHub reports it.
-          stage_summary="live=${LIVE_RESULT}; prematch=${PREMATCH_RESULT}; results=${RESULTS_RESULT}; learning=${LEARNING_RESULT}"
+          stage_summary="live=${LIVE_RESULT}; discover=${DISCOVER_RESULT}; prematch=${PREMATCH_RESULT}; results=${RESULTS_RESULT}; learning=${LEARNING_RESULT}"
 
           # Only the stages this invocation actually asked for decide the
           # outcome. A single-stage dispatch leaves the other three ``skipped``
@@ -244,17 +285,18 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             case "${STAGE:-cycle}" in
               live) requested="live" ;;
-              discover|prematch) requested="prematch" ;;
+              discover) requested="discover" ;;
+              prematch) requested="prematch" ;;
               verify-results|grade|results) requested="results" ;;
               learn) requested="learning" ;;
-              *) requested="live prematch results learning" ;;
+              *) requested="live discover prematch results learning" ;;
             esac
           else
             case "${SCHEDULE}" in
               "*/5 * * * *") requested="live" ;;
-              "*/20 * * * *") requested="prematch results" ;;
+              "*/20 * * * *") requested="discover prematch results" ;;
               "17 3 * * *") requested="learning" ;;
-              *) requested="live prematch results learning" ;;
+              *) requested="live discover prematch results learning" ;;
             esac
           fi
 
@@ -263,6 +305,7 @@ jobs:
           for stage in ${requested}; do
             case "${stage}" in
               live) result="${LIVE_RESULT}" ;;
+              discover) result="${DISCOVER_RESULT}" ;;
               prematch) result="${PREMATCH_RESULT}" ;;
               results) result="${RESULTS_RESULT}" ;;
               learning) result="${LEARNING_RESULT}" ;;

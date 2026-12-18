@@ -412,6 +412,11 @@ ACTIVE_TRACKED_STAGES = [
 ]
 
 
+def is_active_tracked_stage(stage: Any) -> bool:
+    """True only for an approved active tracked stage, never a terminal/unknown one."""
+    return isinstance(stage, str) and stage in ACTIVE_TRACKED_STAGES
+
+
 # ---------------------------------------------------------------------------
 # Placeholder participants
 # ---------------------------------------------------------------------------
@@ -477,6 +482,7 @@ def _persist_deferred_placeholder(
             detail={"provider_fixture_id": identity.get("provider_fixture_id"), "date": day},
             event_key=f"deferred|{existing.get('lifecycle_id')}|placeholder-ignored",
         )
+        existing["_discovery_persist_action"] = "unchanged"
         return existing
     record = {
         "lifecycle_id": f"{sport}:{scoped_key}",
@@ -517,6 +523,7 @@ def _persist_deferred_placeholder(
         },
         event_key=f"deferred|{row.get('lifecycle_id')}|placeholder",
     )
+    row["_discovery_persist_action"] = "inserted" if existing is None else "updated"
     return row
 
 
@@ -619,7 +626,7 @@ def diagnostics(
     if league_id is not None:
         scoped = [row for row in scoped if str(row.get("league_id")) == str(league_id)]
     result["on_date"] = len(scoped)
-    result["tracked"] = sum(1 for row in scoped if row.get("stage") in ACTIVE_TRACKED_STAGES)
+    result["tracked"] = sum(1 for row in scoped if is_active_tracked_stage(row.get("stage")))
     result["unresolved"] = sum(1 for row in scoped if row.get("stage") in ("DISCOVERED", "IDENTITY_RESOLVED"))
     if horizon_days:
         # Same window the listing itself queries: kickoff between now and
@@ -920,6 +927,7 @@ def _canonical_team_id(
 
 
 def _persist_identity(identity: Dict[str, Any]) -> Dict[str, Any]:
+    resolution_started = dt.datetime.now(dt.timezone.utc)
     home_canonical = _canonical_team_id(
         identity.get("home_name"),
         identity["provider"],
@@ -934,6 +942,8 @@ def _persist_identity(identity: Dict[str, Any]) -> Dict[str, Any]:
         identity.get("league_id"),
         identity.get("sport", "football"),
     )
+    resolution_ms = (dt.datetime.now(dt.timezone.utc) - resolution_started).total_seconds() * 1000.0
+    persistence_started = dt.datetime.now(dt.timezone.utc)
 
     # Provider-native ids are namespaced: the same numeric id from two providers
     # is not the same fixture. Legacy rows keyed by the bare id stay addressable
@@ -951,6 +961,7 @@ def _persist_identity(identity: Dict[str, Any]) -> Dict[str, Any]:
             updates["home_team_id"] = home_canonical
         if not existing.get("away_team_id") and away_canonical:
             updates["away_team_id"] = away_canonical
+        changed = bool(updates)
         if updates:
             existing = lstore.update_lifecycle(existing["lifecycle_id"], **updates) or existing
         if (
@@ -960,6 +971,12 @@ def _persist_identity(identity: Dict[str, Any]) -> Dict[str, Any]:
         ):
             existing = _advance(existing, "IDENTITY_RESOLVED")
             existing = _advance(existing, "TRACKED")
+            changed = True
+        existing["_discovery_persist_action"] = "updated" if changed else "unchanged"
+        existing["_discovery_identity_ms"] = resolution_ms
+        existing["_discovery_persistence_ms"] = (
+            dt.datetime.now(dt.timezone.utc) - persistence_started
+        ).total_seconds() * 1000.0
         return existing
 
     record = {
@@ -981,6 +998,11 @@ def _persist_identity(identity: Dict[str, Any]) -> Dict[str, Any]:
     if row.get("stage") == "DISCOVERED" and row.get("home_team_id") and row.get("away_team_id"):
         row = _advance(row, "IDENTITY_RESOLVED")
         row = _advance(row, "TRACKED")
+    row["_discovery_persist_action"] = "inserted"
+    row["_discovery_identity_ms"] = resolution_ms
+    row["_discovery_persistence_ms"] = (
+        dt.datetime.now(dt.timezone.utc) - persistence_started
+    ).total_seconds() * 1000.0
     return row
 
 
@@ -1022,17 +1044,16 @@ def discover(
 ) -> Dict[str, Any]:
     sports = [sport] if sport in ("football", "basketball") else ["football", "basketball"]
     rows: List[Dict[str, Any]] = []
-    identity_failures = 0
-    identity_resolved = 0
-    deferred_placeholders = 0
-    persisted = 0
-    merged_fixtures = 0
-    unmatched_fixtures = 0
-    provider_conflicts = 0
     provider_attempts: List[Dict[str, Any]] = []
     errors: List[str] = []
     provider_counts: Dict[str, int] = {}
-    timings_ms: Dict[str, float] = {"provider_acquisition": 0.0, "identity_and_persistence": 0.0}
+    timings_ms: Dict[str, float] = {
+        "provider_acquisition": 0.0,
+        "identity_resolution": 0.0,
+        "persistence": 0.0,
+        "identity_and_persistence": 0.0,
+    }
+    run_started = dt.datetime.now(dt.timezone.utc)
 
     def _elapsed(started: float) -> float:
         return (dt.datetime.now(dt.timezone.utc) - started).total_seconds() * 1000.0
@@ -1048,26 +1069,43 @@ def discover(
         team_identity = None
 
     try:
-        return _discover_days(
-            sports,
-            horizon_days=horizon_days,
-            start_date=start_date,
-            rows=rows,
-            counters={
-                "identity_failures": identity_failures,
-                "identity_resolved": identity_resolved,
-                "deferred_placeholders": deferred_placeholders,
-                "persisted": persisted,
-                "merged_fixtures": merged_fixtures,
-                "unmatched_fixtures": unmatched_fixtures,
-                "provider_conflicts": provider_conflicts,
-            },
-            provider_attempts=provider_attempts,
-            errors=errors,
-            provider_counts=provider_counts,
-            timings_ms=timings_ms,
-            elapsed=_elapsed,
-        )
+        # One connection for the whole bounded discovery pass: per-fixture
+        # connection setup was the dominant cost against Neon.
+        with lstore.connection_scope():
+            result = _discover_days(
+                sports,
+                horizon_days=horizon_days,
+                start_date=start_date,
+                rows=rows,
+                counters={
+                    "identity_failures": 0,
+                    "identity_resolved": 0,
+                    "deferred_placeholders": 0,
+                    "persisted": 0,
+                    "merged_fixtures": 0,
+                    "unmatched_fixtures": 0,
+                    "provider_conflicts": 0,
+                    "new_fixtures": 0,
+                    "rediscovered_fixtures": 0,
+                    "persistence_attempts": 0,
+                    "rows_inserted": 0,
+                    "rows_updated": 0,
+                    "rows_unchanged": 0,
+                    "deferred_placeholder_records": 0,
+                    "accepted_records": 0,
+                    "attempt_records_processed": 0,
+                    "provider_record_counts": {},
+                    "accepted_provider_counts": {},
+                    "_deferred_keys": set(),
+                },
+                provider_attempts=provider_attempts,
+                errors=errors,
+                provider_counts=provider_counts,
+                timings_ms=timings_ms,
+                elapsed=_elapsed,
+            )
+        result["timings_ms"]["total"] = round(_elapsed(run_started), 1)
+        return result
     finally:
         if team_identity is not None:
             try:
@@ -1082,7 +1120,7 @@ def _discover_days(
     horizon_days: int,
     start_date: Optional[str],
     rows: List[Dict[str, Any]],
-    counters: Dict[str, int],
+    counters: Dict[str, Any],
     provider_attempts: List[Dict[str, Any]],
     errors: List[str],
     provider_counts: Dict[str, int],
@@ -1092,11 +1130,64 @@ def _discover_days(
     """The bounded per-day discovery loop, instrumented per stage."""
     identity_failures = counters["identity_failures"]
     identity_resolved = counters["identity_resolved"]
-    deferred_placeholders = counters["deferred_placeholders"]
     persisted = counters["persisted"]
     merged_fixtures = counters["merged_fixtures"]
     unmatched_fixtures = counters["unmatched_fixtures"]
     provider_conflicts = counters["provider_conflicts"]
+    new_fixtures = counters.get("new_fixtures", 0)
+    rediscovered_fixtures = counters.get("rediscovered_fixtures", 0)
+    persistence_attempts = counters.get("persistence_attempts", 0)
+    rows_inserted = counters.get("rows_inserted", 0)
+    rows_updated = counters.get("rows_updated", 0)
+    rows_unchanged = counters.get("rows_unchanged", 0)
+    deferred_placeholder_records = counters.get("deferred_placeholder_records", 0)
+    accepted_records = counters.get("accepted_records", 0)
+    attempt_records_processed = counters.get("attempt_records_processed", 0)
+    provider_record_counts = counters.setdefault("provider_record_counts", {})
+    accepted_provider_counts = counters.setdefault("accepted_provider_counts", {})
+    deferred_keys = counters.setdefault("_deferred_keys", set())
+    for key in ("provider_acquisition", "identity_resolution", "persistence", "identity_and_persistence"):
+        timings_ms.setdefault(key, 0.0)
+
+    seen_lifecycle_ids: set = set()
+    recorded_identity_events: set = set()
+
+    def _note_attempts(attempts, sport: str, day: str) -> None:
+        nonlocal attempt_records_processed
+        for attempt in attempts or []:
+            provider_attempts.append({**attempt, "sport": sport, "date": day})
+            count = int(attempt.get("count") or 0)
+            if count:
+                attempt_records_processed += count
+                provider = attempt.get("provider") or "unknown"
+                provider_record_counts[provider] = provider_record_counts.get(provider, 0) + count
+
+    def _note_accepted(provider: Optional[str]) -> None:
+        nonlocal accepted_records
+        accepted_records += 1
+        name = provider or "unknown"
+        accepted_provider_counts[name] = accepted_provider_counts.get(name, 0) + 1
+
+    def _note_persist_action(row: Any, track_fixture: bool = True) -> None:
+        nonlocal rows_inserted, rows_updated, rows_unchanged, new_fixtures, rediscovered_fixtures
+        if not isinstance(row, dict):
+            return
+        action = row.get("_discovery_persist_action")
+        if action == "inserted":
+            rows_inserted += 1
+        elif action == "updated":
+            rows_updated += 1
+        elif action == "unchanged":
+            rows_unchanged += 1
+        if not track_fixture:
+            return
+        lifecycle_id = row.get("lifecycle_id")
+        if lifecycle_id and lifecycle_id not in seen_lifecycle_ids:
+            seen_lifecycle_ids.add(lifecycle_id)
+            if action == "inserted":
+                new_fixtures += 1
+            elif action in ("updated", "unchanged"):
+                rediscovered_fixtures += 1
 
     for day in calendar_days(horizon_days, start_date=start_date):
         if "football" in sports:
@@ -1104,14 +1195,18 @@ def _discover_days(
             football = _football_fixtures_for_date(day)
             timings_ms["provider_acquisition"] += elapsed(acquisition_started)
             errors.extend(football["errors"])
-            for attempt in football.get("attempts") or []:
-                provider_attempts.append({**attempt, "sport": "football", "date": day})
+            _note_attempts(football.get("attempts"), "football", day)
             merged_fixtures += int(football.get("merged") or 0)
             unmatched_fixtures += int(football.get("unmatched") or 0)
             provider_conflicts += len(football.get("conflicts") or [])
             for provider in football["providers_used"]:
                 provider_counts[provider] = provider_counts.get(provider, 0) + 1
             for fixture in football["fixtures"]:
+                _note_accepted(
+                    (fixture.get("provider_provenance") or {}).get("provider")
+                    or fixture.get("source")
+                    or DEFAULT_PROVIDER.get("football")
+                )
                 identity = _football_identity(fixture)
                 if identity is None:
                     identity_failures += 1
@@ -1124,30 +1219,55 @@ def _discover_days(
                     )
                     continue
                 if _fixture_has_placeholder(fixture, "football"):
-                    deferred_placeholders += 1
-                    _persist_deferred_placeholder(identity, "football", day)
+                    deferred_placeholder_records += 1
+                    persistence_attempts += 1
+                    placeholder_started = dt.datetime.now(dt.timezone.utc)
+                    placeholder_row = _persist_deferred_placeholder(identity, "football", day)
+                    placeholder_ms = elapsed(placeholder_started)
+                    timings_ms["identity_and_persistence"] += placeholder_ms
+                    timings_ms["persistence"] += placeholder_ms
+                    if (
+                        isinstance(placeholder_row, dict)
+                        and placeholder_row.get("lifecycle_id")
+                        and placeholder_row.get("error_class") == "deferred_placeholder_participant"
+                    ):
+                        deferred_keys.add(placeholder_row["lifecycle_id"])
+                    _note_persist_action(placeholder_row, track_fixture=False)
                     continue
                 identity_started = dt.datetime.now(dt.timezone.utc)
                 row = _persist_identity(identity)
-                _record_identity_event(row, "football", identity)
+                persistence_attempts += 1
                 timings_ms["identity_and_persistence"] += elapsed(identity_started)
+                if isinstance(row, dict):
+                    timings_ms["identity_resolution"] += float(row.get("_discovery_identity_ms") or 0.0)
+                    timings_ms["persistence"] += float(row.get("_discovery_persistence_ms") or 0.0)
+                _note_persist_action(row)
                 if row and row.get("home_team_id") and row.get("away_team_id"):
                     identity_resolved += 1
                 persisted += 1
                 rows.append(row)
+                if row:
+                    event_key = (row.get("lifecycle_id"), row.get("stage"))
+                    if event_key not in recorded_identity_events:
+                        recorded_identity_events.add(event_key)
+                        _record_identity_event(row, "football", identity)
         if "basketball" in sports:
             acquisition_started = dt.datetime.now(dt.timezone.utc)
             basketball = _basketball_games_for_date(day)
             timings_ms["provider_acquisition"] += elapsed(acquisition_started)
             errors.extend(basketball["errors"])
-            for attempt in basketball.get("attempts") or []:
-                provider_attempts.append({**attempt, "sport": "basketball", "date": day})
+            _note_attempts(basketball.get("attempts"), "basketball", day)
             merged_fixtures += int(basketball.get("merged") or 0)
             unmatched_fixtures += int(basketball.get("unmatched") or 0)
             provider_conflicts += len(basketball.get("conflicts") or [])
             for provider in basketball["providers_used"]:
                 provider_counts[provider] = provider_counts.get(provider, 0) + 1
             for game in basketball["games"]:
+                _note_accepted(
+                    (game.get("provider_provenance") or {}).get("provider")
+                    or game.get("source")
+                    or DEFAULT_PROVIDER.get("basketball")
+                )
                 identity = _basketball_identity(game)
                 if identity is None:
                     identity_failures += 1
@@ -1160,19 +1280,47 @@ def _discover_days(
                     )
                     continue
                 if _fixture_has_placeholder(game, "basketball"):
-                    deferred_placeholders += 1
-                    _persist_deferred_placeholder(identity, "basketball", day)
+                    deferred_placeholder_records += 1
+                    persistence_attempts += 1
+                    placeholder_started = dt.datetime.now(dt.timezone.utc)
+                    placeholder_row = _persist_deferred_placeholder(identity, "basketball", day)
+                    placeholder_ms = elapsed(placeholder_started)
+                    timings_ms["identity_and_persistence"] += placeholder_ms
+                    timings_ms["persistence"] += placeholder_ms
+                    if (
+                        isinstance(placeholder_row, dict)
+                        and placeholder_row.get("lifecycle_id")
+                        and placeholder_row.get("error_class") == "deferred_placeholder_participant"
+                    ):
+                        deferred_keys.add(placeholder_row["lifecycle_id"])
+                    _note_persist_action(placeholder_row, track_fixture=False)
                     continue
                 identity_started = dt.datetime.now(dt.timezone.utc)
                 row = _persist_identity(identity)
-                _record_identity_event(row, "basketball", identity)
+                persistence_attempts += 1
                 timings_ms["identity_and_persistence"] += elapsed(identity_started)
+                if isinstance(row, dict):
+                    timings_ms["identity_resolution"] += float(row.get("_discovery_identity_ms") or 0.0)
+                    timings_ms["persistence"] += float(row.get("_discovery_persistence_ms") or 0.0)
+                _note_persist_action(row)
                 if row and row.get("home_team_id") and row.get("away_team_id"):
                     identity_resolved += 1
                 persisted += 1
                 rows.append(row)
+                if row:
+                    event_key = (row.get("lifecycle_id"), row.get("stage"))
+                    if event_key not in recorded_identity_events:
+                        recorded_identity_events.add(event_key)
+                        _record_identity_event(row, "basketball", identity)
 
     unique = {row["lifecycle_id"]: row for row in rows if row}
+    deferred_placeholders = len(deferred_keys) if deferred_keys else deferred_placeholder_records
+    if attempt_records_processed:
+        provider_records_processed = attempt_records_processed
+        final_provider_record_counts = provider_record_counts
+    else:
+        provider_records_processed = accepted_records
+        final_provider_record_counts = accepted_provider_counts
     # A discovery pass that finds nothing while providers were reporting errors
     # is an outage, not an empty fixture list. Individual provider errors on an
     # otherwise productive pass stay informational.
@@ -1185,14 +1333,30 @@ def _discover_days(
                 "errors": errors[:5],
             }
         )
+    provider_failures = [
+        attempt for attempt in provider_attempts if attempt.get("outcome") == "failure"
+    ]
+    if stage_failures:
+        status = "failed"
+    elif errors or provider_failures:
+        status = "partial"
+    else:
+        status = "success"
+    prematch_candidate_stages = set(PREMATCH_QUEUE_STAGES) | {PREMATCH_REFRESH_STAGE}
     return {
         "stage": "discover",
+        "status": status,
         "stage_failures": stage_failures,
         "horizon_days": horizon_days,
         "start_date": start_date,
         "competitions": {"football": FOOTBALL_COMPETITIONS, "basketball": BASKETBALL_COMPETITIONS},
         "discovered": len(unique),
-        "tracked": sum(1 for row in unique.values() if row.get("stage") == "TRACKED"),
+        "new_fixtures": new_fixtures,
+        "rediscovered_fixtures": rediscovered_fixtures,
+        "tracked": sum(1 for row in unique.values() if is_active_tracked_stage(row.get("stage"))),
+        "prematch_candidates": sum(
+            1 for row in unique.values() if row.get("stage") in prematch_candidate_stages
+        ),
         "unresolved": sum(
             1
             for row in unique.values()
@@ -1202,7 +1366,15 @@ def _discover_days(
         "identity_failures": identity_failures,
         "identity_resolved": identity_resolved,
         "deferred_placeholders": deferred_placeholders,
+        "deferred_placeholder_records": deferred_placeholder_records,
         "persisted": persisted,
+        "persistence_attempts": persistence_attempts,
+        "rows_inserted": rows_inserted,
+        "rows_updated": rows_updated,
+        "rows_unchanged": rows_unchanged,
+        "provider_records_processed": provider_records_processed,
+        "provider_record_counts": final_provider_record_counts,
+        "provider_error_count": len(errors),
         "merged_fixtures": merged_fixtures,
         "unmatched_fixtures": unmatched_fixtures,
         "provider_conflicts": provider_conflicts,
@@ -1954,6 +2126,7 @@ def prematch(
     ``limit`` therefore applies to genuinely eligible work, and one fixture that
     fails during processing cannot prevent the rest of the batch from running.
     """
+    started_at = dt.datetime.now(dt.timezone.utc)
     now = dt.datetime.now(dt.timezone.utc)
     # ``None`` means every eligible fixture in the scoped window. A bounded
     # integer remains an explicit cap for callers that want one.
@@ -2216,8 +2389,18 @@ def prematch(
     # Conservative overall indicator: never true while eligible prediction work
     # is deferred, exhausted, failed, quota-blocked or otherwise unevaluated.
     coverage_complete = prediction_coverage_complete
+    if stage_failures:
+        prematch_status = "failed"
+    elif prediction_coverage_complete:
+        prematch_status = "success"
+    else:
+        prematch_status = "partial"
     return {
         "stage": "prematch",
+        "status": prematch_status,
+        "timings_ms": {
+            "total": round((dt.datetime.now(dt.timezone.utc) - started_at).total_seconds() * 1000.0, 1)
+        },
         "sport": scope_sport,
         "date": str(date_str)[:10] if date_str else None,
         "league_id": league_id,
