@@ -1051,12 +1051,20 @@ def _redact(text):
     return secret_redaction.redact_secrets(text)
 
 
-def _fixture_diagnostics_text(sport, date_str, league_id=None, horizon_days=None):
+def _duration_seconds(value):
+    try:
+        return f"{float(value or 0) / 1000.0:.1f}s"
+    except (TypeError, ValueError):
+        return "0.0s"
+
+
+def _fixture_diagnostics_text(sport, date_str, league_id=None, horizon_days=None, query_kind="date"):
     """Explain why a fixture list is empty instead of claiming nothing exists.
 
     ``total`` is the real all-dates count and the horizon line reports the same
     forward window the listing just queried, so the numbers cannot disagree
-    with the answer that was requested.
+    with the answer that was requested. ``query_kind`` distinguishes an empty
+    requested date from an empty rolling window.
     """
     import live_lifecycle
     import provider_registry
@@ -1064,8 +1072,18 @@ def _fixture_diagnostics_text(sport, date_str, league_id=None, horizon_days=None
     diag = live_lifecycle.diagnostics(
         sport, date_str=date_str, league_id=league_id, horizon_days=horizon_days
     )
+    if query_kind == "window":
+        scope_line = (
+            f"• Rolling window: no fixtures discovered in the next "
+            f"{horizon_days or DEFAULT_HORIZON_DAYS} days."
+        )
+    else:
+        scope_line = (
+            f"• Requested date: no fixtures available for {date_str or 'the requested date'}."
+        )
     lines = [
         "🔍 *Lifecycle diagnostics:*",
+        scope_line,
         f"• Persisted {sport} fixtures (all dates): {diag.get('total', 0)}",
     ]
     if horizon_days:
@@ -1109,37 +1127,125 @@ def _discovery_summary_text(discovery):
     """What the just-run discovery stage actually did, never a guess."""
     if not isinstance(discovery, dict) or not discovery:
         return ""
+    status = discovery.get("status")
+    if not status:
+        if discovery.get("stage_failures"):
+            status = "failed"
+        elif discovery.get("errors") or discovery.get("provider_error_count"):
+            status = "partial"
+        else:
+            status = "success"
     lines = [
         "",
         "🔎 *Discovery stage just run:*",
-        f"• Discovered: {discovery.get('discovered', 0)}",
-        f"• Tracked: {discovery.get('tracked', 0)}",
+        f"• Status: {status}",
+        f"• Unique fixtures: {discovery.get('discovered', 0)} "
+        f"(new: {discovery.get('new_fixtures', 0)}, rediscovered: {discovery.get('rediscovered_fixtures', 0)})",
+        f"• Provider records processed: {discovery.get('provider_records_processed', 0)}",
+        f"• Active tracked: {discovery.get('tracked', 0)}",
+        f"• Deferred placeholders: {discovery.get('deferred_placeholders', 0)}",
         f"• Unresolved identity: {discovery.get('unresolved', 0)}",
     ]
+    if discovery.get("prematch_candidates") is not None:
+        lines.append(f"• Pre-match candidates: {discovery['prematch_candidates']}")
+    attempts = discovery.get("persistence_attempts", discovery.get("persisted"))
+    if attempts is not None:
+        lines.append(
+            f"• Persistence attempts: {attempts}; rows inserted: {discovery.get('rows_inserted', 0)}, "
+            f"updated: {discovery.get('rows_updated', 0)}, unchanged: {discovery.get('rows_unchanged', 0)}"
+        )
     if discovery.get("identity_failures"):
         lines.append(f"• Identity failures: {discovery['identity_failures']}")
+    provider_counts = discovery.get("provider_record_counts") or discovery.get("provider_counts") or {}
+    if isinstance(provider_counts, dict) and provider_counts:
+        lines.append(
+            "• Provider counts: "
+            + ", ".join(f"{name}={count}" for name, count in sorted(provider_counts.items()))
+        )
+    provider_errors = discovery.get("provider_error_count")
+    if provider_errors is None:
+        provider_errors = len(discovery.get("errors") or [])
+    if provider_errors:
+        lines.append(f"• Provider errors: {provider_errors}")
+    if discovery.get("deferred_placeholders") and not discovery.get("discovered"):
+        lines.append("• Fixtures discovered but deferred: awaiting provider participants")
     if discovery.get("error"):
-        lines.append(f"• Discovery error: {discovery['error']}")
+        lines.append(f"• Discovery error: {_redact(str(discovery['error']))}")
     for error in (discovery.get("errors") or [])[:3]:
-        lines.append(f"• Discovery error: {_redact(str(error))}")
+        lines.append(f"• Provider error: {_redact(str(error))}")
+    timings = discovery.get("timings_ms") or {}
+    if isinstance(timings, dict) and timings:
+        lines.append(
+            "• Timing: "
+            f"acquisition {_duration_seconds(timings.get('provider_acquisition'))}, "
+            f"identity {_duration_seconds(timings.get('identity_resolution'))}, "
+            f"persistence {_duration_seconds(timings.get('persistence'))}, "
+            f"total {_duration_seconds(timings.get('total'))}"
+        )
     return "\n".join(lines)
 
 
+def _prematch_status(prematch):
+    status = prematch.get("status")
+    if status:
+        return status
+    if prematch.get("stage_failures"):
+        return "failed"
+    if prematch.get("prediction_coverage_complete"):
+        return "success"
+    return "partial"
+
+
 def _prediction_diagnostics_text(lifecycle_diag, discovery, prematch, unsnapshotted=None):
+    lifecycle_diag = lifecycle_diag if isinstance(lifecycle_diag, dict) else {}
+    discovery = discovery if isinstance(discovery, dict) else {}
+    prematch = prematch if isinstance(prematch, dict) else {}
+    prematch_status = _prematch_status(prematch)
     lines = [
         "🔍 *Diagnostic Breakdown:*",
         f"• Fixtures Discovered: {discovery.get('discovered', 0)}",
+        f"• New Unique Fixtures: {discovery.get('new_fixtures', 0)}",
+        f"• Rediscovered Fixtures: {discovery.get('rediscovered_fixtures', 0)}",
+        f"• Provider Records Processed: {discovery.get('provider_records_processed', 0)}",
+        f"• Persistence Attempts: {discovery.get('persistence_attempts', discovery.get('persisted', 0))}",
+        f"• Rows Inserted: {discovery.get('rows_inserted', 0)}; "
+        f"Updated: {discovery.get('rows_updated', 0)}; Unchanged: {discovery.get('rows_unchanged', 0)}",
         f"• Tracked: {discovery.get('tracked', 0)}",
+        f"• Deferred Placeholders: {discovery.get('deferred_placeholders', 0)}",
         f"• Unresolved Identity: {discovery.get('unresolved', 0)}",
         f"• Identity Failures: {discovery.get('identity_failures', 0)}",
         f"• Prematch Eligible: {prematch.get('eligible', 0)}",
         f"• Prematch Processed: {prematch.get('processed', 0)}",
         f"• Snapshots Saved: {prematch.get('snapshots_saved', 0)}",
+        f"• Pre-match Status: {prematch_status}",
         f"• Kickoff Passed (excluded): {prematch.get('expired', 0)}",
         f"• Retry Backoff: {prematch.get('retry_deferred', 0)}",
         f"• Retry Exhausted: {prematch.get('retry_exhausted', 0)}",
         f"• Persisted For Date: {lifecycle_diag.get('on_date', 0)}",
     ]
+    provider_errors = discovery.get("provider_error_count")
+    if provider_errors is None:
+        provider_errors = len(discovery.get("errors") or [])
+    if provider_errors:
+        lines.append(f"• Provider Errors: {provider_errors}")
+    timings = discovery.get("timings_ms") or {}
+    if isinstance(timings, dict) and timings:
+        lines.append(
+            "• Timing: "
+            f"acquisition {_duration_seconds(timings.get('provider_acquisition'))}, "
+            f"identity {_duration_seconds(timings.get('identity_resolution'))}, "
+            f"persistence {_duration_seconds(timings.get('persistence'))}, "
+            f"total {_duration_seconds(timings.get('total'))}"
+        )
+    if (discovery.get("persisted") or discovery.get("discovered")) and not prematch.get("eligible"):
+        lines.append(
+            "• Persisted but not yet prediction-eligible: yes "
+            "(no fixture is currently eligible for pre-match processing)"
+        )
+    if prematch_status == "cancelled":
+        lines.append("• Pre-match processing cancelled: predictions/snapshots are incomplete")
+    elif prematch_status != "success":
+        lines.append("• Pre-match processing incomplete: predictions/snapshots are not complete")
     if "evaluated" in prematch or "prediction_coverage_complete" in prematch:
         lines.append(f"• Prematch Evaluated: {prematch.get('evaluated', 0)}")
         lines.append(f"• Ineligible Excluded: {prematch.get('ineligible_excluded', 0)}")
@@ -1512,11 +1618,15 @@ def _prediction_totals_text(sport, diagnostics, returned):
     for item in diagnostics.get("selections") or []:
         status = str(item or "UNKNOWN")
         selection_counts[status] = selection_counts.get(status, 0) + 1
+    prematch_status = _prematch_status(prematch)
     lines = [
         f"📊 *{sport.title()} totals:*",
         f"• Fixtures discovered: {discovery.get('discovered', 0)}",
         f"• Fixtures tracked: {counts.get('tracked', discovery.get('tracked', 0))}",
+        f"• Deferred placeholders: {discovery.get('deferred_placeholders', 0)}",
         f"• Prematch eligible: {prematch.get('eligible', 0)}",
+        f"• Prematch processed: {prematch.get('processed', 0)}",
+        f"• Pre-match status: {prematch_status}",
         f"• Predictions generated: {returned}",
         f"• Snapshots saved: {prematch.get('snapshots_saved', 0)}",
         f"• Genuine abstentions: {selection_counts.get('INSUFFICIENT_DATA', 0) + selection_counts.get('NO_STRONG_MARKET', 0)}",
@@ -1529,6 +1639,10 @@ def _prediction_totals_text(sport, diagnostics, returned):
         f"• Postponed: {counts.get('postponed', 0)}",
         f"• No snapshot: {counts.get('no_snapshot', 0)}",
     ]
+    if prematch_status == "cancelled":
+        lines.append("⚠️ Pre-match processing was cancelled; totals are not a complete prediction refresh.")
+    elif prematch_status != "success":
+        lines.append("⚠️ Pre-match processing incomplete; totals are not a complete prediction refresh.")
     if prematch.get("refresh_reused"):
         lines.append(f"• Reused current refresh cycle: {prematch['refresh_reused']}")
     ranking = diagnostics.get("ranking") or {}
@@ -3063,7 +3177,9 @@ def _fixtures_reply(params, sport):
                 title_lg = " NBA" if not league_name else f" {league_name.upper()}"
                 return (
                     f"🏀 No tracked basketball games found for{title_lg}.\n\n"
-                    + _fixture_diagnostics_text("basketball", date_str, league_id, horizon_days)
+                    + _fixture_diagnostics_text(
+                        "basketball", date_str, league_id, horizon_days, query_kind="date"
+                    )
                     + _discovery_summary_text(discovery)
                 )
         elif not games:
@@ -3071,7 +3187,9 @@ def _fixtures_reply(params, sport):
             horizon_msg = f" within {days_ahead}-day horizon" if is_next else ""
             return (
                 f"🏀 No tracked basketball games found for{title_lg}{horizon_msg}.\n\n"
-                + _fixture_diagnostics_text("basketball", date_str, league_id, horizon_days)
+                + _fixture_diagnostics_text(
+                    "basketball", date_str, league_id, horizon_days, query_kind="window"
+                )
             )
 
         title_lg = f" ({league_name.upper()})" if league_name else ""
@@ -3119,7 +3237,9 @@ def _fixtures_reply(params, sport):
                 title_lg = f" {league_name.title()}" if league_name else " tracked"
                 return (
                     f"📅 No{title_lg} football fixtures found.\n\n"
-                    + _fixture_diagnostics_text("football", date_str, league_id, horizon_days)
+                    + _fixture_diagnostics_text(
+                        "football", date_str, league_id, horizon_days, query_kind="date"
+                    )
                     + _discovery_summary_text(discovery)
                 )
         elif not fixtures:
@@ -3127,7 +3247,9 @@ def _fixtures_reply(params, sport):
             horizon_msg = f" within {days_ahead}-day horizon" if is_next else ""
             return (
                 f"📅 No{title_lg} football fixtures found{horizon_msg}.\n\n"
-                + _fixture_diagnostics_text("football", date_str, league_id, horizon_days)
+                + _fixture_diagnostics_text(
+                    "football", date_str, league_id, horizon_days, query_kind="window"
+                )
             )
 
         title_lg = f" ({league_name.title()})" if league_name else ""

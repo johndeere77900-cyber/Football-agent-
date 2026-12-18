@@ -85,7 +85,7 @@ jobs:
           TEST_POSTGRES_DSN: postgresql://football:football@127.0.0.1:5432/football_test
         run: |
           set -euo pipefail
-          python -m pytest tests/test_postgres_kickoff_filter.py tests/test_calibration_learning.py tests/test_complete_day_predictions_and_refresh.py tests/test_historical_ledger_postgres_concurrency.py -v -p no:seleniumbase
+          python -m pytest tests/test_postgres_kickoff_filter.py tests/test_live_discovery_postgres.py tests/test_calibration_learning.py tests/test_complete_day_predictions_and_refresh.py tests/test_historical_ledger_postgres_concurrency.py -v -p no:seleniumbase
 
       - name: Run PostgreSQL model activation transaction tests
         # The seven activation tests are named explicitly: a rename or a missing
