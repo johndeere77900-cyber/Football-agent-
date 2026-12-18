@@ -380,7 +380,9 @@ def test_basketball_policy_consistency_missing_version_rejected():
     del artifact["params"]["model_eligibility_policy_version"]
     result = mt.artifact_verification(artifact)
     assert result["verified"] is False
-    assert result["reasons"] != []
+    assert result["reasons"] == [
+        "UNVERIFIED_MODEL_ELIGIBILITY_POLICY_VERSION"
+    ]
 
 
 def test_basketball_policy_consistency_stale_version_rejected():

@@ -120,8 +120,9 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
     Legacy rows stay readable for audit, but a football row that cannot prove
     which target it was fitted on is reported unverified and is refused by the
-    prediction and promotion paths. Basketball keeps its existing final-score
-    contract, so no new gate is added for it.
+    prediction and promotion paths. Basketball artifacts require the current
+    model eligibility-policy version; missing, stale, malformed or unknown
+    versions are reported unverified.
     """
     if not isinstance(artifact, dict):
         return {"verified": False, "training_target": None, "reasons": ["NO_ARTIFACT"]}
@@ -140,10 +141,7 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         reasons: List[str] = []
         if params.get("kind") != BASKETBALL_ARTIFACT_KIND:
             reasons.append("UNSUPPORTED_ARTIFACT_KIND")
-        elif (
-            params.get("model_eligibility_policy_version")
-            != fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
-        ):
+        elif not basketball_params_verified(params):
             reasons.append("UNVERIFIED_MODEL_ELIGIBILITY_POLICY_VERSION")
         verified = not reasons
         return {
