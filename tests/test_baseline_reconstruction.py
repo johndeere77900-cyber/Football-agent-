@@ -1091,3 +1091,17 @@ def test_rejected_candidate_does_not_modify_artifact():
     assert artifact == snapshot
     # A fresh valid artifact is untouched.
     assert _football_artifact()["status"] == "candidate"
+
+
+def test_basketball_policy_consistency_reconstruction_and_production_agree():
+    import active_model
+
+    artifact = _basketball_artifact()
+    artifact["params"]["model_eligibility_policy_version"] = "model-eligibility-v0"
+    # Reconstruction rejects.
+    with pytest.raises(ValueError, match="eligibility_policy_version"):
+        _basketball_report(artifact=artifact)
+    # Production verification rejects.
+    assert mt.artifact_verification(artifact)["verified"] is False
+    # Production adapter refuses.
+    assert active_model.basketball_points(artifact, [201, "Lakers"], [202, "Celtics"]) is None

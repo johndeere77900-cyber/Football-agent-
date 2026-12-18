@@ -99,6 +99,22 @@ def football_target_provenance(params: Any) -> Optional[str]:
     return target
 
 
+def basketball_params_verified(params: Any) -> bool:
+    """Whether basketball params carry the current eligibility-policy version.
+
+    Fails closed on a missing, stale, malformed or unknown version. Shared by
+    the artifact verification and production prediction paths so both agree.
+    """
+    if not isinstance(params, dict):
+        return False
+    if params.get("kind") != BASKETBALL_ARTIFACT_KIND:
+        return False
+    return (
+        params.get("model_eligibility_policy_version")
+        == fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+    )
+
+
 def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Whether a stored artifact is a verified model the running code may use.
 
@@ -121,11 +137,19 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             }
         return {"verified": True, "training_target": target, "reasons": []}
     if sport == BASKETBALL:
-        verified = params.get("kind") == BASKETBALL_ARTIFACT_KIND
+        reasons: List[str] = []
+        if params.get("kind") != BASKETBALL_ARTIFACT_KIND:
+            reasons.append("UNSUPPORTED_ARTIFACT_KIND")
+        elif (
+            params.get("model_eligibility_policy_version")
+            != fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+        ):
+            reasons.append("UNVERIFIED_MODEL_ELIGIBILITY_POLICY_VERSION")
+        verified = not reasons
         return {
             "verified": verified,
             "training_target": params.get("training_target"),
-            "reasons": [] if verified else ["UNSUPPORTED_ARTIFACT_KIND"],
+            "reasons": reasons,
         }
     return {"verified": False, "training_target": None, "reasons": ["UNSUPPORTED_SPORT"]}
 
