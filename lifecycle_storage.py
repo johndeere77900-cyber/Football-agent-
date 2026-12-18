@@ -18,8 +18,10 @@ changes remain owned by ChatGPT.
 
 from __future__ import annotations
 
+import contextvars
 import datetime as _dt
 import json
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 import config
@@ -29,6 +31,122 @@ import time_utils
 # Readiness is cached per database, not per process: a test or an operator can
 # point config.DB_PATH at a different SQLite file without inheriting a stale flag.
 _SCHEMA_READY_FOR = set()
+
+# Every storage helper normally opens its own connection. A bounded persistence
+# batch makes many lifecycle reads/writes, so a connection scope reuses one
+# connection only for database work. A scope must never cover an external
+# provider request: the caller opens it after acquisition has finished.
+_ACTIVE_CONNECTION = contextvars.ContextVar("lifecycle_active_connection", default=None)
+
+
+class _ConnectionScope:
+    __slots__ = ("conn", "db_type")
+
+    def __init__(self, conn, db_type):
+        self.conn = conn
+        self.db_type = db_type
+
+
+def _connection_is_closed(conn) -> bool:
+    try:
+        closed = getattr(conn, "closed", None)
+    except Exception:
+        return True
+    if closed is None:
+        return False
+    try:
+        return bool(closed)
+    except Exception:
+        return True
+
+
+def _close_quietly(conn) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+@contextmanager
+def connection_scope():
+    """Reuse one database connection for bounded persistence/read work.
+
+    The scope must wrap database operations only, never a provider network
+    request. It releases the connection on success, on any exception and on
+    cancellation (``BaseException``), and rolls back an unfinished transaction
+    on failure.
+    """
+    if _ACTIVE_CONNECTION.get() is not None:
+        yield
+        return
+    conn, db_type = storage._connect()
+    scope = _ConnectionScope(conn, db_type)
+    token = _ACTIVE_CONNECTION.set(scope)
+    try:
+        yield
+    except BaseException:
+        try:
+            if scope.conn is not None:
+                scope.conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        _ACTIVE_CONNECTION.reset(token)
+        _close_quietly(scope.conn)
+        scope.conn = None
+
+
+def active_connection_scope() -> bool:
+    """True while a scoped persistence connection is active in this context."""
+    return _ACTIVE_CONNECTION.get() is not None
+
+
+def invalidate_active_connection() -> None:
+    """Drop a failed scoped connection so the next operation reconnects.
+
+    Pending writes must already be idempotent: a retry reloads existing rows
+    and reuses stable event keys, so a reconnect cannot duplicate rows/events.
+    """
+    scope = _ACTIVE_CONNECTION.get()
+    if scope is None:
+        return
+    conn = scope.conn
+    scope.conn = None
+    _close_quietly(conn)
+
+
+def _acquire_connection():
+    scope = _ACTIVE_CONNECTION.get()
+    if scope is not None:
+        if scope.conn is None or _connection_is_closed(scope.conn):
+            conn, db_type = storage._connect()
+            scope.conn, scope.db_type = conn, db_type
+        return scope.conn, scope.db_type, False
+    conn, db_type = storage._connect()
+    return conn, db_type, True
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """True for a dropped/broken database connection, not a logical SQL error."""
+    try:
+        import psycopg
+
+        if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+            return True
+    except Exception:
+        pass
+    sqlstate = str(getattr(exc, "sqlstate", "") or "")
+    if sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "57P03"}:
+        return True
+    return isinstance(exc, ConnectionError)
+
+
+def _release_connection(conn, owned: bool) -> None:
+    if owned:
+        _close_quietly(conn)
 
 
 class Phase2SchemaMissing(RuntimeError):
@@ -90,13 +208,13 @@ def _dialect() -> str:
 
 def ensure_schema() -> None:
     """Create the lifecycle tables/columns if they are absent (local SQLite path)."""
-    conn, db_type = storage._connect()
+    conn, db_type, owned = _acquire_connection()
     if db_type == "postgres":
         schema_key = (db_type, str(getattr(config, "NEON_DATABASE_URL", "")))
     else:
         schema_key = (db_type, str(getattr(config, "DB_PATH", "")))
     if schema_key in _SCHEMA_READY_FOR:
-        conn.close()
+        _release_connection(conn, owned)
         return
     try:
         if db_type == "postgres":
@@ -284,7 +402,7 @@ def ensure_schema() -> None:
             conn.commit()
         _SCHEMA_READY_FOR.add(schema_key)
     finally:
-        conn.close()
+        _release_connection(conn, owned)
 
 
 _LIFECYCLE_FIELDS = (
@@ -331,7 +449,7 @@ def upsert_lifecycle(record: Dict[str, Any]) -> Dict[str, Any]:
     lifecycle_id = str(record.get("lifecycle_id") or f"{sport}:{fixture_key}")
     now = _now()
 
-    conn, db_type = storage._connect()
+    conn, db_type, owned = _acquire_connection()
     try:
         values = (
             lifecycle_id,
@@ -387,7 +505,7 @@ def upsert_lifecycle(record: Dict[str, Any]) -> Dict[str, Any]:
             )
             conn.commit()
     finally:
-        conn.close()
+        _release_connection(conn, owned)
 
     stored = get_lifecycle_by_fixture(sport, fixture_key)
     if stored is None:
@@ -397,7 +515,7 @@ def upsert_lifecycle(record: Dict[str, Any]) -> Dict[str, Any]:
 
 def get_lifecycle(lifecycle_id: str) -> Optional[Dict[str, Any]]:
     ensure_schema()
-    conn, db_type = storage._connect()
+    conn, db_type, owned = _acquire_connection()
     try:
         placeholder = "%s" if db_type == "postgres" else "?"
         if db_type == "postgres":
@@ -414,12 +532,12 @@ def get_lifecycle(lifecycle_id: str) -> Optional[Dict[str, Any]]:
             ).fetchone()
         return _lifecycle_row(row) if row else None
     finally:
-        conn.close()
+        _release_connection(conn, owned)
 
 
 def get_lifecycle_by_fixture(sport: str, canonical_fixture_key: str) -> Optional[Dict[str, Any]]:
     ensure_schema()
-    conn, db_type = storage._connect()
+    conn, db_type, owned = _acquire_connection()
     try:
         ph = "%s" if db_type == "postgres" else "?"
         sql = (
@@ -434,7 +552,7 @@ def get_lifecycle_by_fixture(sport: str, canonical_fixture_key: str) -> Optional
             row = conn.execute(sql, (str(sport).lower(), str(canonical_fixture_key))).fetchone()
         return _lifecycle_row(row) if row else None
     finally:
-        conn.close()
+        _release_connection(conn, owned)
 
 
 def update_lifecycle(lifecycle_id: str, expected_stage: Optional[str] = None, **updates) -> Optional[Dict[str, Any]]:
@@ -466,7 +584,7 @@ def update_lifecycle(lifecycle_id: str, expected_stage: Optional[str] = None, **
     if "last_processed_at" not in fields and "stage" in fields:
         fields["last_processed_at"] = fields["updated_at"]
 
-    conn, db_type = storage._connect()
+    conn, db_type, owned = _acquire_connection()
     try:
         ph = "%s" if db_type == "postgres" else "?"
         assignments = ", ".join(f"{name} = {ph}" for name in fields)
@@ -487,7 +605,7 @@ def update_lifecycle(lifecycle_id: str, expected_stage: Optional[str] = None, **
         if expected_stage is not None and changed == 0:
             return None
     finally:
-        conn.close()
+        _release_connection(conn, owned)
     return get_lifecycle(lifecycle_id)
 
 
@@ -1662,7 +1780,7 @@ def record_event(
         for part in (event_type, lifecycle_id, provider, stage, outcome, stamp)
     )
     detail_json = _json(detail or {})
-    conn, db_type = storage._connect()
+    conn, db_type, owned = _acquire_connection()
     values = (
         key,
         event_type,
@@ -1705,7 +1823,7 @@ def record_event(
             )
             conn.commit()
     finally:
-        conn.close()
+        _release_connection(conn, owned)
     return {
         "event_key": key,
         "event_type": event_type,
