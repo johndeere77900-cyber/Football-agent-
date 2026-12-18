@@ -57,6 +57,7 @@ import fixture_identity
 import historical_basketball_features
 import historical_features
 import historical_match_policy
+import historical_target_policy
 import model_training as mt
 import time_utils
 
@@ -372,6 +373,14 @@ def _validate_candidate_artifact(
         raise ValueError(
             f"candidate artifact sport {artifact_sport!r} does not match requested sport {sport!r}."
         )
+    # Candidate status is an explicit, fail-closed gate. Only a row that names
+    # itself as a candidate may be compared; active/production/promoted or
+    # missing/unknown statuses are never accepted.
+    status = artifact.get("status")
+    if status != "candidate":
+        raise ValueError(
+            f"candidate artifact status must be 'candidate' (got {status!r})."
+        )
     params = artifact.get("params")
     if not isinstance(params, dict):
         raise ValueError("candidate artifact is missing a params dictionary.")
@@ -382,6 +391,57 @@ def _validate_candidate_artifact(
             "candidate artifact training_cutoff is missing or invalid."
         )
     cutoff_text = time_utils.format_utc_iso(cutoff_dt)
+    # Feature version must match the currently supported feature version.
+    feature_version = artifact.get("feature_version")
+    supported_feature_version = getattr(config, "FEATURE_VERSION", None)
+    if feature_version != supported_feature_version:
+        raise ValueError(
+            "candidate artifact feature_version "
+            f"{feature_version!r} does not match the supported feature version "
+            f"{supported_feature_version!r}."
+        )
+    # Correct artifact kind for the requested sport.
+    expected_kind = (
+        mt.FOOTBALL_ARTIFACT_KIND
+        if sport == FOOTBALL
+        else mt.BASKETBALL_ARTIFACT_KIND
+    )
+    if params.get("kind") != expected_kind:
+        raise ValueError(
+            f"candidate artifact kind {params.get('kind')!r} is not the correct "
+            f"artifact kind for {sport!r} (expected {expected_kind!r})."
+        )
+    if sport == FOOTBALL:
+        # Football target-policy version (checked before shared provenance).
+        if (
+            params.get("target_policy_version")
+            != historical_target_policy.TARGET_POLICY_VERSION
+        ):
+            raise ValueError(
+                "football candidate artifact target_policy_version is invalid."
+            )
+        # Football model eligibility policy version.
+        if (
+            params.get("model_eligibility_policy_version")
+            != fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+        ):
+            raise ValueError(
+                "football candidate artifact model_eligibility_policy_version is invalid."
+            )
+        # Football target provenance (shared validation) must agree.
+        if mt.football_target_provenance(params) != mt.FOOTBALL_LIVE_TARGET:
+            raise ValueError(
+                "football candidate artifact target provenance is invalid or unverified."
+            )
+    else:
+        # Basketball must not bypass eligibility-policy verification.
+        if (
+            params.get("model_eligibility_policy_version")
+            != fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
+        ):
+            raise ValueError(
+                "basketball candidate artifact model_eligibility_policy_version is invalid."
+            )
     verification = mt.artifact_verification(artifact)
     if not verification.get("verified"):
         raise ValueError(

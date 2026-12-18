@@ -982,3 +982,112 @@ def test_training_cutoff_rule_matches_build_dataset_inclusion():
     assert [row["kickoff"] for row in basketball_dataset["rows"]] == [
         "2025-01-06T23:00:00+00:00"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Candidate artifact validation (fail-closed)
+# ---------------------------------------------------------------------------
+
+
+def _rejects(artifact, report_fn, match):
+    with pytest.raises(ValueError, match=match):
+        report_fn(artifact=artifact)
+
+
+def test_valid_football_candidate_accepted():
+    report = _football_report()
+    assert report["sport"] == "football"
+    assert report["provenance"]["candidate_artifact"]["status"] == "candidate"
+
+
+def test_valid_basketball_candidate_accepted():
+    report = _basketball_report()
+    assert report["sport"] == "basketball"
+    assert report["provenance"]["candidate_artifact"]["status"] == "candidate"
+
+
+def test_active_artifact_rejected():
+    artifact = _artifact_with(_football_artifact(), status="active")
+    _rejects(artifact, _football_report, "status")
+
+
+def test_production_artifact_rejected():
+    artifact = _artifact_with(_football_artifact(), status="production")
+    _rejects(artifact, _football_report, "status")
+
+
+def test_promoted_artifact_rejected():
+    artifact = _artifact_with(_football_artifact(), status="promoted")
+    _rejects(artifact, _football_report, "status")
+
+
+def test_missing_status_rejected():
+    artifact = copy.deepcopy(_football_artifact())
+    del artifact["status"]
+    _rejects(artifact, _football_report, "status")
+
+
+def test_unknown_status_rejected():
+    artifact = _artifact_with(_football_artifact(), status="unknown")
+    _rejects(artifact, _football_report, "status")
+
+
+def test_missing_feature_version_rejected():
+    artifact = copy.deepcopy(_football_artifact())
+    del artifact["feature_version"]
+    _rejects(artifact, _football_report, "feature_version")
+
+
+def test_stale_feature_version_rejected():
+    artifact = _artifact_with(_football_artifact(), feature_version="stale-version")
+    _rejects(artifact, _football_report, "feature_version")
+
+
+def test_invalid_football_target_provenance_rejected():
+    artifact = copy.deepcopy(_football_artifact())
+    artifact["params"].pop("training_target", None)
+    _rejects(artifact, _football_report, "target")
+
+
+def test_invalid_football_target_policy_version_rejected():
+    artifact = copy.deepcopy(_football_artifact())
+    artifact["params"]["target_policy_version"] = "historical-targets-v0"
+    _rejects(artifact, _football_report, "target_policy_version")
+
+
+def test_invalid_football_eligibility_policy_version_rejected():
+    artifact = copy.deepcopy(_football_artifact())
+    artifact["params"]["model_eligibility_policy_version"] = "model-eligibility-v0"
+    _rejects(artifact, _football_report, "eligibility_policy_version")
+
+
+def test_invalid_basketball_artifact_kind_rejected():
+    artifact = copy.deepcopy(_basketball_artifact())
+    artifact["params"]["kind"] = "not_basketball"
+    _rejects(artifact, _basketball_report, "kind")
+
+
+def test_invalid_basketball_eligibility_policy_version_rejected():
+    artifact = copy.deepcopy(_basketball_artifact())
+    artifact["params"]["model_eligibility_policy_version"] = "model-eligibility-v0"
+    _rejects(artifact, _basketball_report, "eligibility_policy_version")
+
+
+def test_cross_sport_artifact_rejected():
+    with pytest.raises(ValueError, match="does not match requested sport"):
+        _football_report(artifact=_basketball_artifact())
+    with pytest.raises(ValueError, match="does not match requested sport"):
+        _basketball_report(artifact=_football_artifact())
+
+
+def test_rejected_candidate_does_not_modify_artifact():
+    artifact = copy.deepcopy(_football_artifact())
+    artifact["status"] = "active"
+    snapshot = copy.deepcopy(artifact)
+    try:
+        _football_report(artifact=artifact)
+    except ValueError:
+        pass
+    assert artifact == snapshot
+    # A fresh valid artifact is untouched.
+    assert _football_artifact()["status"] == "candidate"
