@@ -230,6 +230,7 @@ def _football_report(rows=None, **kwargs):
         window_start=kwargs.pop("window_start", FOOTBALL_WINDOW_START),
         resamples=kwargs.pop("resamples", 100),
         repository_commit=kwargs.pop("repository_commit", "test-commit-sha"),
+        test_only_allow_legacy_rows=kwargs.pop("test_only_allow_legacy_rows", True),
         **kwargs,
     )
 
@@ -243,6 +244,7 @@ def _basketball_report(rows=None, **kwargs):
         window_start=kwargs.pop("window_start", BASKETBALL_WINDOW_START),
         resamples=kwargs.pop("resamples", 100),
         repository_commit=kwargs.pop("repository_commit", "test-commit-sha"),
+        test_only_allow_legacy_rows=kwargs.pop("test_only_allow_legacy_rows", True),
         **kwargs,
     )
 
@@ -572,6 +574,7 @@ def test_candidate_evaluation_cannot_mutate_artifact_or_invoke_activation(monkey
         window_start=FOOTBALL_WINDOW_START,
         resamples=50,
         repository_commit="test-commit-sha",
+        test_only_allow_legacy_rows=True,
     )
     assert football_artifact == original_football
     assert football_artifact["status"] == "candidate"
@@ -588,6 +591,7 @@ def test_candidate_evaluation_cannot_mutate_artifact_or_invoke_activation(monkey
         window_start=BASKETBALL_WINDOW_START,
         resamples=50,
         repository_commit="test-commit-sha",
+        test_only_allow_legacy_rows=True,
     )
     assert basketball_artifact == original_basketball
     assert basketball_artifact["status"] == "candidate"
@@ -649,6 +653,7 @@ def test_football_and_basketball_reports_cannot_be_mixed():
             _basketball_artifact(),
             evaluation_cutoff=FOOTBALL_EVAL_CUTOFF,
             repository_commit="test-commit-sha",
+            test_only_allow_legacy_rows=True,
         )
     with pytest.raises(ValueError, match="unsupported sport"):
         br.reconstruct_baseline(

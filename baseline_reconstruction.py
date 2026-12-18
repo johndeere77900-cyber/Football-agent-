@@ -404,66 +404,97 @@ def _artifact_snapshot(artifact: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _pipeline_dataset_verification(rows: Sequence[Any]) -> Dict[str, Any]:
-    """Inspect dataset identity verification metadata on pipeline-backed rows.
+def _dataset_input_trust(
+    container: Any,
+    rows: Sequence[Any],
+    sport: str,
+    *,
+    test_only_allow_unverified_dataset: bool,
+    test_only_allow_legacy_rows: bool,
+) -> Dict[str, Any]:
+    """Resolve dataset trust from the authenticated envelope, never row markers.
 
-    Legacy rows (plain comparator rows) are not pipeline-backed and are not
-    subject to the dataset verification gate. Pipeline-backed rows must carry
-    explicit verification metadata and are fail-closed when it is missing or
-    malformed.
+    Production entry points require a ``VerifiedDatasetRows`` envelope produced
+    from a signed export manifest and re-verify that signature here. Raw/legacy
+    rows are rejected by default and accepted only through the separate
+    explicit ``test_only_allow_legacy_rows`` test allowance. Any partial or
+    malformed pipeline metadata is rejected even when that allowance is set.
     """
-    statuses: List[str] = []
+    import historical_dataset_pipeline as dataset_pipeline
+
+    verified_container = (
+        container
+        if isinstance(container, dataset_pipeline.VerifiedDatasetRows)
+        else None
+    )
+    if verified_container is not None:
+        try:
+            trust = dataset_pipeline.verify_verified_dataset_rows(
+                verified_container, sport=sport
+            )
+        except Exception as exc:
+            raise ValueError(
+                "dataset verification metadata is missing, invalid or mixed: "
+                f"{exc}"
+            ) from exc
+        verified = bool(trust.get("source_identity_verified"))
+        if not verified and not test_only_allow_unverified_dataset:
+            raise ValueError(
+                "unverified dataset source identity is not allowed in production "
+                "comparison; an authenticated VERIFIED export manifest is required. "
+                "An explicit test-only allowance must be passed for synthetic fixtures."
+            )
+        return {
+            "pipeline_backed": True,
+            "strict_default": True,
+            "verification": {
+                "status": "VERIFIED" if verified else "UNVERIFIED",
+                "verified": verified,
+                "pipeline_rows": True,
+                "manifest_key_id": trust.get("key_id"),
+                "manifest_export_id": trust.get("export_id"),
+                "manifest_signature_algorithm": trust.get("signature_algorithm"),
+                "source_identity_verified": verified,
+            },
+        }
+
+    # Plain rows are not implicitly legacy or pipeline-backed. Any leftover
+    # pipeline/verification marker is malformed/partial metadata and fails
+    # closed even when the test-only legacy allowance is enabled.
+    has_pipeline_metadata = False
     for row in rows:
         if not isinstance(row, dict):
             continue
-        pipeline_row = (
-            "_dataset_event_key" in row
-            or row.get("_requires_availability") is True
-        )
-        if not pipeline_row:
-            continue
-        if (
-            "_dataset_identity_verified" not in row
-            or "_dataset_identity_verification_status" not in row
+        if any(
+            key == "_requires_availability" or str(key).startswith("_dataset_")
+            for key in row
         ):
-            return {
-                "status": "MISSING",
-                "verified": False,
-                "pipeline_rows": True,
-            }
-        verified_flag = row.get("_dataset_identity_verified")
-        status = row.get("_dataset_identity_verification_status")
-        if not isinstance(verified_flag, bool) or status not in ("VERIFIED", "UNVERIFIED"):
-            return {
-                "status": "INVALID",
-                "verified": False,
-                "pipeline_rows": True,
-            }
-        if (status == "VERIFIED") != verified_flag:
-            return {
-                "status": "INVALID",
-                "verified": False,
-                "pipeline_rows": True,
-            }
-        statuses.append(status)
-    if not statuses:
-        return {
+            has_pipeline_metadata = True
+            break
+    if has_pipeline_metadata:
+        raise ValueError(
+            "dataset verification metadata is missing, invalid or mixed; "
+            "rows carry partial pipeline metadata without a verified dataset envelope."
+        )
+    if not test_only_allow_legacy_rows:
+        raise ValueError(
+            "raw/legacy comparator rows are not allowed in production comparison; "
+            "a verified dataset envelope with an authenticated export manifest is required. "
+            "Only an explicit test-only legacy allowance may accept synthetic legacy rows."
+        )
+    return {
+        "pipeline_backed": False,
+        "strict_default": False,
+        "verification": {
             "status": "NOT_APPLICABLE",
             "verified": None,
             "pipeline_rows": False,
-        }
-    unique = set(statuses)
-    if len(unique) != 1:
-        return {
-            "status": "MIXED",
-            "verified": False,
-            "pipeline_rows": True,
-        }
-    status = next(iter(unique))
-    return {
-        "status": status,
-        "verified": status == "VERIFIED",
-        "pipeline_rows": True,
+            "manifest_key_id": None,
+            "manifest_export_id": None,
+            "manifest_signature_algorithm": None,
+            "source_identity_verified": None,
+            "test_only_legacy_allowance": True,
+        },
     }
 
 
@@ -1012,6 +1043,7 @@ def _reconstruct(
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
     test_only_allow_unverified_dataset: bool = False,
+    test_only_allow_legacy_rows: bool = False,
 ) -> Dict[str, Any]:
     if sport not in SUPPORTED_SPORTS:
         raise ValueError(f"unsupported sport: {sport!r}")
@@ -1039,44 +1071,34 @@ def _reconstruct(
         if start_dt > cutoff_dt:
             raise ValueError("window_start must not be after evaluation_cutoff.")
 
+    input_container = rows
     rows = list(rows)
     _assert_row_sport(sport, rows)
-    pipeline_backed = any(
-        isinstance(row, dict)
-        and (
-            "_dataset_event_key" in row
-            or row.get("_requires_availability") is True
+    if not isinstance(test_only_allow_unverified_dataset, bool):
+        raise ValueError(
+            "test_only_allow_unverified_dataset must be a boolean when provided."
         )
-        for row in rows
+    if not isinstance(test_only_allow_legacy_rows, bool):
+        raise ValueError(
+            "test_only_allow_legacy_rows must be a boolean when provided."
+        )
+    dataset_trust = _dataset_input_trust(
+        input_container,
+        rows,
+        sport,
+        test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
+        test_only_allow_legacy_rows=test_only_allow_legacy_rows,
     )
+    pipeline_backed = bool(dataset_trust["pipeline_backed"])
+    dataset_verification = dataset_trust["verification"]
     if strict_availability is None:
-        strict_availability = pipeline_backed
+        strict_availability = bool(dataset_trust["strict_default"])
     elif not isinstance(strict_availability, bool):
         raise ValueError("strict_availability must be a boolean when provided.")
     elif pipeline_backed and not strict_availability:
         raise ValueError(
             "pipeline-backed rows require strict point-in-time availability checks."
         )
-    if not isinstance(test_only_allow_unverified_dataset, bool):
-        raise ValueError(
-            "test_only_allow_unverified_dataset must be a boolean when provided."
-        )
-    dataset_verification = _pipeline_dataset_verification(rows)
-    if pipeline_backed:
-        if dataset_verification["status"] in ("MISSING", "INVALID", "MIXED"):
-            raise ValueError(
-                "pipeline-backed rows have missing, invalid or mixed dataset identity "
-                "verification metadata."
-            )
-        if (
-            dataset_verification["status"] != "VERIFIED"
-            and not test_only_allow_unverified_dataset
-        ):
-            raise ValueError(
-                "unverified dataset source identity is not allowed in production "
-                "comparison; verified source identity is required. An explicit "
-                "test-only allowance must be passed for synthetic fixtures."
-            )
     params, training_cutoff_text, training_cutoff_dt = _validate_candidate_artifact(
         sport, candidate_artifact
     )
@@ -1324,7 +1346,17 @@ def _reconstruct(
                 "verified": dataset_verification["verified"],
                 "pipeline_backed": bool(pipeline_backed),
                 "test_only_allowance": bool(
-                    test_only_allow_unverified_dataset and pipeline_backed
+                    test_only_allow_unverified_dataset
+                    and pipeline_backed
+                    and not dataset_verification.get("verified")
+                ),
+                "test_only_legacy_allowance": bool(
+                    test_only_allow_legacy_rows and not pipeline_backed
+                ),
+                "manifest_key_id": dataset_verification.get("manifest_key_id"),
+                "manifest_export_id": dataset_verification.get("manifest_export_id"),
+                "manifest_signature_algorithm": dataset_verification.get(
+                    "manifest_signature_algorithm"
                 ),
             },
             "training_cutoff_rule": (
@@ -1423,6 +1455,7 @@ def reconstruct_football(
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
     test_only_allow_unverified_dataset: bool = False,
+    test_only_allow_legacy_rows: bool = False,
 ) -> Dict[str, Any]:
     """Reconstruct the football legacy v3.0.0 incumbent and compare a candidate."""
     return _reconstruct(
@@ -1438,6 +1471,7 @@ def reconstruct_football(
         repository_commit=repository_commit,
         strict_availability=strict_availability,
         test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
+        test_only_allow_legacy_rows=test_only_allow_legacy_rows,
     )
 
 
@@ -1454,6 +1488,7 @@ def reconstruct_basketball(
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
     test_only_allow_unverified_dataset: bool = False,
+    test_only_allow_legacy_rows: bool = False,
 ) -> Dict[str, Any]:
     """Reconstruct the basketball legacy v3.0.0 incumbent and compare a candidate."""
     return _reconstruct(
@@ -1469,6 +1504,7 @@ def reconstruct_basketball(
         repository_commit=repository_commit,
         strict_availability=strict_availability,
         test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
+        test_only_allow_legacy_rows=test_only_allow_legacy_rows,
     )
 
 
@@ -1486,6 +1522,7 @@ def reconstruct_baseline(
     repository_commit: Optional[str] = None,
     strict_availability: Optional[bool] = None,
     test_only_allow_unverified_dataset: bool = False,
+    test_only_allow_legacy_rows: bool = False,
 ) -> Dict[str, Any]:
     """Dispatch reconstruction for one sport; sports cannot be mixed."""
     if sport == FOOTBALL:
@@ -1501,6 +1538,7 @@ def reconstruct_baseline(
             repository_commit=repository_commit,
             strict_availability=strict_availability,
             test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
+            test_only_allow_legacy_rows=test_only_allow_legacy_rows,
         )
     if sport == BASKETBALL:
         return reconstruct_basketball(
@@ -1515,6 +1553,7 @@ def reconstruct_baseline(
             repository_commit=repository_commit,
             strict_availability=strict_availability,
             test_only_allow_unverified_dataset=test_only_allow_unverified_dataset,
+            test_only_allow_legacy_rows=test_only_allow_legacy_rows,
         )
     raise ValueError(f"unsupported sport: {sport!r}")
 

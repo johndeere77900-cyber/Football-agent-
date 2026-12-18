@@ -33,6 +33,17 @@ VERIFIED_DATABASE_IDENTITY = {
     "verification_status": "VERIFIED",
     "verification_method": "server_metadata",
 }
+# Explicit test-only signing configuration. Production reads keys only from the
+# external environment, and no production verification path is bypassed here.
+TEST_MANIFEST_KEY_ID = "test-only-key-v1"
+TEST_MANIFEST_KEY = "test-only-dataset-manifest-key-0123456789abcdef"
+
+
+@pytest.fixture(autouse=True)
+def _test_manifest_signing_config(monkeypatch):
+    monkeypatch.setenv(pipeline.MANIFEST_KEY_ENV, TEST_MANIFEST_KEY)
+    monkeypatch.setenv(pipeline.MANIFEST_KEY_ID_ENV, TEST_MANIFEST_KEY_ID)
+    monkeypatch.delenv(pipeline.MANIFEST_TRUSTED_KEYS_ENV, raising=False)
 
 
 def _football_canonical(slug: str, league: int = FOOTBALL_LEAGUE) -> str:
@@ -1504,7 +1515,7 @@ def test_missing_verification_metadata_is_rejected():
     payload["dataset_fingerprint"] = pipeline.dataset_fingerprint(payload)
     payload["content_checksum"] = pipeline.content_checksum(payload)
     assert pipeline.dataset_identity_verified(payload) is False
-    with pytest.raises(pipeline.DatasetValidationError, match="not VERIFIED"):
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_BINDING_MISMATCH"):
         pipeline.comparator_rows("football", payload)
 
     missing_section = _verified_football_export()
@@ -1600,3 +1611,373 @@ def test_direct_comparator_invocation_cannot_bypass_production_verification_gate
             del raw_pipeline_row[key]
     with pytest.raises(ValueError, match="missing, invalid or mixed"):
         _reconstruct_football_with([raw_pipeline_row])
+
+
+# ---------------------------------------------------------------------------
+# Authenticated export manifest and trust boundary (PR #72 corrective pass)
+# ---------------------------------------------------------------------------
+
+
+def _basketball_candidate_artifact():
+    return {
+        "version": "basketball-candidate-test",
+        "sport": "basketball",
+        "status": "candidate",
+        "training_cutoff": "2025-01-01T00:00:00+00:00",
+        "dataset_fingerprint": "candidate-basketball-fingerprint",
+        "feature_version": config.FEATURE_VERSION,
+        "params": {
+            "kind": mt.BASKETBALL_ARTIFACT_KIND,
+            "training_target": "final",
+            "model_eligibility_policy_version": fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
+            "league_average_points": 110.0,
+            "home_edge": 3.0,
+            "margin_std_dev": 12.0,
+            "offence": {str(team_id): 1.0 for team_id, _ in BASKETBALL_TEAMS},
+            "defence": {str(team_id): 1.0 for team_id, _ in BASKETBALL_TEAMS},
+            "team_matches": {str(team_id): 10 for team_id, _ in BASKETBALL_TEAMS},
+        },
+    }
+
+
+def test_export_manifest_binds_complete_dataset_and_signature_verifies():
+    payload = _verified_football_export()
+    manifest = payload["export_manifest"]
+    assert manifest["manifest_version"] == pipeline.EXPORT_MANIFEST_VERSION
+    assert manifest["signature_algorithm"] == "HMAC-SHA256"
+    assert manifest["key_id"] == TEST_MANIFEST_KEY_ID
+    assert manifest["export_id"].startswith("exp_")
+    assert manifest["schema_version"] == payload["schema_version"]
+    assert manifest["sport"] == payload["sport"]
+    assert manifest["exported_at"] == payload["exported_at"]
+    assert manifest["dataset_fingerprint"] == payload["dataset_fingerprint"]
+    assert manifest["content_checksum"] == payload["content_checksum"]
+    assert manifest["records_checksum"] == pipeline._sha256(payload["records"])
+    assert manifest["excluded_records_checksum"] == pipeline._sha256(payload["excluded_records"])
+    assert manifest["identity_snapshot_checksum"] == pipeline._sha256(payload["identity_snapshot"])
+    assert manifest["candidate_artifacts_checksum"] == pipeline._sha256(payload["candidate_artifacts"])
+    assert manifest["counts"] == payload["counts"]
+    assert manifest["source_database"] == payload["source_database"]
+    assert len(manifest["signature"]) == 64
+    assert pipeline.validate_dataset(payload) is payload
+    trust = pipeline.verify_export_manifest(payload)
+    assert trust["source_identity_verified"] is True
+    assert trust["key_id"] == TEST_MANIFEST_KEY_ID
+    assert pipeline.dataset_identity_verified(payload) is True
+    report = pipeline.build_quality_report(payload, candidate_training_cutoff=DEFAULT_CUTOFF)
+    assert report["export_manifest_verification"]["verified"] is True
+    assert report["export_manifest_verification"]["export_id"] == manifest["export_id"]
+
+
+def test_manifest_rejects_tampered_records_metadata_checksums_and_signature():
+    payload = _verified_football_export()
+
+    # Edited records with recomputed checksum/fingerprint still fail the signed binding.
+    forged = copy.deepcopy(payload)
+    forged["records"][0]["home_score"] = 99
+    forged["dataset_fingerprint"] = pipeline.dataset_fingerprint(forged)
+    forged["content_checksum"] = pipeline.content_checksum(forged)
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_BINDING_MISMATCH"):
+        pipeline.validate_dataset(forged)
+    assert pipeline.dataset_identity_verified(forged) is False
+
+    # Edited source metadata (e.g. changing role or endpoint) is bound too.
+    for field, value in (
+        ("role", "neondb_owner"),
+        ("project_id", "other-project-999"),
+        ("branch_id", "br-other-999"),
+        ("database", "otherdb"),
+        ("endpoint_id", "ep-other"),
+    ):
+        metadata = copy.deepcopy(payload)
+        metadata["source_database"][field] = value
+        metadata["dataset_fingerprint"] = pipeline.dataset_fingerprint(metadata)
+        metadata["content_checksum"] = pipeline.content_checksum(metadata)
+        with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_BINDING_MISMATCH"):
+            pipeline.validate_dataset(metadata)
+
+    # Tampered manifest fields, export id and signature are rejected.
+    bad_sig = copy.deepcopy(payload)
+    bad_sig["export_manifest"]["signature"] = "0" * 64
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_SIGNATURE_INVALID"):
+        pipeline.validate_dataset(bad_sig)
+
+    bad_field = copy.deepcopy(payload)
+    bad_field["export_manifest"]["schema_version"] = "tampered"
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_INVALID"):
+        pipeline.validate_dataset(bad_field)
+
+    bad_counts = copy.deepcopy(payload)
+    bad_counts["export_manifest"]["counts"]["records"] = 1
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_INVALID"):
+        pipeline.validate_dataset(bad_counts)
+
+    missing_manifest = copy.deepcopy(payload)
+    del missing_manifest["export_manifest"]
+    with pytest.raises(pipeline.DatasetValidationError, match="missing required field 'export_manifest'"):
+        pipeline.validate_dataset(missing_manifest)
+
+    # Old weakness: adding VERIFIED JSON flags and recomputing checksums is not authentication.
+    forged_verified = copy.deepcopy(_export_football())
+    forged_verified["source_database"].update(VERIFIED_DATABASE_IDENTITY)
+    forged_verified["dataset_fingerprint"] = pipeline.dataset_fingerprint(forged_verified)
+    forged_verified["content_checksum"] = pipeline.content_checksum(forged_verified)
+    assert pipeline.dataset_identity_verified(forged_verified) is False
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_BINDING_MISMATCH"):
+        pipeline.validate_dataset(forged_verified)
+    with pytest.raises(pipeline.DatasetValidationError):
+        pipeline.comparator_rows("football", forged_verified)
+
+
+def test_missing_or_short_manifest_keys_fail_closed(monkeypatch):
+    payload = _verified_football_export()
+    monkeypatch.delenv(pipeline.MANIFEST_KEY_ENV, raising=False)
+    with pytest.raises(pipeline.DatasetValidationError, match="verification key is not configured"):
+        pipeline.validate_dataset(payload)
+    assert pipeline.dataset_identity_verified(payload) is False
+    with pytest.raises(pipeline.DatasetValidationError, match="verification key is not configured"):
+        pipeline.comparator_rows("football", payload)
+    with pytest.raises(pipeline.DatasetValidationError, match="signing key is not configured"):
+        _export_football()
+
+    monkeypatch.setenv(pipeline.MANIFEST_KEY_ENV, "short-key")
+    with pytest.raises(pipeline.DatasetValidationError, match="shorter than 32 UTF-8 bytes"):
+        pipeline.validate_dataset(payload)
+    with pytest.raises(pipeline.DatasetValidationError, match="shorter than 32 UTF-8 bytes"):
+        _export_football()
+
+
+def test_untrusted_or_malformed_trusted_key_configuration_fails_closed(monkeypatch):
+    payload = _verified_football_export()
+    other_key = "another-test-only-manifest-key-0123456789abcdef"
+    monkeypatch.setenv(
+        pipeline.MANIFEST_TRUSTED_KEYS_ENV,
+        json.dumps({"unrelated-key": other_key}),
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_UNTRUSTED_KEY"):
+        pipeline.validate_dataset(payload)
+    assert pipeline.dataset_identity_verified(payload) is False
+
+    monkeypatch.setenv(pipeline.MANIFEST_TRUSTED_KEYS_ENV, "{not-json")
+    with pytest.raises(pipeline.DatasetValidationError, match="is not valid JSON"):
+        pipeline.validate_dataset(payload)
+
+    monkeypatch.setenv(pipeline.MANIFEST_TRUSTED_KEYS_ENV, json.dumps({}))
+    with pytest.raises(pipeline.DatasetValidationError, match="non-empty JSON object"):
+        pipeline.validate_dataset(payload)
+
+    monkeypatch.setenv(
+        pipeline.MANIFEST_TRUSTED_KEYS_ENV,
+        json.dumps({TEST_MANIFEST_KEY_ID: "short"}),
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="shorter than 32 UTF-8 bytes"):
+        pipeline.validate_dataset(payload)
+
+
+def test_manifest_key_rotation_accepts_only_trusted_keys(monkeypatch):
+    old_payload = _verified_football_export()
+    old_manifest = old_payload["export_manifest"]
+    assert old_manifest["key_id"] == TEST_MANIFEST_KEY_ID
+
+    new_id = "test-only-key-v2"
+    new_key = "test-only-rotated-manifest-key-0123456789abcdef"
+    monkeypatch.setenv(
+        pipeline.MANIFEST_TRUSTED_KEYS_ENV,
+        json.dumps({TEST_MANIFEST_KEY_ID: TEST_MANIFEST_KEY, new_id: new_key}),
+    )
+    monkeypatch.setenv(pipeline.MANIFEST_KEY_ENV, new_key)
+    monkeypatch.setenv(pipeline.MANIFEST_KEY_ID_ENV, new_id)
+    new_payload = _export_football(
+        exported_at="2026-12-18T00:00:00+00:00",
+        database_identity=VERIFIED_DATABASE_IDENTITY,
+    )
+    assert new_payload["export_manifest"]["key_id"] == new_id
+    pipeline.validate_dataset(old_payload)
+    pipeline.validate_dataset(new_payload)
+    assert pipeline.dataset_identity_verified(old_payload) is True
+    assert pipeline.dataset_identity_verified(new_payload) is True
+
+    # Retiring the old key rejects exports signed with it.
+    monkeypatch.setenv(
+        pipeline.MANIFEST_TRUSTED_KEYS_ENV,
+        json.dumps({new_id: new_key}),
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="EXPORT_MANIFEST_UNTRUSTED_KEY"):
+        pipeline.validate_dataset(old_payload)
+    pipeline.validate_dataset(new_payload)
+
+
+def test_comparator_boundary_reverifies_authenticated_envelope(monkeypatch):
+    payload = _verified_football_export()
+    rows = pipeline.comparator_rows("football", payload)
+    assert isinstance(rows, pipeline.VerifiedDatasetRows)
+    report = _reconstruct_football_with(rows)
+    assert report["provenance"]["dataset_identity_verification"]["manifest_key_id"] == TEST_MANIFEST_KEY_ID
+
+    # Verification happens again at the comparator boundary: removing trust config fails closed.
+    monkeypatch.delenv(pipeline.MANIFEST_KEY_ENV, raising=False)
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        _reconstruct_football_with(rows)
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        br.reconstruct_baseline(
+            "football",
+            rows,
+            _football_artifact(),
+            evaluation_cutoff="2025-01-09T00:00:00+00:00",
+            window_start="2025-01-06T00:00:00+00:00",
+            resamples=50,
+            repository_commit="test-commit-sha",
+        )
+    monkeypatch.setenv(pipeline.MANIFEST_KEY_ENV, TEST_MANIFEST_KEY)
+
+    # Mutating comparator rows or the envelope after creation is rejected.
+    tampered_rows = pipeline.comparator_rows("football", payload)
+    tampered_rows[0]["fixture"]["date"] = "2025-01-08T00:00:00+00:00"
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        _reconstruct_football_with(tampered_rows)
+
+    tampered_envelope = pipeline.comparator_rows("football", payload)
+    tampered_envelope.trust_result["manifest"]["signature"] = "0" * 64
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        _reconstruct_football_with(tampered_envelope)
+
+
+def _strip_all_pipeline_fields(rows):
+    return [
+        {key: value for key, value in row.items() if not str(key).startswith("_")}
+        for row in rows
+    ]
+
+
+def test_marker_stripped_pipeline_rows_are_rejected_by_all_production_entry_points():
+    football_rows = pipeline.comparator_rows(
+        "football",
+        _verified_football_export(),
+    )
+    basketball_rows = pipeline.comparator_rows(
+        "basketball",
+        _export_basketball(database_identity=VERIFIED_DATABASE_IDENTITY),
+    )
+    stripped_football = _strip_all_pipeline_fields(football_rows)
+    stripped_basketball = _strip_all_pipeline_fields(basketball_rows)
+    assert stripped_football and stripped_basketball
+    assert all(
+        not str(key).startswith("_")
+        for row in stripped_football + stripped_basketball
+        for key in row
+    )
+
+    football_artifact = _football_artifact()
+    basketball_artifact = _basketball_candidate_artifact()
+    common = {
+        "evaluation_cutoff": "2025-01-09T00:00:00+00:00",
+        "window_start": "2025-01-06T00:00:00+00:00",
+        "resamples": 50,
+        "repository_commit": "test-commit-sha",
+    }
+    for call in (
+        lambda: br.reconstruct_football(stripped_football, football_artifact, **common),
+        lambda: br.reconstruct_basketball(stripped_basketball, basketball_artifact, **common),
+        lambda: br.reconstruct_baseline("football", stripped_football, football_artifact, **common),
+        lambda: br.reconstruct_baseline("basketball", stripped_basketball, basketball_artifact, **common),
+    ):
+        with pytest.raises(ValueError, match="raw/legacy comparator rows"):
+            call()
+
+    # Only the separate explicit test-only legacy path accepts these synthetic rows.
+    football_legacy = br.reconstruct_football(
+        stripped_football,
+        football_artifact,
+        test_only_allow_legacy_rows=True,
+        **common,
+    )
+    assert football_legacy["status"] == "EVALUATED"
+    assert football_legacy["provenance"]["dataset_identity_verification"][
+        "test_only_legacy_allowance"
+    ] is True
+    assert football_legacy["provenance"]["dataset_identity_verification"][
+        "pipeline_backed"
+    ] is False
+    basketball_legacy = br.reconstruct_baseline(
+        "basketball",
+        stripped_basketball,
+        basketball_artifact,
+        test_only_allow_legacy_rows=True,
+        **common,
+    )
+    assert basketball_legacy["status"] == "EVALUATED"
+    assert basketball_legacy["provenance"]["dataset_identity_verification"][
+        "test_only_legacy_allowance"
+    ] is True
+
+
+def test_test_only_allowances_are_distinct_and_reject_partial_metadata():
+    unverified_rows = pipeline.comparator_rows(
+        "football",
+        _export_football(),
+        test_only_allow_unverified_dataset=True,
+    )
+    stripped = _strip_all_pipeline_fields(unverified_rows)
+    football_artifact = _football_artifact()
+    common = {
+        "evaluation_cutoff": "2025-01-09T00:00:00+00:00",
+        "window_start": "2025-01-06T00:00:00+00:00",
+        "resamples": 50,
+        "repository_commit": "test-commit-sha",
+    }
+
+    # The legacy allowance does not allow an unverified authenticated pipeline dataset.
+    with pytest.raises(ValueError, match="unverified dataset source identity"):
+        br.reconstruct_football(
+            unverified_rows,
+            football_artifact,
+            test_only_allow_legacy_rows=True,
+            **common,
+        )
+    # The unverified-dataset allowance does not allow raw legacy rows.
+    with pytest.raises(ValueError, match="raw/legacy comparator rows"):
+        br.reconstruct_football(
+            stripped,
+            football_artifact,
+            test_only_allow_unverified_dataset=True,
+            **common,
+        )
+    # Non-boolean allowances fail closed.
+    for flag in (1, "yes", None):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            br.reconstruct_football(
+                stripped,
+                football_artifact,
+                test_only_allow_legacy_rows=flag,
+                **common,
+            )
+
+    # Partially stripped pipeline markers are malformed metadata and are rejected
+    # even when the test-only legacy allowance is enabled.
+    partial = [
+        {
+            key: value
+            for key, value in row.items()
+            if not key.startswith("_dataset_identity") and not key.startswith("_dataset_test")
+        }
+        for row in unverified_rows
+    ]
+    with pytest.raises(ValueError, match="missing, invalid or mixed"):
+        br.reconstruct_football(
+            partial,
+            football_artifact,
+            test_only_allow_legacy_rows=True,
+            **common,
+        )
+
+    # Synthetic legacy rows still evaluate only through the explicit legacy allowance.
+    legacy = br.reconstruct_football(
+        _strip_all_pipeline_fields(
+            pipeline.comparator_rows("football", _export_football(), test_only_allow_unverified_dataset=True)
+        ),
+        football_artifact,
+        test_only_allow_legacy_rows=True,
+        **common,
+    )
+    assert legacy["status"] == "EVALUATED"
+    assert legacy["provenance"]["dataset_identity_verification"]["test_only_allowance"] is False

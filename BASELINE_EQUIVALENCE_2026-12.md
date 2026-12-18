@@ -109,3 +109,79 @@ The harness is offline and read-only. It does not read or write the production
 database, does not activate, promote, retrain or mutate any model or calibrator,
 does not establish a baseline, and does not change production thresholds,
 provider architecture, or promotion gates.
+
+## 6. Authenticated dataset export manifest (December 2026 hardening)
+
+Finding 1 fixed: `historical_dataset_pipeline.py` now produces an
+`export_manifest` for every export. The manifest is a deterministic canonical
+JSON binding of the complete records checksum, excluded-record checksum,
+identity-snapshot checksum, candidate-artifacts checksum, dataset fingerprint,
+content checksum, schema version, sport, export timestamp, export identity
+(`export_id`), record counts, selection, and source database metadata
+(project, branch, database, role, endpoint and server metadata). The manifest
+identifies a signing `key_id` and carries an HMAC-SHA256 signature computed with
+Python's standard-library `hmac` and `hashlib` over the canonical unsigned
+manifest. No custom cryptographic algorithm is used.
+
+Trust keys are configured outside the exported JSON and outside the repository:
+
+- `FOOTBALL_DATASET_MANIFEST_KEY` and `FOOTBALL_DATASET_MANIFEST_KEY_ID`:
+  signing secret and key identifier used by `build_dataset_export()` and the
+export CLI. Both are required; the secret must be at least 32 UTF-8 bytes.
+- `FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS`: optional JSON object mapping
+  `key_id` to secret for verification and rotation. When absent, verification
+  trusts the single `FOOTBALL_DATASET_MANIFEST_KEY` / `KEY_ID` pair. Values are
+  always read from the process environment or secret store; the export itself
+  is never trusted to supply a key, public key or trust decision.
+
+Key setup, storage and rotation:
+
+1. Generate a high-entropy secret (at least 32 random bytes, encoded as text)
+   in the deployment secret store or operator environment. Never commit it, log
+   it, write it into an export JSON file, or place it in a workflow file.
+2. Export with the active `KEY` / `KEY_ID`. Import, quality reports and the
+   comparator verify with the trusted key set. Production signing and verification
+   environments should receive only the keys they need.
+3. To rotate, add the new `key_id` and secret to
+   `FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS` while keeping the old entry, switch
+   signing to the new key pair, and produce a new export. After old exports are
+   retired, remove the old entry. Verification rejects unknown `key_id` values.
+4. Missing keys, malformed key configuration, short keys, missing manifest
+   fields, export-id mismatches, binding mismatches and invalid signatures all
+   fail closed with `DatasetValidationError`.
+
+Verification occurs twice: during import/validation (`validate_dataset()`,
+`import_dataset_file()`, `build_quality_report()`, `comparator_rows()`) and
+again at the comparator trust boundary (`baseline_reconstruction.py`). The
+comparator requires a `VerifiedDatasetRows` envelope produced by the adapter,
+re-verifies the manifest signature with external trusted keys, checks the sport,
+row count and a comparator-row digest, and rejects raw/legacy rows by default.
+Row-local markers such as `_dataset_event_key` and `_requires_availability` are
+not proof of pipeline provenance; stripped markers cannot turn pipeline rows
+into accepted legacy input.
+
+The two test-only allowances are explicit, disabled by default, and distinct:
+`test_only_allow_unverified_dataset` permits a signed but UNVERIFIED synthetic
+export through the comparator, and `test_only_allow_legacy_rows` permits raw
+synthetic legacy rows only where existing baseline unit tests require them.
+Neither allowance bypasses manifest signature verification, and partial or
+malformed pipeline metadata is rejected even when the legacy allowance is used.
+Synthetic tests configure a test-only key through the same environment
+variables; there is no production bypass flag.
+
+Limitations:
+
+- HMAC is symmetric: anyone who can read the signing secret can create valid
+  manifests. Protection of the secret, key separation and rotation discipline
+  are therefore part of the trust boundary.
+- The manifest authenticates export integrity and the exporter's declared
+  source metadata only when the trusted export process and key are sound. It
+  does not prove that the underlying database rows are correct, that the
+  historical dataset is complete, or that the reconstructed baseline equals the
+  artifact historically deployed as v3.0.0.
+- The comparator's in-process re-verification assumes the Python process and its
+  environment are trusted; it does not defend against arbitrary code execution
+  inside that process.
+- No production export, comparison, training, activation, promotion or database
+  write is performed by this work. All verification tests use synthetic data and
+  isolated temporary SQLite storage.

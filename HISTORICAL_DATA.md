@@ -281,6 +281,22 @@ blocker instead of being classified as malformed. The reconciliation report
 exposes the expected/actual month sets, rejection totals and reasons, consistency
 result and exact promotion blocker.
 
+## Authenticated historical evaluation export manifests
+
+`historical_dataset_pipeline.py` signs every evaluation-dataset export with an
+HMAC-SHA256 `export_manifest` using keys configured only through external
+environment variables (`FOOTBALL_DATASET_MANIFEST_KEY`,
+`FOOTBALL_DATASET_MANIFEST_KEY_ID`, and the optional rotation ring
+`FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS`). The manifest binds the complete
+record, excluded-record, identity-snapshot and candidate-artifact checksums,
+dataset fingerprint, content checksum, schema version, sport, export identity,
+counts and source database metadata. Import, validation, quality reports and
+the offline comparator fail closed when keys or signatures are missing, invalid
+or untrusted; the comparator re-verifies the signed envelope at its boundary and
+rejects raw legacy rows by default. See `BASELINE_EQUIVALENCE_2026-12.md` section
+6 for key setup, storage, rotation and limitations. No production export or
+database write is performed by the offline pipeline.
+
 ## Enrichment field quality
 
 Enrichment completion is measured from usable per-fixture statistics, not row

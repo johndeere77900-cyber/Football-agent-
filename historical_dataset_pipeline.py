@@ -28,6 +28,21 @@ The exported ``records`` can be converted to the in-memory row format expected
 by ``baseline_reconstruction.py`` with ``comparator_rows()``. That adapter
 attaches the validated availability timestamp and does not change the model
 eligibility, competition, or candidate training-cutoff rules of the comparator.
+
+Authenticated trust model
+-------------------------
+Every export carries an ``export_manifest`` signed with HMAC-SHA256 over a
+deterministic canonical binding of the complete records checksum, excluded and
+identity/artifact checksums, dataset fingerprint, content checksum, schema
+version, sport, export identity, counts and source database metadata. The
+signing key and trusted verification keys are read only from external
+environment configuration (``FOOTBALL_DATASET_MANIFEST_KEY`` and
+``FOOTBALL_DATASET_MANIFEST_KEY_ID``, or a rotation key ring in
+``FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS``). JSON flags and checksums alone are
+not authentication. Verification fails closed when keys, manifest fields or the
+signature are missing, invalid or untrusted, and the comparator re-verifies the
+authenticated envelope at its boundary. Raw legacy rows are rejected by default;
+the separate explicit test-only allowances never bypass signature checks.
 """
 
 from __future__ import annotations
@@ -35,6 +50,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import hmac
 import json
 import os
 import sys
@@ -66,6 +82,36 @@ FOOTBALL_FINISHED = frozenset(historical_match_policy.FOOTBALL_FINISHED_STATUSES
 BASKETBALL_FINISHED = frozenset(historical_match_policy.BASKETBALL_FINISHED_STATUSES)
 
 _TARGET_POLICY_VERSION = historical_target_policy.TARGET_POLICY_VERSION
+
+# Authenticated export manifest (see BASELINE_EQUIVALENCE_2026-12.md).
+EXPORT_MANIFEST_VERSION = "historical-dataset-export-manifest-v1"
+EXPORT_MANIFEST_SIGNATURE_ALGORITHM = "HMAC-SHA256"
+MANIFEST_KEY_ENV = "FOOTBALL_DATASET_MANIFEST_KEY"
+MANIFEST_KEY_ID_ENV = "FOOTBALL_DATASET_MANIFEST_KEY_ID"
+MANIFEST_TRUSTED_KEYS_ENV = "FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS"
+MIN_MANIFEST_KEY_BYTES = 32
+_DATASET_IDENTITY_REQUIRED_FIELDS = (
+    "project_id",
+    "branch_id",
+    "database",
+    "role",
+)
+_MANIFEST_BINDING_FIELDS = (
+    "manifest_version",
+    "signature_algorithm",
+    "schema_version",
+    "sport",
+    "exported_at",
+    "dataset_fingerprint",
+    "content_checksum",
+    "records_checksum",
+    "excluded_records_checksum",
+    "identity_snapshot_checksum",
+    "candidate_artifacts_checksum",
+    "counts",
+    "source_database",
+    "selection",
+)
 
 # Stable exclusion reason codes.
 REASON_INVALID_ROW = "INVALID_ROW"
@@ -649,8 +695,256 @@ def dataset_fingerprint(payload: Mapping[str, Any]) -> str:
 
 
 def content_checksum(payload: Mapping[str, Any]) -> str:
-    body = {k: v for k, v in payload.items() if k != "content_checksum"}
+    # The manifest signs content_checksum, so the manifest itself is excluded
+    # from the checksum to avoid a circular dependency. Tampering the manifest
+    # is caught by its own HMAC and by the binding checks in verify_export_manifest.
+    body = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("content_checksum", "export_manifest")
+    }
     return _sha256(body)
+
+
+class VerifiedDatasetRows(list):
+    """Comparator rows carrying an authenticated export-manifest trust result."""
+
+    def __init__(self, rows=(), *, trust_result=None, rows_checksum=None):
+        super().__init__(rows)
+        self.trust_result = trust_result
+        self.rows_checksum = rows_checksum
+
+
+def _rows_checksum(rows: Sequence[Any]) -> str:
+    return _sha256([_jsonable(dict(row)) if isinstance(row, Mapping) else _jsonable(row) for row in rows])
+
+
+def _require_manifest_secret(secret: Any, *, label: str) -> str:
+    if not isinstance(secret, str) or len(secret.encode("utf-8")) < MIN_MANIFEST_KEY_BYTES:
+        raise DatasetValidationError(
+            f"{label} is missing or shorter than {MIN_MANIFEST_KEY_BYTES} UTF-8 bytes."
+        )
+    return secret
+
+
+def _manifest_signing_config() -> Tuple[str, str]:
+    secret = os.environ.get(MANIFEST_KEY_ENV)
+    key_id = _text(os.environ.get(MANIFEST_KEY_ID_ENV))
+    if not secret or key_id is None:
+        raise DatasetValidationError(
+            "dataset export manifest signing key is not configured; set "
+            f"{MANIFEST_KEY_ENV} and {MANIFEST_KEY_ID_ENV} from the external secret store."
+        )
+    return key_id, _require_manifest_secret(secret, label="dataset manifest signing key")
+
+
+def _trusted_manifest_keys() -> Dict[str, str]:
+    if MANIFEST_TRUSTED_KEYS_ENV in os.environ:
+        raw = os.environ.get(MANIFEST_TRUSTED_KEYS_ENV) or ""
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise DatasetValidationError(
+                f"{MANIFEST_TRUSTED_KEYS_ENV} is not valid JSON."
+            ) from exc
+        if not isinstance(parsed, dict) or not parsed:
+            raise DatasetValidationError(
+                f"{MANIFEST_TRUSTED_KEYS_ENV} must be a non-empty JSON object of key_id to secret."
+            )
+        trusted: Dict[str, str] = {}
+        for raw_id, secret in parsed.items():
+            key_id = _text(raw_id)
+            if key_id is None:
+                raise DatasetValidationError(
+                    f"{MANIFEST_TRUSTED_KEYS_ENV} contains an empty key id."
+                )
+            trusted[key_id] = _require_manifest_secret(
+                secret, label=f"trusted manifest key {key_id!r}"
+            )
+        return trusted
+    secret = os.environ.get(MANIFEST_KEY_ENV)
+    key_id = _text(os.environ.get(MANIFEST_KEY_ID_ENV))
+    if not secret or key_id is None:
+        raise DatasetValidationError(
+            "trusted dataset manifest verification key is not configured; set "
+            f"{MANIFEST_KEY_ENV} and {MANIFEST_KEY_ID_ENV} or {MANIFEST_TRUSTED_KEYS_ENV}."
+        )
+    return {key_id: _require_manifest_secret(secret, label="trusted dataset manifest key")}
+
+
+def _manifest_binding(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "manifest_version": EXPORT_MANIFEST_VERSION,
+        "signature_algorithm": EXPORT_MANIFEST_SIGNATURE_ALGORITHM,
+        "schema_version": payload.get("schema_version"),
+        "sport": payload.get("sport"),
+        "exported_at": payload.get("exported_at"),
+        "dataset_fingerprint": payload.get("dataset_fingerprint"),
+        "content_checksum": payload.get("content_checksum"),
+        "records_checksum": _sha256(payload.get("records")),
+        "excluded_records_checksum": _sha256(payload.get("excluded_records")),
+        "identity_snapshot_checksum": _sha256(payload.get("identity_snapshot")),
+        "candidate_artifacts_checksum": _sha256(payload.get("candidate_artifacts")),
+        "counts": _jsonable(payload.get("counts")),
+        "source_database": _jsonable(payload.get("source_database")),
+        "selection": _jsonable(payload.get("selection")),
+    }
+
+
+def _manifest_signature(unsigned_manifest: Mapping[str, Any], secret: str) -> str:
+    message = _canonical_json(unsigned_manifest).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def build_export_manifest(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """Sign a deterministic manifest binding the complete export content."""
+    key_id, secret = _manifest_signing_config()
+    binding = _manifest_binding(payload)
+    export_id = "exp_" + _sha256(binding)
+    manifest = {
+        **binding,
+        "export_id": export_id,
+        "key_id": key_id,
+    }
+    manifest["signature"] = _manifest_signature(manifest, secret)
+    return manifest
+
+
+def _source_identity_verified(source: Any) -> bool:
+    if not isinstance(source, Mapping):
+        return False
+    if source.get("verification_status") != "VERIFIED":
+        return False
+    if source.get("verification_method") != "server_metadata":
+        return False
+    return all(
+        _text(source.get(key)) is not None
+        for key in _DATASET_IDENTITY_REQUIRED_FIELDS
+    )
+
+
+def _verify_manifest_core(manifest: Any) -> Dict[str, Any]:
+    if not isinstance(manifest, Mapping):
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_MISSING: dataset export_manifest is missing or not an object."
+        )
+    required = set(_MANIFEST_BINDING_FIELDS) | {"export_id", "key_id", "signature"}
+    if set(manifest) != required:
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_INVALID: export manifest fields are missing or unexpected."
+        )
+    if manifest.get("manifest_version") != EXPORT_MANIFEST_VERSION:
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_INVALID: export manifest_version is missing or unsupported."
+        )
+    if manifest.get("signature_algorithm") != EXPORT_MANIFEST_SIGNATURE_ALGORITHM:
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_INVALID: export manifest signature_algorithm is missing or unsupported."
+        )
+    if not isinstance(manifest.get("source_database"), Mapping):
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_INVALID: export manifest source_database metadata is invalid."
+        )
+    export_id = manifest.get("export_id")
+    key_id = manifest.get("key_id")
+    if not isinstance(export_id, str) or not export_id.startswith("exp_"):
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_INVALID: export manifest export_id is invalid."
+        )
+    if not isinstance(key_id, str) or not key_id.strip():
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_INVALID: export manifest key_id is invalid."
+        )
+    core = {field: manifest.get(field) for field in _MANIFEST_BINDING_FIELDS}
+    expected_export_id = "exp_" + _sha256(core)
+    if export_id != expected_export_id:
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_INVALID: export_id does not match the manifest binding."
+        )
+    trusted = _trusted_manifest_keys()
+    secret = trusted.get(key_id)
+    if secret is None:
+        raise DatasetValidationError(
+            f"EXPORT_MANIFEST_UNTRUSTED_KEY: key id {key_id!r} is not trusted."
+        )
+    signature = manifest.get("signature")
+    if not isinstance(signature, str) or len(signature) != 64:
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_SIGNATURE_INVALID: export manifest signature is missing or malformed."
+        )
+    unsigned = {key: value for key, value in manifest.items() if key != "signature"}
+    expected_signature = _manifest_signature(unsigned, secret)
+    if not hmac.compare_digest(signature, expected_signature):
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_SIGNATURE_INVALID: export manifest signature is invalid."
+        )
+    return {
+        "manifest_version": manifest["manifest_version"],
+        "signature_algorithm": manifest["signature_algorithm"],
+        "key_id": key_id,
+        "export_id": export_id,
+        "schema_version": manifest["schema_version"],
+        "sport": manifest["sport"],
+        "exported_at": manifest["exported_at"],
+        "dataset_fingerprint": manifest["dataset_fingerprint"],
+        "content_checksum": manifest["content_checksum"],
+        "records_checksum": manifest["records_checksum"],
+        "counts": copy.deepcopy(manifest["counts"]),
+        "source_database": copy.deepcopy(manifest["source_database"]),
+        "source_identity_verified": _source_identity_verified(manifest["source_database"]),
+        "manifest": copy.deepcopy(dict(manifest)),
+    }
+
+
+def verify_export_manifest(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """Verify the manifest HMAC and that it binds this exact dataset content.
+
+    Trusted keys come only from the external environment configuration, never
+    from the exported JSON. Missing or invalid configuration fails closed.
+    """
+    if not isinstance(payload, Mapping):
+        raise DatasetValidationError("dataset payload must be an object")
+    manifest = payload.get("export_manifest")
+    trust = _verify_manifest_core(manifest)
+    expected_binding = _manifest_binding(payload)
+    manifest_core = {
+        field: manifest.get(field) for field in _MANIFEST_BINDING_FIELDS
+    }
+    if _canonical_json(manifest_core) != _canonical_json(expected_binding):
+        raise DatasetValidationError(
+            "EXPORT_MANIFEST_BINDING_MISMATCH: export manifest does not match dataset content."
+        )
+    return trust
+
+
+def verify_verified_dataset_rows(rows: Any, *, sport: Optional[str] = None) -> Dict[str, Any]:
+    """Re-verify an authenticated comparator envelope at the trust boundary."""
+    if not isinstance(rows, VerifiedDatasetRows):
+        raise DatasetValidationError("verified dataset envelope is missing.")
+    trust = getattr(rows, "trust_result", None)
+    if not isinstance(trust, Mapping) or not isinstance(trust.get("manifest"), Mapping):
+        raise DatasetValidationError("verified dataset trust result is malformed.")
+    verified_trust = _verify_manifest_core(trust["manifest"])
+    manifest = trust["manifest"]
+    if sport is not None and manifest.get("sport") != sport:
+        raise DatasetValidationError(
+            f"verified dataset sport {manifest.get('sport')!r} does not match requested sport {sport!r}."
+        )
+    expected_rows_checksum = getattr(rows, "rows_checksum", None)
+    if (
+        not isinstance(expected_rows_checksum, str)
+        or expected_rows_checksum != _rows_checksum(rows)
+    ):
+        raise DatasetValidationError(
+            "verified dataset rows do not match the authenticated comparator envelope."
+        )
+    counts = manifest.get("counts")
+    if not isinstance(counts, Mapping) or counts.get("records") != len(rows):
+        raise DatasetValidationError(
+            "verified dataset row count does not match the authenticated manifest."
+        )
+    verified_trust["rows_checksum"] = expected_rows_checksum
+    return verified_trust
 
 
 def normalize_candidate_artifact_row(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -795,6 +1089,7 @@ def build_dataset_export(
     }
     content["dataset_fingerprint"] = dataset_fingerprint(content)
     content["content_checksum"] = content_checksum(content)
+    content["export_manifest"] = build_export_manifest(content)
     return content
 
 
@@ -1127,7 +1422,7 @@ def validate_dataset(payload: Any) -> Dict[str, Any]:
     for key in (
         "exported_at", "source_database", "selection", "contract", "records",
         "excluded_records", "identity_snapshot", "counts", "dataset_fingerprint",
-        "content_checksum",
+        "content_checksum", "export_manifest",
     ):
         _require(key in payload, f"dataset is missing required field {key!r}")
     _require(
@@ -1175,6 +1470,10 @@ def validate_dataset(payload: Any) -> Dict[str, Any]:
         counts.get("unique_event_keys") == len(seen_keys),
         "dataset unique event key count mismatch",
     )
+    # Verify the authenticated manifest only after structural and content
+    # checks so corrupted content still reports its specific checksum/fingerprint
+    # or record failure, while any forged/missing signature always fails closed.
+    verify_export_manifest(payload)
     return payload
 
 
@@ -1294,6 +1593,7 @@ def build_quality_report(
 ) -> Dict[str, Any]:
     """Build the required dataset-quality report. No model is scored here."""
     dataset = validate_dataset(payload)
+    manifest_trust = verify_export_manifest(dataset)
     sport = dataset["sport"]
     if min_prior_matches is None:
         min_prior_matches = int(getattr(config, "MIN_HISTORICAL_SAMPLE", 5))
@@ -1523,6 +1823,14 @@ def build_quality_report(
             if isinstance(dataset["source_database"], Mapping)
             else "UNVERIFIED"
         ),
+        "export_manifest_verification": {
+            "manifest_version": manifest_trust["manifest_version"],
+            "signature_algorithm": manifest_trust["signature_algorithm"],
+            "key_id": manifest_trust["key_id"],
+            "export_id": manifest_trust["export_id"],
+            "verified": True,
+            "source_identity_verified": manifest_trust["source_identity_verified"],
+        },
     }
     return report
 
@@ -1532,27 +1840,18 @@ def build_quality_report(
 # ---------------------------------------------------------------------------
 
 
-_DATASET_IDENTITY_REQUIRED_FIELDS = (
-    "project_id",
-    "branch_id",
-    "database",
-    "role",
-)
-
-
 def dataset_identity_verified(dataset: Mapping[str, Any]) -> bool:
-    """Return True only for a dataset with server-verified source identity."""
-    source = dataset.get("source_database")
-    if not isinstance(source, Mapping):
+    """True only for a dataset with a valid trusted manifest and VERIFIED identity.
+
+    JSON verification flags alone are not authentication: the export manifest
+    HMAC must verify against externally configured trusted keys and bind this
+    exact dataset content.
+    """
+    try:
+        trust = verify_export_manifest(dataset)
+    except DatasetValidationError:
         return False
-    if source.get("verification_status") != "VERIFIED":
-        return False
-    if source.get("verification_method") != "server_metadata":
-        return False
-    return all(
-        _text(source.get(key)) is not None
-        for key in _DATASET_IDENTITY_REQUIRED_FIELDS
-    )
+    return bool(trust["source_identity_verified"])
 
 
 def comparator_rows(
@@ -1582,7 +1881,8 @@ def comparator_rows(
         raise ValueError(
             f"dataset sport {validated['sport']!r} does not match requested sport {sport!r}."
         )
-    verified = dataset_identity_verified(validated)
+    manifest_trust = verify_export_manifest(validated)
+    verified = bool(manifest_trust["source_identity_verified"])
     if not verified and not test_only_allow_unverified_dataset:
         raise DatasetValidationError(
             "dataset source identity is not VERIFIED; production comparison requires "
@@ -1673,7 +1973,11 @@ def comparator_rows(
                 **verification_metadata,
             }
         rows.append(row)
-    return rows
+    return VerifiedDatasetRows(
+        rows,
+        trust_result=manifest_trust,
+        rows_checksum=_rows_checksum(rows),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1693,7 +1997,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Read-only historical evaluation dataset exporter/importer and "
-            "dataset-quality reporter. This tool never runs model comparisons."
+            "dataset-quality reporter. This tool never runs model comparisons. "
+            "Exports are signed with HMAC-SHA256 using external manifest keys "
+            f"({MANIFEST_KEY_ENV}, {MANIFEST_KEY_ID_ENV}); trusted verification "
+            f"keys may be configured as a rotation ring in {MANIFEST_TRUSTED_KEYS_ENV}."
         )
     )
     sub = parser.add_subparsers(dest="command", required=True)
