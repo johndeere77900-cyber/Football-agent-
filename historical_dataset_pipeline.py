@@ -4,10 +4,12 @@ This module builds an auditable, point-in-time historical evaluation dataset for
 football or basketball from the existing historical tables. It is deliberately
 separate from model training and from model comparison:
 
-* the exporter reads only with SELECT statements on a read-only database
-  session/role;
-* the importer verifies the schema, checksum, dataset fingerprint and every
-  record before the dataset may be used;
+* the exporter reads only with SELECT statements inside a transaction that is
+  verified read-only before any identity or data query, using a dedicated
+  read-only role with no write privilege, ownership or role membership;
+* the authenticated local verification stage verifies the schema, checksum,
+  dataset fingerprint and every record before the dataset may be used, and
+  opens no database connection at all;
 * the quality report describes the dataset and every exclusion;
 * no model is trained, activated, promoted, calibrated, or compared here.
 
@@ -43,6 +45,15 @@ not authentication. Verification fails closed when keys, manifest fields or the
 signature are missing, invalid or untrusted, and the comparator re-verifies the
 authenticated envelope at its boundary. Raw legacy rows are rejected by default;
 the separate explicit test-only allowances never bypass signature checks.
+
+HMAC trust limit
+----------------
+The scheme is symmetric: signing and verification use one shared secret. The
+optional trusted key ring (``FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS``) is a
+rotation convenience, not a verification-only credential. A holder of a trusted
+key can sign a manifest, so protecting a verification secret is equivalent to
+protecting signing authority. Asymmetric signatures are a possible future
+enhancement only; they are not implemented here.
 """
 
 from __future__ import annotations
@@ -1168,6 +1179,90 @@ def _validate_dsn(dsn: Optional[str]) -> str:
     return dsn
 
 
+# Read-only enforcement. The session is set read-only, then the transaction is
+# set read-only, then that state is verified before any identity or data query.
+# Every probe below fails closed: a missing value, an unexpected value or an
+# unreadable probe refuses the export.
+READ_ONLY_CONNECTION_OPTIONS = "-c default_transaction_read_only=on"
+_SET_TRANSACTION_READ_ONLY_SQL = "SET TRANSACTION READ ONLY"
+_TRANSACTION_READ_ONLY_SELECT = (
+    "SELECT coalesce(current_setting('transaction_read_only', true), ''), "
+    "coalesce(current_setting('default_transaction_read_only', true), '')"
+)
+_READ_ONLY_WRITE_PRIVILEGES = (
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+)
+_READ_ONLY_SCHEMA_PRIVILEGES = ("CREATE",)
+_READ_ONLY_SEQUENCE_PRIVILEGES = ("USAGE", "UPDATE")
+
+# One auditable statement that returns one row per detected write capability.
+# It covers the required tables, the public schema, all public sequences, role
+# attributes, role memberships and ownership of the required objects.
+_READ_ONLY_PRIVILEGE_SELECT = (
+    "WITH required_tables AS ("
+    "  SELECT unnest(%s::text[]) AS relname"
+    "),"
+    "table_write_privileges AS ("
+    "  SELECT 'table ' || t.relname || ' ' || p.privilege AS violation"
+    "  FROM required_tables t CROSS JOIN unnest(%s::text[]) AS p(privilege)"
+    "  WHERE has_table_privilege(current_user, t.relname, p.privilege)"
+    "),"
+    "schema_write_privileges AS ("
+    "  SELECT 'schema public ' || p.privilege"
+    "  FROM unnest(%s::text[]) AS p(privilege)"
+    "  WHERE has_schema_privilege(current_user, 'public', p.privilege)"
+    "),"
+    "sequence_write_privileges AS ("
+    "  SELECT 'sequence ' || c.relname || ' ' || p.privilege"
+    "  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+    "  CROSS JOIN unnest(%s::text[]) AS p(privilege)"
+    "  WHERE c.relkind = 'S' AND n.nspname = 'public'"
+    "    AND has_sequence_privilege(c.oid, p.privilege)"
+    "),"
+    "role_attribute_violations AS ("
+    "  SELECT 'role ' || r.rolname || ' ' || a.name"
+    "  FROM pg_roles r"
+    "  CROSS JOIN (VALUES ('SUPERUSER'), ('CREATEROLE'), ('CREATEDB'),"
+    "    ('REPLICATION'), ('BYPASSRLS')) AS a(name)"
+    "  WHERE r.rolname = current_user AND CASE a.name"
+    "    WHEN 'SUPERUSER' THEN r.rolsuper"
+    "    WHEN 'CREATEROLE' THEN r.rolcreaterole"
+    "    WHEN 'CREATEDB' THEN r.rolcreatedb"
+    "    WHEN 'REPLICATION' THEN r.rolreplication"
+    "    ELSE r.rolbypassrls END"
+    "),"
+    "role_membership_violations AS ("
+    "  SELECT 'membership ' || g.rolname"
+    "  FROM pg_auth_members m"
+    "  JOIN pg_roles g ON g.oid = m.roleid"
+    "  JOIN pg_roles u ON u.oid = m.member"
+    "  WHERE u.rolname = current_user AND g.rolname <> current_user"
+    "),"
+    "ownership_violations AS ("
+    "  SELECT 'owner table ' || c.relname"
+    "  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+    "  WHERE c.relname = ANY(%s::text[])"
+    "    AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)"
+    "  UNION ALL SELECT 'owner schema ' || n.nspname"
+    "  FROM pg_namespace n"
+    "  WHERE n.nspname = 'public'"
+    "    AND n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)"
+    ")"
+    "SELECT violation FROM table_write_privileges"
+    " UNION ALL SELECT violation FROM schema_write_privileges"
+    " UNION ALL SELECT violation FROM sequence_write_privileges"
+    " UNION ALL SELECT violation FROM role_attribute_violations"
+    " UNION ALL SELECT violation FROM role_membership_violations"
+    " UNION ALL SELECT violation FROM ownership_violations"
+    " ORDER BY 1"
+)
+
+
 _IDENTITY_METADATA_SELECT = (
     "SELECT current_database(), current_user, "
     "coalesce(inet_server_addr()::text, ''), "
@@ -1244,6 +1339,67 @@ def _verify_connection_identity(
     }
 
 
+def _establish_read_only_transaction(connection: Any, fetch: Any) -> None:
+    """Set and verify read-only mode before any identity or data query.
+
+    Both the driver session and the open transaction must report read-only
+    state. Any failure refuses the export; there is no fallback read-write path.
+    """
+    try:
+        connection.read_only = True
+    except Exception:
+        raise DatasetValidationError(
+            "read-only session could not be established; export refused."
+        ) from None
+    if getattr(connection, "read_only", False) is not True:
+        raise DatasetValidationError(
+            "read-only session could not be established; export refused."
+        )
+    try:
+        fetch(_SET_TRANSACTION_READ_ONLY_SQL)
+    except DatasetValidationError:
+        raise
+    except Exception:
+        raise DatasetValidationError(
+            "read-only transaction could not be established; export refused."
+        ) from None
+    rows = fetch(_TRANSACTION_READ_ONLY_SELECT)
+    if not rows or not isinstance(rows[0], (list, tuple)) or len(rows[0]) != 2:
+        raise DatasetValidationError(
+            "transaction read-only state could not be verified; export refused."
+        )
+    transaction_state = _text(rows[0][0])
+    default_state = _text(rows[0][1])
+    if transaction_state != "on" or default_state != "on":
+        raise DatasetValidationError(
+            "transaction is not read-only "
+            f"(transaction_read_only={transaction_state!r}, "
+            f"default_transaction_read_only={default_state!r}); export refused."
+        )
+
+
+def _assert_read_only_privileges(fetch: Any, tables: Sequence[str]) -> None:
+    """Refuse the export when the session role can write or owns any object."""
+    table_names = list(tables)
+    rows = fetch(
+        _READ_ONLY_PRIVILEGE_SELECT,
+        (
+            table_names,
+            list(_READ_ONLY_WRITE_PRIVILEGES),
+            list(_READ_ONLY_SCHEMA_PRIVILEGES),
+            list(_READ_ONLY_SEQUENCE_PRIVILEGES),
+            table_names,
+        ),
+    )
+    violations = sorted(str(row[0]) for row in rows if row and row[0])
+    if violations:
+        raise DatasetValidationError(
+            "read-only role can write or owns required objects: "
+            + ", ".join(violations)
+            + "; export refused."
+        )
+
+
 def export_from_connection(
     sport: str,
     connection: Any,
@@ -1256,19 +1412,19 @@ def export_from_connection(
 ) -> Dict[str, Any]:
     """Export one sport through an already-open read-only connection.
 
-    The connection is never committed. Only SELECT statements are executed.
+    Read-only mode is established and verified before any query that reads
+    identity or data. The connection is never committed and is rolled back.
     """
     if sport not in SUPPORTED_SPORTS:
         raise ValueError(f"unsupported sport: {sport!r}")
-    try:
-        connection.read_only = True
-    except Exception:
-        pass
 
     def _fetch(sql: str, params: Tuple[Any, ...] = ()) -> List[Tuple[Any, ...]]:
         with connection.cursor() as cur:
             cur.execute(sql, params)
             return list(cur.fetchall())
+
+    _establish_read_only_transaction(connection, _fetch)
+    _assert_read_only_privileges(_fetch, DEFAULT_DATABASE_IDENTITY["tables"])
 
     expected = {
         "project_id": DEFAULT_DATABASE_IDENTITY["project_id"],
@@ -1354,7 +1510,9 @@ def export_from_dsn(
     except ImportError as exc:  # pragma: no cover - dependency is in requirements
         raise DatasetValidationError("psycopg is required for Neon export.") from exc
     try:
-        connection = psycopg.connect(url, autocommit=False)
+        connection = psycopg.connect(
+            url, autocommit=False, options=READ_ONLY_CONNECTION_OPTIONS
+        )
     except Exception:
         # Never echo a connection string or chained driver message.
         raise DatasetValidationError("Read-only database connection failed.") from None
@@ -1373,7 +1531,7 @@ def export_from_dsn(
 
 
 # ---------------------------------------------------------------------------
-# Import validation
+# Authenticated local dataset verification (no database connection)
 # ---------------------------------------------------------------------------
 
 
@@ -1539,7 +1697,12 @@ def validate_dataset(payload: Any) -> Dict[str, Any]:
     return payload
 
 
-def import_dataset_file(path: str | Path) -> Dict[str, Any]:
+def verify_dataset_file(path: str | Path) -> Dict[str, Any]:
+    """Run authenticated local verification on an exported dataset file.
+
+    This stage reads one local file only. It never opens a database connection,
+    imports rows or persists anything.
+    """
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
@@ -1549,6 +1712,15 @@ def import_dataset_file(path: str | Path) -> Dict[str, Any]:
     except ValueError as exc:
         raise DatasetValidationError("dataset file is not valid JSON") from exc
     return validate_dataset(payload)
+
+
+def import_dataset_file(path: str | Path) -> Dict[str, Any]:
+    """Compatibility alias for :func:`verify_dataset_file`.
+
+    The old name suggested a database import. This function never imports into
+    a database; it only verifies a local file. Use ``verify_dataset_file``.
+    """
+    return verify_dataset_file(path)
 
 
 def write_dataset_file(payload: Mapping[str, Any], path: str | Path) -> None:
@@ -2060,8 +2232,9 @@ def _parse_int_list(value: Optional[str]) -> Optional[List[int]]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Read-only historical evaluation dataset exporter/importer and "
-            "dataset-quality reporter. This tool never runs model comparisons. "
+            "Read-only historical evaluation dataset exporter, authenticated "
+            "local verifier and dataset-quality reporter. This tool never runs "
+            "model comparisons and never imports into a database. "
             "Exports are signed with HMAC-SHA256 using external manifest keys "
             f"({MANIFEST_KEY_ENV}, {MANIFEST_KEY_ID_ENV}); trusted verification "
             f"keys may be configured as a rotation ring in {MANIFEST_TRUSTED_KEYS_ENV}."
@@ -2081,12 +2254,19 @@ def _build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--seasons", default=None)
     export_parser.add_argument("--expected-role", default="football_audit_ro")
 
-    import_parser = sub.add_parser("import", help="Validate an export and write a quality report.")
-    import_parser.add_argument("--path", required=True)
-    import_parser.add_argument("--out", required=True)
-    import_parser.add_argument("--candidate-version", default=None)
-    import_parser.add_argument("--candidate-training-cutoff", default=None)
-    import_parser.add_argument("--min-prior-matches", type=int, default=None)
+    verify_parser = sub.add_parser(
+        "verify",
+        aliases=["import"],
+        help=(
+            "Authenticated local verification of an export file plus a quality "
+            "report. No database connection is made."
+        ),
+    )
+    verify_parser.add_argument("--path", required=True)
+    verify_parser.add_argument("--out", required=True)
+    verify_parser.add_argument("--candidate-version", default=None)
+    verify_parser.add_argument("--candidate-training-cutoff", default=None)
+    verify_parser.add_argument("--min-prior-matches", type=int, default=None)
     return parser
 
 
@@ -2121,7 +2301,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     try:
-        dataset = import_dataset_file(args.path)
+        dataset = verify_dataset_file(args.path)
         report = build_quality_report(
             dataset,
             candidate_version=args.candidate_version,
@@ -2129,7 +2309,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_prior_matches=args.min_prior_matches,
         )
     except DatasetValidationError as exc:
-        print(f"IMPORT_REJECTED: {exc}", file=sys.stderr)
+        print(f"VERIFICATION_REJECTED: {exc}", file=sys.stderr)
         return 3
     Path(args.out).write_text(
         json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",

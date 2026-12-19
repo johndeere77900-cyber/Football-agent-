@@ -150,8 +150,9 @@ Key setup, storage and rotation:
    fields, export-id mismatches, binding mismatches and invalid signatures all
    fail closed with `DatasetValidationError`.
 
-Verification occurs twice: during import/validation (`validate_dataset()`,
-`import_dataset_file()`, `build_quality_report()`, `comparator_rows()`) and
+Verification occurs twice: during authenticated local dataset verification
+(`validate_dataset()`, `verify_dataset_file()`, `build_quality_report()`,
+`comparator_rows()`) and
 again at the comparator trust boundary (`baseline_reconstruction.py`). The comparator requires a `VerifiedDatasetRows` envelope produced by the adapter,
 re-verifies the manifest signature with external trusted keys, regenerates the
 exact comparator rows from the authenticated source payload, and rejects any
@@ -160,6 +161,13 @@ sport, row count and the source manifest, and rejects raw/legacy rows by default
 Row-local markers such as `_dataset_event_key` and `_requires_availability` are
 not proof of pipeline provenance; stripped markers cannot turn pipeline rows
 into accepted legacy input.
+
+The export enforces read-only access itself: it sets the session read-only,
+opens a transaction, sets and verifies `transaction_read_only=on` and
+`default_transaction_read_only=on`, then refuses the export if the role holds a
+write privilege on the required tables, the public schema or any public
+sequence, a write-capable role attribute, any role membership or ownership of a
+required object. The exporter never commits and always rolls back.
 
 The two test-only allowances are explicit, disabled by default, and distinct:
 `test_only_allow_unverified_dataset` permits a signed but UNVERIFIED synthetic
@@ -174,7 +182,11 @@ Limitations:
 
 - HMAC is symmetric: anyone who can read the signing secret can create valid
   manifests. Protection of the secret, key separation and rotation discipline
-  are therefore part of the trust boundary.
+  are therefore part of the trust boundary. The trusted key ring is not a
+  verification-only credential: each trusted entry is also a signing key, so
+  protecting a verification secret is equivalent to protecting signing
+  authority. Asymmetric signatures are a possible future enhancement only and
+  are not implemented; the crypto scheme is unchanged.
 - The manifest authenticates export integrity and the exporter's declared
   source metadata only when the trusted export process and key are sound. It
   does not prove that the underlying database rows are correct, that the

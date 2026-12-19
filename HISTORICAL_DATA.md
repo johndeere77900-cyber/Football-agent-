@@ -290,12 +290,28 @@ environment variables (`FOOTBALL_DATASET_MANIFEST_KEY`,
 `FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS`). The manifest binds the complete
 record, excluded-record, identity-snapshot and candidate-artifact checksums,
 dataset fingerprint, content checksum, schema version, sport, export identity,
-counts and source database metadata. Import, validation, quality reports and
-the offline comparator fail closed when keys or signatures are missing, invalid
-or untrusted; the comparator re-verifies the signed envelope at its boundary and
-rejects raw legacy rows by default. See `BASELINE_EQUIVALENCE_2026-12.md` section
-6 for key setup, storage, rotation and limitations. No production export or
-database write is performed by the offline pipeline.
+counts and source database metadata.
+
+The pipeline has four separate stages: read-only export, authenticated local
+dataset verification, baseline reconstruction, and future production
+persistence. The local stage is verification, not database import: it reads one
+local file, opens no database connection and persists nothing. The CLI command
+is `verify` (`import` remains a compatibility alias, and
+`import_dataset_file()` remains an alias for `verify_dataset_file()`).
+
+The export refuses to run unless the session and its transaction are both
+read-only before any identity or data query, and unless the role has no write
+privilege on the required tables, the public schema or any public sequence, no
+write-capable role attribute, no role membership and no ownership of the
+required objects. A failed read-only setup fails closed; there is no read-write
+fallback.
+
+Verification, validation, quality reports and the offline comparator fail closed
+when keys or signatures are missing, invalid or untrusted; the comparator
+re-verifies the signed envelope at its boundary and rejects raw legacy rows by
+default. See `BASELINE_EQUIVALENCE_2026-12.md` section 6 for key setup, storage,
+rotation and limitations. No production export or database write is performed by
+the offline pipeline, and `.github/workflows/dataset_export.yml` is manual only.
 
 ## Enrichment field quality
 
