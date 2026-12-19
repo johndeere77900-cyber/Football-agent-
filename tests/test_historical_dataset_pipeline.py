@@ -759,6 +759,7 @@ def _fake_export_connection(
     default_transaction_read_only="on",
     privilege_violations=(),
     read_only_error=None,
+    statement_errors=None,
 ):
     default_metadata = (
         "neondb",
@@ -774,6 +775,7 @@ def _fake_export_connection(
         identity_rows = _football_identity_rows(rows)
 
     violations = list(privilege_violations)
+    errors = dict(statement_errors or {})
 
     class FakeCursor:
         def __init__(self, connection):
@@ -788,6 +790,9 @@ def _fake_export_connection(
 
         def execute(self, sql, params=()):
             self.connection.executed.append((sql.strip(), tuple(params)))
+            for marker, error in errors.items():
+                if marker in sql:
+                    raise error
             if sql.strip().startswith("SET TRANSACTION READ ONLY"):
                 self._rows = []
             elif "transaction_read_only" in sql and "current_database()" not in sql:
@@ -865,7 +870,8 @@ def test_mocked_exporter_uses_read_only_transaction_and_never_commits():
         index for index, sql in enumerate(statements) if "current_database()" in sql
     )
     data_index = next(
-        index for index, sql in enumerate(statements) if "FROM historical_fixtures" in sql
+        index for index, sql in enumerate(statements)
+        if "FROM public.historical_fixtures" in sql
     )
     assert read_only_index < identity_index < data_index
     # SELECT and read-only setup only; no write statement is ever issued.
@@ -2115,9 +2121,10 @@ def test_transaction_read_only_state_disabled_fails_closed():
     ):
         pipeline.export_from_connection("football", connection)
     statements = [sql for sql, _ in connection.executed]
-    assert not any("FROM historical_fixtures" in sql for sql in statements)
+    assert not any("FROM public.historical_fixtures" in sql for sql in statements)
     assert not any("current_database()" in sql for sql in statements)
     assert connection.commit_called is False
+    assert connection.rollback_called is True
 
 
 def test_default_transaction_read_only_disabled_fails_closed():
@@ -2127,8 +2134,9 @@ def test_default_transaction_read_only_disabled_fails_closed():
     ):
         pipeline.export_from_connection("football", connection)
     statements = [sql for sql, _ in connection.executed]
-    assert not any("FROM historical_fixtures" in sql for sql in statements)
+    assert not any("FROM public.historical_fixtures" in sql for sql in statements)
     assert not any("current_database()" in sql for sql in statements)
+    assert connection.rollback_called is True
 
 
 def test_write_privilege_on_required_object_fails_closed():
@@ -2149,9 +2157,173 @@ def test_write_privilege_on_required_object_fails_closed():
     for violation in violations:
         assert violation in str(excinfo.value)
     statements = [sql for sql, _ in connection.executed]
-    assert not any("FROM historical_fixtures" in sql for sql in statements)
+    assert not any("FROM public.historical_fixtures" in sql for sql in statements)
     assert not any("current_database()" in sql for sql in statements)
     assert connection.commit_called is False
+    assert connection.rollback_called is True
+
+
+def test_nested_role_membership_and_inherited_attributes_are_detected():
+    nested = [
+        "inherited membership level 1 mid_reader",
+        "inherited membership level 2 elevated_writer",
+        "inherited role elevated_writer CREATEDB",
+        "role football_audit_ro SUPERUSER",
+    ]
+    connection = _fake_export_connection(privilege_violations=nested)
+    with pytest.raises(
+        pipeline.DatasetValidationError,
+        match="read-only role can write or owns required objects",
+    ) as excinfo:
+        pipeline.export_from_connection("football", connection)
+    for violation in nested:
+        assert violation in str(excinfo.value)
+    assert connection.rollback_called is True
+    sql, params = next(
+        (sql, params)
+        for sql, params in connection.executed
+        if "has_table_privilege" in sql
+    )
+    upper = sql.upper()
+    # Membership is recursive, not one level deep.
+    assert upper.startswith("WITH RECURSIVE")
+    assert "ROLE_CLOSURE" in upper
+    assert "PG_AUTH_MEMBERS" in upper
+    assert "C.DEPTH + 1" in upper
+    assert "INHERITED ROLE " in upper
+    assert "INHERITED MEMBERSHIP LEVEL " in upper
+    # The probe is a single read-only statement with schema-qualified tables.
+    assert params[0] == list(pipeline.REQUIRED_TABLE_IDENTITIES)
+    assert all("." in identity for identity in params[0])
+
+
+def test_write_privileges_outside_public_schema_fail_closed():
+    violations = [
+        "table audit_scratch.raw_fixtures INSERT",
+        "sequence audit_scratch.raw_fixtures_id_seq USAGE",
+        "schema audit_scratch CREATE",
+        "owner schema audit_scratch",
+        "owner table audit_scratch.raw_fixtures",
+    ]
+    connection = _fake_export_connection(privilege_violations=violations)
+    with pytest.raises(
+        pipeline.DatasetValidationError,
+        match="read-only role can write or owns required objects",
+    ) as excinfo:
+        pipeline.export_from_connection("football", connection)
+    for violation in violations:
+        assert violation in str(excinfo.value)
+    sql = next(
+        sql for sql, _ in connection.executed if "has_table_privilege" in sql
+    )
+    upper = sql.upper()
+    # The sweep covers every non-system schema, not only public.
+    assert "PG_NAMESPACE" in upper
+    assert "N.NSPNAME NOT IN ('PG_CATALOG', 'INFORMATION_SCHEMA')" in upper
+    assert "HAS_SCHEMA_PRIVILEGE" in upper
+    assert "HAS_SEQUENCE_PRIVILEGE" in upper
+    assert "RELOWNER IN (SELECT ROLE_OID FROM ROLE_CLOSURE)" in upper
+    assert connection.rollback_called is True
+
+
+def test_required_tables_are_schema_qualified_and_resolved():
+    assert pipeline.REQUIRED_TABLE_IDENTITIES == (
+        "public.historical_fixtures",
+        "public.historical_basketball_games",
+        "public.team_identities",
+        "public.model_artifacts",
+    )
+    assert pipeline.DEFAULT_DATABASE_IDENTITY["tables"] == list(
+        pipeline.REQUIRED_TABLE_IDENTITIES
+    )
+    connection = _fake_export_connection()
+    pipeline.export_from_connection("football", connection)
+    statements = [sql for sql, _ in connection.executed]
+    data_sql = next(
+        sql for sql in statements if "public.historical_fixtures" in sql
+    )
+    assert "FROM public.historical_fixtures" in data_sql
+    identity_sql = next(sql for sql in statements if "team_identities" in sql)
+    assert "FROM public.team_identities" in identity_sql
+    artifact_sql = next(sql for sql in statements if "model_artifacts" in sql)
+    assert "FROM public.model_artifacts" in artifact_sql
+    probe = next(sql for sql in statements if "has_table_privilege" in sql)
+    assert "to_regclass" in probe
+    assert "position('.' in t.identity)" in probe
+    assert "unqualified required table" in probe
+    assert connection.rollback_called is True
+
+    missing = _fake_export_connection(
+        privilege_violations=["missing required table public.model_artifacts"]
+    )
+    with pytest.raises(
+        pipeline.DatasetValidationError, match="missing required table"
+    ):
+        pipeline.export_from_connection("football", missing)
+    assert missing.rollback_called is True
+
+    unqualified = _fake_export_connection(
+        privilege_violations=["unqualified required table historical_fixtures"]
+    )
+    with pytest.raises(
+        pipeline.DatasetValidationError, match="unqualified required table"
+    ):
+        pipeline.export_from_connection("football", unqualified)
+    assert unqualified.rollback_called is True
+
+
+def test_every_export_failure_stage_rolls_back():
+    # 1. read-only session setup
+    setup = _fake_export_connection(
+        read_only_error=RuntimeError("driver refused read-only mode")
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="read-only session"):
+        pipeline.export_from_connection("football", setup)
+    assert setup.rollback_called is True
+    assert setup.commit_called is False
+
+    # 2. transaction read-only state
+    transaction = _fake_export_connection(transaction_read_only="off")
+    with pytest.raises(pipeline.DatasetValidationError, match="transaction is not read-only"):
+        pipeline.export_from_connection("football", transaction)
+    assert transaction.rollback_called is True
+    assert transaction.commit_called is False
+
+    # 3. privilege check
+    privileges = _fake_export_connection(
+        privilege_violations=["schema public CREATE"]
+    )
+    with pytest.raises(pipeline.DatasetValidationError, match="read-only role can write"):
+        pipeline.export_from_connection("football", privileges)
+    assert privileges.rollback_called is True
+    assert privileges.commit_called is False
+
+    # 4. identity metadata check
+    identity = _fake_export_connection(metadata=("neondb", "football_audit_ro"))
+    with pytest.raises(pipeline.DatasetValidationError, match="metadata could not be read"):
+        pipeline.export_from_connection("football", identity)
+    assert identity.rollback_called is True
+    assert identity.commit_called is False
+
+    # 5. identity SELECT failure
+    identity_select = _fake_export_connection(
+        statement_errors={"current_database()": RuntimeError("identity select failed")}
+    )
+    with pytest.raises(RuntimeError, match="identity select failed"):
+        pipeline.export_from_connection("football", identity_select)
+    assert identity_select.rollback_called is True
+    assert identity_select.commit_called is False
+
+    # 6. dataset SELECT failure
+    data_select = _fake_export_connection(
+        statement_errors={
+            "FROM public.historical_fixtures": RuntimeError("data select failed")
+        }
+    )
+    with pytest.raises(RuntimeError, match="data select failed"):
+        pipeline.export_from_connection("football", data_select)
+    assert data_select.rollback_called is True
+    assert data_select.commit_called is False
 
 
 def test_mocked_dsn_connection_is_started_read_only_and_never_commits(monkeypatch):

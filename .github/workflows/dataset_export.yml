@@ -65,6 +65,21 @@ jobs:
     environment: read-only-export
 
     steps:
+      - name: Enforce approved production ref
+        # A production export may only run from the approved main branch. Any
+        # other ref - a feature branch, a tag or a detached ref - is refused
+        # before a secret is read or a database connection is opened.
+        env:
+          REQUESTED_REF: ${{ github.ref }}
+          APPROVED_REF: refs/heads/main
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED_REF" != "$APPROVED_REF" ]; then
+            echo "ERROR: production export is only allowed on $APPROVED_REF (requested: $REQUESTED_REF)."
+            exit 1
+          fi
+          echo "Approved ref confirmed: $REQUESTED_REF."
+
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

@@ -76,17 +76,25 @@ import time_utils
 DATASET_SCHEMA_VERSION = "historical-evaluation-dataset-v1"
 SUPPORTED_SPORTS = ("football", "basketball")
 
+# Required objects are matched by their schema-qualified identity so a table of
+# the same name in another schema can never stand in for the exported object.
+REQUIRED_SCHEMA = "public"
+REQUIRED_TABLES = (
+    "historical_fixtures",
+    "historical_basketball_games",
+    "team_identities",
+    "model_artifacts",
+)
+REQUIRED_TABLE_IDENTITIES = tuple(
+    f"{REQUIRED_SCHEMA}.{name}" for name in REQUIRED_TABLES
+)
+
 DEFAULT_DATABASE_IDENTITY = {
     "project_id": "dark-hall-82163232",
     "branch_id": "br-long-mountain-b5zwly7k",
     "database": "neondb",
     "role": "football_audit_ro",
-    "tables": [
-        "historical_fixtures",
-        "historical_basketball_games",
-        "team_identities",
-        "model_artifacts",
-    ],
+    "tables": list(REQUIRED_TABLE_IDENTITIES),
 }
 
 FOOTBALL_FINISHED = frozenset(historical_match_policy.FOOTBALL_FINISHED_STATUSES)
@@ -154,22 +162,22 @@ _FOOTBALL_SELECT = (
     "SELECT fixture_id, source, league_id, season, kickoff_at, status_short, "
     "home_team_id, away_team_id, canonical_home_id, canonical_away_id, "
     "home_team, away_team, home_goals, away_goals, raw_json, fetched_at "
-    "FROM historical_fixtures"
+    "FROM public.historical_fixtures"
 )
 _BASKETBALL_SELECT = (
     "SELECT game_id, source, league_id, season, game_date, status_short, "
     "home_team_id, away_team_id, home_team, away_team, home_points, away_points, "
     "raw_json, fetched_at "
-    "FROM historical_basketball_games"
+    "FROM public.historical_basketball_games"
 )
 _IDENTITY_SELECT = (
     "SELECT sport, canonical_id, provider, provider_team_id, normalized_name, "
-    "display_name, league_id FROM team_identities WHERE sport = %s "
+    "display_name, league_id FROM public.team_identities WHERE sport = %s "
     "ORDER BY canonical_id, provider, provider_team_id"
 )
 _ARTIFACT_SELECT = (
     "SELECT version, sport, status, training_cutoff, dataset_fingerprint, "
-    "feature_version, created_at FROM model_artifacts WHERE sport = %s "
+    "feature_version, created_at FROM public.model_artifacts WHERE sport = %s "
     "ORDER BY version"
 )
 _FOOTBALL_FIELDS = (
@@ -1200,36 +1208,75 @@ _READ_ONLY_WRITE_PRIVILEGES = (
 _READ_ONLY_SCHEMA_PRIVILEGES = ("CREATE",)
 _READ_ONLY_SEQUENCE_PRIVILEGES = ("USAGE", "UPDATE")
 
+# Object sweeps skip the PostgreSQL system and internal schemas only.
+_SYSTEM_SCHEMA_FILTER = (
+    "n.nspname NOT IN ('pg_catalog', 'information_schema') "
+    "AND left(n.nspname, 3) <> 'pg_'"
+)
+
 # One auditable statement that returns one row per detected write capability.
-# It covers the required tables, the public schema, all public sequences, role
-# attributes, role memberships and ownership of the required objects.
+# The role closure follows role membership recursively, so nested memberships
+# and privileges inherited through them are detected. The sweep covers every
+# relation, schema and sequence in every non-system schema, ownership by the
+# session role or by any role it inherits, and the required tables by their
+# schema-qualified identity.
 _READ_ONLY_PRIVILEGE_SELECT = (
-    "WITH required_tables AS ("
-    "  SELECT unnest(%s::text[]) AS relname"
+    "WITH RECURSIVE role_closure AS ("
+    "  SELECT r.oid AS role_oid, r.rolname, 0 AS depth"
+    "  FROM pg_roles r WHERE r.rolname = current_user"
+    "  UNION"
+    "  SELECT g.oid, g.rolname, c.depth + 1"
+    "  FROM role_closure c"
+    "  JOIN pg_auth_members m ON m.member = c.role_oid"
+    "  JOIN pg_roles g ON g.oid = m.roleid"
+    "  WHERE c.depth < 32"
+    "),"
+    "required_tables AS ("
+    "  SELECT t.identity, to_regclass(t.identity) AS relid,"
+    "    position('.' in t.identity) > 0 AS qualified"
+    "  FROM unnest(%s::text[]) AS t(identity)"
+    "),"
+    "required_table_violations AS ("
+    "  SELECT 'unqualified required table ' || identity AS violation"
+    "  FROM required_tables WHERE NOT qualified"
+    "  UNION ALL SELECT 'missing required table ' || identity AS violation"
+    "  FROM required_tables WHERE qualified AND relid IS NULL"
     "),"
     "table_write_privileges AS ("
-    "  SELECT 'table ' || t.relname || ' ' || p.privilege AS violation"
-    "  FROM required_tables t CROSS JOIN unnest(%s::text[]) AS p(privilege)"
-    "  WHERE has_table_privilege(current_user, t.relname, p.privilege)"
+    "  SELECT 'table ' || n.nspname || '.' || c.relname || ' ' || p.privilege"
+    "    AS violation"
+    "  FROM pg_class c"
+    "  JOIN pg_namespace n ON n.oid = c.relnamespace"
+    "  CROSS JOIN unnest(%s::text[]) AS p(privilege)"
+    "  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+    "    AND " + _SYSTEM_SCHEMA_FILTER + ""
+    "    AND has_table_privilege(c.oid, p.privilege)"
     "),"
     "schema_write_privileges AS ("
-    "  SELECT 'schema public ' || p.privilege"
-    "  FROM unnest(%s::text[]) AS p(privilege)"
-    "  WHERE has_schema_privilege(current_user, 'public', p.privilege)"
+    "  SELECT 'schema ' || n.nspname || ' ' || p.privilege AS violation"
+    "  FROM pg_namespace n"
+    "  CROSS JOIN unnest(%s::text[]) AS p(privilege)"
+    "  WHERE " + _SYSTEM_SCHEMA_FILTER + ""
+    "    AND has_schema_privilege(current_user, n.oid, p.privilege)"
     "),"
     "sequence_write_privileges AS ("
-    "  SELECT 'sequence ' || c.relname || ' ' || p.privilege"
-    "  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+    "  SELECT 'sequence ' || n.nspname || '.' || c.relname || ' ' || p.privilege"
+    "    AS violation"
+    "  FROM pg_class c"
+    "  JOIN pg_namespace n ON n.oid = c.relnamespace"
     "  CROSS JOIN unnest(%s::text[]) AS p(privilege)"
-    "  WHERE c.relkind = 'S' AND n.nspname = 'public'"
+    "  WHERE c.relkind = 'S'"
+    "    AND " + _SYSTEM_SCHEMA_FILTER + ""
     "    AND has_sequence_privilege(c.oid, p.privilege)"
     "),"
     "role_attribute_violations AS ("
-    "  SELECT 'role ' || r.rolname || ' ' || a.name"
-    "  FROM pg_roles r"
+    "  SELECT (CASE WHEN c.depth = 0 THEN 'role ' ELSE 'inherited role ' END)"
+    "    || c.rolname || ' ' || a.name AS violation"
+    "  FROM role_closure c"
+    "  JOIN pg_roles r ON r.oid = c.role_oid"
     "  CROSS JOIN (VALUES ('SUPERUSER'), ('CREATEROLE'), ('CREATEDB'),"
     "    ('REPLICATION'), ('BYPASSRLS')) AS a(name)"
-    "  WHERE r.rolname = current_user AND CASE a.name"
+    "  WHERE CASE a.name"
     "    WHEN 'SUPERUSER' THEN r.rolsuper"
     "    WHEN 'CREATEROLE' THEN r.rolcreaterole"
     "    WHEN 'CREATEDB' THEN r.rolcreatedb"
@@ -1237,23 +1284,26 @@ _READ_ONLY_PRIVILEGE_SELECT = (
     "    ELSE r.rolbypassrls END"
     "),"
     "role_membership_violations AS ("
-    "  SELECT 'membership ' || g.rolname"
-    "  FROM pg_auth_members m"
-    "  JOIN pg_roles g ON g.oid = m.roleid"
-    "  JOIN pg_roles u ON u.oid = m.member"
-    "  WHERE u.rolname = current_user AND g.rolname <> current_user"
+    "  SELECT (CASE WHEN c.depth = 1 THEN 'membership '"
+    "    ELSE 'inherited membership level ' || c.depth || ' ' END) || c.rolname"
+    "    AS violation"
+    "  FROM role_closure c"
+    "  WHERE c.depth > 0"
     "),"
     "ownership_violations AS ("
-    "  SELECT 'owner table ' || c.relname"
-    "  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
-    "  WHERE c.relname = ANY(%s::text[])"
-    "    AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)"
+    "  SELECT 'owner table ' || n.nspname || '.' || c.relname AS violation"
+    "  FROM pg_class c"
+    "  JOIN pg_namespace n ON n.oid = c.relnamespace"
+    "  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')"
+    "    AND " + _SYSTEM_SCHEMA_FILTER + ""
+    "    AND c.relowner IN (SELECT role_oid FROM role_closure)"
     "  UNION ALL SELECT 'owner schema ' || n.nspname"
     "  FROM pg_namespace n"
-    "  WHERE n.nspname = 'public'"
-    "    AND n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)"
+    "  WHERE " + _SYSTEM_SCHEMA_FILTER + ""
+    "    AND n.nspowner IN (SELECT role_oid FROM role_closure)"
     ")"
-    "SELECT violation FROM table_write_privileges"
+    "SELECT violation FROM required_table_violations"
+    " UNION ALL SELECT violation FROM table_write_privileges"
     " UNION ALL SELECT violation FROM schema_write_privileges"
     " UNION ALL SELECT violation FROM sequence_write_privileges"
     " UNION ALL SELECT violation FROM role_attribute_violations"
@@ -1379,16 +1429,20 @@ def _establish_read_only_transaction(connection: Any, fetch: Any) -> None:
 
 
 def _assert_read_only_privileges(fetch: Any, tables: Sequence[str]) -> None:
-    """Refuse the export when the session role can write or owns any object."""
-    table_names = list(tables)
+    """Refuse the export when the session role can write or owns any object.
+
+    Role membership is followed recursively, so an elevated privilege inherited
+    through a nested membership refuses the export too. Required tables must be
+    given and resolved by schema-qualified identity.
+    """
+    table_identities = list(tables)
     rows = fetch(
         _READ_ONLY_PRIVILEGE_SELECT,
         (
-            table_names,
+            table_identities,
             list(_READ_ONLY_WRITE_PRIVILEGES),
             list(_READ_ONLY_SCHEMA_PRIVILEGES),
             list(_READ_ONLY_SEQUENCE_PRIVILEGES),
-            table_names,
         ),
     )
     violations = sorted(str(row[0]) for row in rows if row and row[0])
@@ -1400,9 +1454,10 @@ def _assert_read_only_privileges(fetch: Any, tables: Sequence[str]) -> None:
         )
 
 
-def export_from_connection(
+def _export_with_fetch(
     sport: str,
     connection: Any,
+    fetch: Any,
     *,
     expected_role: str = "football_audit_ro",
     expected_identity: Optional[Mapping[str, Any]] = None,
@@ -1410,21 +1465,9 @@ def export_from_connection(
     seasons: Optional[Sequence[int]] = None,
     exported_at: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Export one sport through an already-open read-only connection.
-
-    Read-only mode is established and verified before any query that reads
-    identity or data. The connection is never committed and is rolled back.
-    """
-    if sport not in SUPPORTED_SPORTS:
-        raise ValueError(f"unsupported sport: {sport!r}")
-
-    def _fetch(sql: str, params: Tuple[Any, ...] = ()) -> List[Tuple[Any, ...]]:
-        with connection.cursor() as cur:
-            cur.execute(sql, params)
-            return list(cur.fetchall())
-
-    _establish_read_only_transaction(connection, _fetch)
-    _assert_read_only_privileges(_fetch, DEFAULT_DATABASE_IDENTITY["tables"])
+    """Run the read-only export steps; the caller owns the rollback."""
+    _establish_read_only_transaction(connection, fetch)
+    _assert_read_only_privileges(fetch, REQUIRED_TABLE_IDENTITIES)
 
     expected = {
         "project_id": DEFAULT_DATABASE_IDENTITY["project_id"],
@@ -1434,7 +1477,7 @@ def export_from_connection(
     }
     if expected_identity:
         expected.update(_jsonable(dict(expected_identity)))
-    identity = _verify_connection_identity(_fetch, expected)
+    identity = _verify_connection_identity(fetch, expected)
     current_role = identity["role"]
 
     if sport == "football":
@@ -1459,30 +1502,71 @@ def export_from_connection(
         predicates.append(f"season IN ({placeholders})")
         params.extend(clean_seasons)
     sql = base_sql + (" WHERE " + " AND ".join(predicates) if predicates else "") + order_sql
-    rows = [dict(zip(fields, row)) for row in _fetch(sql, tuple(params))]
+    rows = [dict(zip(fields, row)) for row in fetch(sql, tuple(params))]
 
     identity_rows = [
         dict(zip(_IDENTITY_FIELDS, row))
-        for row in _fetch(_IDENTITY_SELECT, (sport,))
+        for row in fetch(_IDENTITY_SELECT, (sport,))
     ]
     artifact_rows = [
         dict(zip(_ARTIFACT_FIELDS, row))
-        for row in _fetch(_ARTIFACT_SELECT, (sport,))
+        for row in fetch(_ARTIFACT_SELECT, (sport,))
     ]
     selection = {
         "sport": sport,
         "competition_ids": [int(v) for v in competition_ids] if competition_ids else None,
         "seasons": [int(v) for v in seasons] if seasons else None,
     }
+    # The caller rolls back in a finally block, so no path commits.
+    return build_dataset_export(
+        sport,
+        rows,
+        identity_rows,
+        artifact_rows,
+        exported_at=exported_at,
+        database_identity=identity,
+        selection=selection,
+    )
+
+
+def export_from_connection(
+    sport: str,
+    connection: Any,
+    *,
+    expected_role: str = "football_audit_ro",
+    expected_identity: Optional[Mapping[str, Any]] = None,
+    competition_ids: Optional[Sequence[int]] = None,
+    seasons: Optional[Sequence[int]] = None,
+    exported_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export one sport through an already-open read-only connection.
+
+    Read-only mode is established and verified before any query that reads
+    identity or data. Nothing is ever committed. The connection is rolled back
+    in a finally block, so every failure path - read-only setup, privilege
+    check, identity check, any SELECT and payload construction - rolls back.
+    """
+    if sport not in SUPPORTED_SPORTS:
+        raise ValueError(f"unsupported sport: {sport!r}")
+
+    def _fetch(sql: str, params: Tuple[Any, ...] = ()) -> List[Tuple[Any, ...]]:
+        with connection.cursor() as cur:
+            cur.execute(sql, params)
+            # A SET statement returns no records; psycopg raises on fetchall().
+            if getattr(cur, "description", ()) is None:
+                return []
+            return list(cur.fetchall())
+
     try:
-        return build_dataset_export(
+        return _export_with_fetch(
             sport,
-            rows,
-            identity_rows,
-            artifact_rows,
+            connection,
+            _fetch,
+            expected_role=expected_role,
+            expected_identity=expected_identity,
+            competition_ids=competition_ids,
+            seasons=seasons,
             exported_at=exported_at,
-            database_identity=identity,
-            selection=selection,
         )
     finally:
         try:

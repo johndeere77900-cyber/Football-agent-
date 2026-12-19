@@ -301,10 +301,15 @@ is `verify` (`import` remains a compatibility alias, and
 
 The export refuses to run unless the session and its transaction are both
 read-only before any identity or data query, and unless the role has no write
-privilege on the required tables, the public schema or any public sequence, no
-write-capable role attribute, no role membership and no ownership of the
-required objects. A failed read-only setup fails closed; there is no read-write
-fallback.
+privilege on any relation, schema or sequence in any non-system schema, no
+write-capable role attribute, no role membership - direct or nested - and no
+ownership of any non-system object. The role closure is followed recursively, so
+an elevated privilege inherited through a nested membership also refuses the
+export. The required tables are matched by their schema-qualified identity
+(`public.historical_fixtures`, `public.historical_basketball_games`,
+`public.team_identities`, `public.model_artifacts`) and the data statements use
+the same qualified names. A failed read-only setup fails closed; there is no
+read-write fallback.
 
 Verification, validation, quality reports and the offline comparator fail closed
 when keys or signatures are missing, invalid or untrusted; the comparator
