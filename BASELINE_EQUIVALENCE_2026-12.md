@@ -167,13 +167,19 @@ opens a transaction, sets and verifies `transaction_read_only=on` and
 `default_transaction_read_only=on`, then refuses the export if the role holds a
 write privilege on any relation, schema or sequence in any non-system schema, a
 write-capable role attribute, any direct or nested role membership or ownership
-of a non-system object. Role membership is followed recursively, so a privilege
-inherited through a nested membership is detected. The required tables are
-matched by schema-qualified identity
+of a non-system object, or database-level `TEMP` privilege on the exported
+database. Role membership is followed recursively, so a privilege inherited
+through a nested membership is detected. `TEMP` is checked with
+`has_database_privilege`, so a direct grant, an inherited grant and a grant to
+`PUBLIC` are all detected; PostgreSQL grants `TEMP` to `PUBLIC` by default, so
+the read-only role owner must revoke it on the exported database. The required
+tables are matched by schema-qualified identity
 (`public.historical_fixtures`, `public.historical_basketball_games`,
 `public.team_identities`, `public.model_artifacts`). The exporter never commits
 and always rolls back, including when read-only setup, the privilege check, the
-identity check or any SELECT fails.
+identity check or any SELECT fails. Rollback failure fails closed: a completed
+export is refused when its rollback fails, and a failed export keeps its original
+exception, with the rollback failure attached as a note.
 
 The two test-only allowances are explicit, disabled by default, and distinct:
 `test_only_allow_unverified_dataset` permits a signed but UNVERIFIED synthetic

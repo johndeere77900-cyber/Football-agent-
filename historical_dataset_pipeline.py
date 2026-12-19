@@ -1218,8 +1218,10 @@ _SYSTEM_SCHEMA_FILTER = (
 # The role closure follows role membership recursively, so nested memberships
 # and privileges inherited through them are detected. The sweep covers every
 # relation, schema and sequence in every non-system schema, ownership by the
-# session role or by any role it inherits, and the required tables by their
-# schema-qualified identity.
+# session role or by any role it inherits, the required tables by their
+# schema-qualified identity, and database-level TEMP privilege. TEMP comes from
+# has_database_privilege, so direct grants, grants inherited through role
+# membership and grants to PUBLIC are all detected.
 _READ_ONLY_PRIVILEGE_SELECT = (
     "WITH RECURSIVE role_closure AS ("
     "  SELECT r.oid AS role_oid, r.rolname, 0 AS depth"
@@ -1269,6 +1271,12 @@ _READ_ONLY_PRIVILEGE_SELECT = (
     "    AND " + _SYSTEM_SCHEMA_FILTER + ""
     "    AND has_sequence_privilege(c.oid, p.privilege)"
     "),"
+    "database_temp_privileges AS ("
+    "  SELECT 'database ' || d.datname || ' TEMP' AS violation"
+    "  FROM pg_database d"
+    "  WHERE d.datname = current_database()"
+    "    AND has_database_privilege(current_user, d.oid, 'TEMP')"
+    "),"
     "role_attribute_violations AS ("
     "  SELECT (CASE WHEN c.depth = 0 THEN 'role ' ELSE 'inherited role ' END)"
     "    || c.rolname || ' ' || a.name AS violation"
@@ -1306,6 +1314,7 @@ _READ_ONLY_PRIVILEGE_SELECT = (
     " UNION ALL SELECT violation FROM table_write_privileges"
     " UNION ALL SELECT violation FROM schema_write_privileges"
     " UNION ALL SELECT violation FROM sequence_write_privileges"
+    " UNION ALL SELECT violation FROM database_temp_privileges"
     " UNION ALL SELECT violation FROM role_attribute_violations"
     " UNION ALL SELECT violation FROM role_membership_violations"
     " UNION ALL SELECT violation FROM ownership_violations"
@@ -1432,7 +1441,9 @@ def _assert_read_only_privileges(fetch: Any, tables: Sequence[str]) -> None:
     """Refuse the export when the session role can write or owns any object.
 
     Role membership is followed recursively, so an elevated privilege inherited
-    through a nested membership refuses the export too. Required tables must be
+    through a nested membership refuses the export too. Database-level TEMP is
+    checked with ``has_database_privilege``, so a direct grant, an inherited
+    grant and a grant to PUBLIC all refuse the export. Required tables must be
     given and resolved by schema-qualified identity.
     """
     table_identities = list(tables)
@@ -1542,9 +1553,11 @@ def export_from_connection(
     """Export one sport through an already-open read-only connection.
 
     Read-only mode is established and verified before any query that reads
-    identity or data. Nothing is ever committed. The connection is rolled back
-    in a finally block, so every failure path - read-only setup, privilege
-    check, identity check, any SELECT and payload construction - rolls back.
+    identity or data. Nothing is ever committed. Every path - read-only setup,
+    privilege check, identity check, any SELECT and payload construction -
+    attempts a rollback. Rollback failure fails closed: a completed export is
+    refused when its rollback fails, and a failed export keeps its original
+    exception, with the rollback failure attached as an exception note.
     """
     if sport not in SUPPORTED_SPORTS:
         raise ValueError(f"unsupported sport: {sport!r}")
@@ -1558,7 +1571,7 @@ def export_from_connection(
             return list(cur.fetchall())
 
     try:
-        return _export_with_fetch(
+        result = _export_with_fetch(
             sport,
             connection,
             _fetch,
@@ -1568,11 +1581,27 @@ def export_from_connection(
             seasons=seasons,
             exported_at=exported_at,
         )
-    finally:
+    except BaseException as export_error:
         try:
             connection.rollback()
-        except Exception:
-            pass
+        except BaseException as rollback_error:
+            # Keep the original export exception and type, surface the rollback
+            # failure as a note and as the exception context, and never report
+            # success. There is no commit and no read-write fallback.
+            export_error.add_note(
+                "read-only export rollback failed; export refused: "
+                f"{rollback_error!r}"
+            )
+            raise export_error
+        raise
+    try:
+        connection.rollback()
+    except BaseException as rollback_error:
+        raise DatasetValidationError(
+            "read-only export rollback failed; export refused: "
+            f"{rollback_error!r}"
+        ) from rollback_error
+    return result
 
 
 def export_from_dsn(

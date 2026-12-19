@@ -305,11 +305,18 @@ privilege on any relation, schema or sequence in any non-system schema, no
 write-capable role attribute, no role membership - direct or nested - and no
 ownership of any non-system object. The role closure is followed recursively, so
 an elevated privilege inherited through a nested membership also refuses the
-export. The required tables are matched by their schema-qualified identity
-(`public.historical_fixtures`, `public.historical_basketball_games`,
-`public.team_identities`, `public.model_artifacts`) and the data statements use
-the same qualified names. A failed read-only setup fails closed; there is no
-read-write fallback.
+export. The role must also hold no database-level `TEMP` privilege on the
+exported database, whether granted directly, inherited through a membership or
+held through `PUBLIC`; PostgreSQL grants `TEMP` to `PUBLIC` by default, so the
+read-only role owner must run `REVOKE TEMP ON DATABASE <database> FROM PUBLIC`
+and grant nothing back. The required tables are matched by their
+schema-qualified identity (`public.historical_fixtures`,
+`public.historical_basketball_games`, `public.team_identities`,
+`public.model_artifacts`) and the data statements use the same qualified names.
+A failed read-only setup fails closed; there is no read-write fallback. The
+exporter never commits, and a failed rollback fails closed: a completed export
+is refused when its rollback fails, and a failed export keeps its original
+exception with the rollback failure attached as a note.
 
 Verification, validation, quality reports and the offline comparator fail closed
 when keys or signatures are missing, invalid or untrusted; the comparator

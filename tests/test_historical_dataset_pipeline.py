@@ -760,6 +760,7 @@ def _fake_export_connection(
     privilege_violations=(),
     read_only_error=None,
     statement_errors=None,
+    rollback_error=None,
 ):
     default_metadata = (
         "neondb",
@@ -847,6 +848,8 @@ def _fake_export_connection(
 
         def rollback(self):
             self.rollback_called = True
+            if rollback_error is not None:
+                raise rollback_error
 
         def commit(self):
             self.commit_called = True
@@ -867,7 +870,7 @@ def test_mocked_exporter_uses_read_only_transaction_and_never_commits():
         index for index, sql in enumerate(statements) if "transaction_read_only" in sql
     )
     identity_index = next(
-        index for index, sql in enumerate(statements) if "current_database()" in sql
+        index for index, sql in enumerate(statements) if "inet_server_addr()" in sql
     )
     data_index = next(
         index for index, sql in enumerate(statements)
@@ -2158,7 +2161,7 @@ def test_write_privilege_on_required_object_fails_closed():
         assert violation in str(excinfo.value)
     statements = [sql for sql, _ in connection.executed]
     assert not any("FROM public.historical_fixtures" in sql for sql in statements)
-    assert not any("current_database()" in sql for sql in statements)
+    assert not any("inet_server_addr()" in sql for sql in statements)
     assert connection.commit_called is False
     assert connection.rollback_called is True
 
@@ -2272,6 +2275,57 @@ def test_required_tables_are_schema_qualified_and_resolved():
     assert unqualified.rollback_called is True
 
 
+def test_database_temp_privilege_fails_closed():
+    connection = _fake_export_connection(
+        privilege_violations=["database neondb TEMP"]
+    )
+    with pytest.raises(
+        pipeline.DatasetValidationError,
+        match="read-only role can write or owns required objects",
+    ) as excinfo:
+        pipeline.export_from_connection("football", connection)
+    assert "database neondb TEMP" in str(excinfo.value)
+    probe = next(
+        sql for sql, _ in connection.executed if "has_table_privilege" in sql
+    )
+    assert "has_database_privilege" in probe
+    assert "'TEMP'" in probe
+    assert connection.rollback_called is True
+    assert connection.commit_called is False
+
+
+def test_rollback_failure_on_successful_export_fails_closed():
+    connection = _fake_export_connection(
+        rollback_error=RuntimeError("rollback refused")
+    )
+    with pytest.raises(
+        pipeline.DatasetValidationError, match="rollback failed; export refused"
+    ) as excinfo:
+        pipeline.export_from_connection("football", connection)
+    assert "rollback refused" in str(excinfo.value)
+    assert connection.rollback_called is True
+    assert connection.commit_called is False
+
+
+def test_rollback_failure_on_failed_export_keeps_original_exception():
+    connection = _fake_export_connection(
+        statement_errors={
+            "FROM public.historical_fixtures": RuntimeError("data select failed")
+        },
+        rollback_error=RuntimeError("rollback refused"),
+    )
+    with pytest.raises(RuntimeError, match="data select failed") as excinfo:
+        pipeline.export_from_connection("football", connection)
+    notes = getattr(excinfo.value, "__notes__", [])
+    assert any(
+        "rollback failed; export refused" in note
+        and "rollback refused" in note
+        for note in notes
+    ), notes
+    assert connection.rollback_called is True
+    assert connection.commit_called is False
+
+
 def test_every_export_failure_stage_rolls_back():
     # 1. read-only session setup
     setup = _fake_export_connection(
@@ -2307,7 +2361,7 @@ def test_every_export_failure_stage_rolls_back():
 
     # 5. identity SELECT failure
     identity_select = _fake_export_connection(
-        statement_errors={"current_database()": RuntimeError("identity select failed")}
+        statement_errors={"inet_server_addr()": RuntimeError("identity select failed")}
     )
     with pytest.raises(RuntimeError, match="identity select failed"):
         pipeline.export_from_connection("football", identity_select)
