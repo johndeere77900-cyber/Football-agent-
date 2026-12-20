@@ -1,0 +1,161 @@
+name: Offline Baseline Reconstruction
+
+# Dedicated, read-only offline workflow. It exports authenticated historical
+# datasets through the approved read-only mechanism, verifies them, retrieves
+# frozen candidate artifacts without activating or promoting them, and runs
+# candidate-versus-incumbent reconstruction independently for football and
+# basketball. No database writes, retraining, activation or promotion occur.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_training_cutoff:
+        description: 'Candidate training cutoff (UTC, ISO-8601)'
+        required: true
+        default: '2026-12-20T09:28:43Z'
+      evaluation_cutoff:
+        description: 'Evaluation window end (UTC, ISO-8601). Defaults to now.'
+        required: false
+        default: ''
+      window_start:
+        description: 'Evaluation window start (UTC, ISO-8601). Optional.'
+        required: false
+        default: ''
+      seasons:
+        description: 'Season years, space separated'
+        required: true
+        default: '2024 2025'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-baseline-reconstruction-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  reconstruct:
+    name: Offline baseline reconstruction
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: dataset-verification
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Fail closed when trusted verification keys are missing
+        env:
+          TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TRUSTED_KEYS" ]; then
+            echo "ERROR: FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS is not set."
+            exit 1
+          fi
+          echo "Trusted verification keys are present. No key value is printed."
+
+      - name: Export football dataset (read-only)
+        env:
+          FOOTBALL_AUDIT_RO_DSN: ${{ secrets.FOOTBALL_AUDIT_RO_DSN }}
+          FOOTBALL_DATASET_MANIFEST_KEY: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY }}
+          FOOTBALL_DATASET_MANIFEST_KEY_ID: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY_ID }}
+          SEASONS: ${{ inputs.seasons }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/dataset
+          SEASONS_ARG="$(echo "$SEASONS" | xargs | tr ' ' ',')"
+          python3 historical_dataset_pipeline.py export \
+            --sport football --dsn-env FOOTBALL_AUDIT_RO_DSN \
+            --expected-role football_audit_ro --seasons "$SEASONS_ARG" \
+            --out artifacts/dataset/football-export.json
+
+      - name: Export basketball dataset (read-only)
+        env:
+          FOOTBALL_AUDIT_RO_DSN: ${{ secrets.FOOTBALL_AUDIT_RO_DSN }}
+          FOOTBALL_DATASET_MANIFEST_KEY: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY }}
+          FOOTBALL_DATASET_MANIFEST_KEY_ID: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY_ID }}
+          SEASONS: ${{ inputs.seasons }}
+        run: |
+          set -euo pipefail
+          SEASONS_ARG="$(echo "$SEASONS" | xargs | tr ' ' ',')"
+          python3 historical_dataset_pipeline.py export \
+            --sport basketball --dsn-env FOOTBALL_AUDIT_RO_DSN \
+            --expected-role football_audit_ro --seasons "$SEASONS_ARG" \
+            --out artifacts/dataset/basketball-export.json
+
+      - name: Verify datasets (authenticated, no DB)
+        env:
+          FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
+          CUTOFF: ${{ inputs.candidate_training_cutoff }}
+        run: |
+          set -euo pipefail
+          python3 historical_dataset_pipeline.py verify \
+            --path artifacts/dataset/football-export.json \
+            --candidate-training-cutoff "$CUTOFF" \
+            --out artifacts/verification/football-quality.json
+          python3 historical_dataset_pipeline.py verify \
+            --path artifacts/dataset/basketball-export.json \
+            --candidate-training-cutoff "$CUTOFF" \
+            --out artifacts/verification/basketball-quality.json
+
+      - name: Retrieve frozen candidate artifacts (read-only)
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/candidates
+          python3 - <<'PY'
+          import json, os
+          import model_training as mt
+          for sport in ("football", "basketball"):
+              arts = [a for a in mt.list_artifacts(sport) if a.get("status") == "candidate"]
+              if not arts:
+                  raise SystemExit(f"no candidate artifact for {sport}")
+              # Use the latest candidate by created_at/version ordering already returned.
+              art = arts[0]
+              with open(f"artifacts/candidates/{sport}-candidate.json", "w", encoding="utf-8") as fh:
+                  json.dump(art, fh, ensure_ascii=False, indent=2, sort_keys=True)
+                  fh.write("\n")
+              print(f"{sport}: {art.get('version')}")
+          PY
+
+      - name: Run offline reconstruction
+        env:
+          FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
+          CUTOFF: ${{ inputs.candidate_training_cutoff }}
+          EVAL_CUTOFF: ${{ inputs.evaluation_cutoff }}
+          WINDOW_START: ${{ inputs.window_start }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/reconstruction
+          ARGS=(--football-dataset artifacts/dataset/football-export.json
+                --basketball-dataset artifacts/dataset/basketball-export.json
+                --football-artifact artifacts/candidates/football-candidate.json
+                --basketball-artifact artifacts/candidates/basketball-candidate.json
+                --candidate-training-cutoff "$CUTOFF"
+                --out-dir artifacts/reconstruction)
+          if [ -n "$EVAL_CUTOFF" ]; then ARGS+=(--evaluation-cutoff "$EVAL_CUTOFF"); fi
+          if [ -n "$WINDOW_START" ]; then ARGS+=(--window-start "$WINDOW_START"); fi
+          python3 offline_baseline_reconstruction.py "${ARGS[@]}"
+
+      - name: Upload reconstruction report
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-reconstruction-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/reconstruction/
+          if-no-files-found: error
+          retention-days: 30
