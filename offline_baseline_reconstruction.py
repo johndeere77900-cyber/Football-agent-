@@ -364,6 +364,14 @@ def _run_one_sport(
     provenance["candidate_identity_verification"] = identity
     provenance["candidate_source_database_verification"] = database
     provenance["candidate_artifact_unchanged"] = True
+    # The selected artifact ID and the dataset selection are always recorded,
+    # per sport, so the report shows exactly what was evaluated.
+    report["candidate_artifact_id"] = identity.get("candidate_version") or artifact.get(
+        "version"
+    )
+    report["dataset_selection"] = (
+        copy.deepcopy(source.get("selection")) if source is not None else None
+    )
     return report
 
 
@@ -373,14 +381,23 @@ def _resolve_artifact(
     bundle_trust: Optional[Mapping[str, Any]],
     version: Optional[str],
 ) -> Dict[str, Any]:
+    """Resolve one sport's candidate and refuse any other sport's artifact."""
     if explicit is not None:
-        return _load_artifact(explicit)
-    if bundle_trust is None:
+        artifact = _load_artifact(explicit)
+    elif bundle_trust is None:
         raise ValueError(
             f"{sport} candidate artifact is required; provide a signed candidate "
             "bundle or an explicit artifact."
         )
-    return retrieval.select_candidate(bundle_trust, sport, version=version)
+    else:
+        artifact = retrieval.select_candidate(bundle_trust, sport, version=version)
+    selected_sport = artifact.get("sport")
+    if selected_sport != sport:
+        raise ValueError(
+            f"{sport} reconstruction refused a candidate artifact whose sport is "
+            f"{selected_sport!r}; a candidate is never applied to another sport."
+        )
+    return artifact
 
 
 def run_offline_reconstruction(
@@ -390,6 +407,8 @@ def run_offline_reconstruction(
     candidate_bundle: Any = None,
     football_artifact: Any = None,
     basketball_artifact: Any = None,
+    football_candidate_version: Optional[str] = None,
+    basketball_candidate_version: Optional[str] = None,
     candidate_version: Optional[str] = None,
     evaluation_cutoff: Optional[str] = None,
     window_start: Optional[str] = None,
@@ -417,8 +436,11 @@ def run_offline_reconstruction(
         window_start = kwargs.get("evaluation_start") or kwargs.get("start")
     if out_dir is None:
         out_dir = output_dir or kwargs.get("output") or kwargs.get("outdir")
-    if candidate_version is None:
-        candidate_version = kwargs.get("version")
+    if candidate_version is not None:
+        raise ValueError(
+            "candidate_version applied to both sports is not supported; use "
+            "football_candidate_version and basketball_candidate_version."
+        )
     if candidate_training_cutoff is None:
         candidate_training_cutoff = kwargs.get("candidate_cutoff")
 
@@ -439,12 +461,21 @@ def run_offline_reconstruction(
     if candidate_bundle is not None:
         bundle_trust = retrieval.verify_candidate_bundle(_load_json(candidate_bundle))
 
+    # Each sport selects its own candidate. A football artifact is never used
+    # for basketball and the reverse is also refused.
+    requested_versions = {
+        "football": football_candidate_version,
+        "basketball": basketball_candidate_version,
+    }
     artifacts = {
         "football": _resolve_artifact(
-            "football", football_artifact, bundle_trust, candidate_version
+            "football", football_artifact, bundle_trust, requested_versions["football"]
         ),
         "basketball": _resolve_artifact(
-            "basketball", basketball_artifact, bundle_trust, candidate_version
+            "basketball",
+            basketball_artifact,
+            bundle_trust,
+            requested_versions["basketball"],
         ),
     }
 
@@ -527,6 +558,21 @@ def run_offline_reconstruction(
         ),
         "evaluation_window": {"start": window_start, "end": evaluation_cutoff},
         "evaluation_date_range": {"start": window_start, "end": evaluation_cutoff},
+        "candidates": {
+            sport: {
+                "artifact_id": artifacts[sport].get("version"),
+                "sport": artifacts[sport].get("sport"),
+                "feature_version": artifacts[sport].get("feature_version"),
+                "training_cutoff": artifacts[sport].get("training_cutoff"),
+                "dataset_fingerprint": artifacts[sport].get("dataset_fingerprint"),
+                "requested_version": requested_versions.get(sport),
+            }
+            for sport in sports_reports
+        },
+        "dataset_selection": {
+            sport: report.get("dataset_selection")
+            for sport, report in sports_reports.items()
+        },
         "decisions": decisions,
         "sports": sports_reports,
         "summary": {
@@ -582,7 +628,14 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         prov = rep.get("provenance", {}) or {}
         identity = prov.get("candidate_identity_verification", {}) or {}
         cand = prov.get("candidate_artifact", {}) or {}
-        lines.append(f"- Candidate artifact ID: `{cand.get('version')}`")
+        lines.append(
+            f"- Candidate artifact ID: `{rep.get('candidate_artifact_id') or cand.get('version')}`"
+        )
+        selection = rep.get("dataset_selection") or {}
+        lines.append(
+            "- Dataset selection: seasons "
+            f"`{selection.get('seasons')}`, competitions `{selection.get('competition_ids')}`"
+        )
         lines.append(f"- Candidate fingerprint: `{cand.get('dataset_fingerprint')}`")
         lines.append(f"- Candidate identity: `{identity.get('status')}`")
         lines.append(f"- Training cutoff: `{prov.get('candidate_training_cutoff')}`")
@@ -619,7 +672,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--candidate-bundle", default=None)
     parser.add_argument("--football-artifact", default=None)
     parser.add_argument("--basketball-artifact", default=None)
-    parser.add_argument("--candidate-version", default=None)
+    parser.add_argument("--football-candidate-version", default=None)
+    parser.add_argument("--basketball-candidate-version", default=None)
     parser.add_argument("--evaluation-cutoff", default=None)
     parser.add_argument("--window-start", default=None)
     parser.add_argument("--candidate-training-cutoff", default=None)
@@ -640,7 +694,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             candidate_bundle=args.candidate_bundle,
             football_artifact=args.football_artifact,
             basketball_artifact=args.basketball_artifact,
-            candidate_version=args.candidate_version,
+            football_candidate_version=args.football_candidate_version,
+            basketball_candidate_version=args.basketball_candidate_version,
             evaluation_cutoff=args.evaluation_cutoff,
             window_start=args.window_start,
             candidate_training_cutoff=args.candidate_training_cutoff,

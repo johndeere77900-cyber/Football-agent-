@@ -6,6 +6,7 @@ only; they never connect to Neon and never read a real secret.
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 
@@ -32,15 +33,23 @@ def _signing_env(monkeypatch):
     monkeypatch.delenv(pipeline.MANIFEST_TRUSTED_KEYS_ENV, raising=False)
 
 
-def _artifact_row(version="football-candidate-test", sport="football", status="candidate"):
+def _artifact_row(
+    version="football-candidate-test",
+    sport="football",
+    status="candidate",
+    *,
+    created_at="2026-12-20T09:28:43+00:00",
+    training_cutoff="2026-12-20T09:28:43+00:00",
+    params=None,
+):
     return (
         version,
         sport,
         status,
-        "2026-12-20T09:28:43+00:00",
-        "2026-12-20T09:28:43+00:00",
-        "candidate-football-fingerprint",
-        json.dumps(PARAMS),
+        created_at,
+        training_cutoff,
+        f"candidate-{sport}-fingerprint",
+        json.dumps(PARAMS if params is None else params),
         None,
         "features-v1",
     )
@@ -87,7 +96,15 @@ def _connection(
                 self._rows = [metadata]
             elif "model_artifacts" in sql:
                 sport = params[0] if params else None
-                self._rows = [row for row in rows if row[1] == sport]
+                matched = [row for row in rows if row[1] == sport]
+                if "AND version = %s" in sql:
+                    version = params[1] if len(params) > 1 else None
+                    self._rows = [row for row in matched if row[0] == version]
+                else:
+                    # The index query carries no parameter payload.
+                    self._rows = [
+                        (row[0], row[1], row[2], row[3]) for row in matched
+                    ]
             else:
                 self._rows = []
 
@@ -235,3 +252,159 @@ def test_untampered_bundle_round_trip_is_deterministic():
         connection=_connection(), retrieved_at=bundle["retrieved_at"]
     )
     assert bundle == again
+
+
+# ---------------------------------------------------------------------------
+# Independent per-sport candidate selection
+# ---------------------------------------------------------------------------
+
+
+def _multi_candidate_rows():
+    """Two football candidates and one basketball candidate."""
+    return [
+        _artifact_row(
+            "football-old",
+            "football",
+            created_at="2026-12-10T00:00:00+00:00",
+            training_cutoff="2026-12-09T00:00:00+00:00",
+            params={"kind": "football_old", "marker": "old-payload"},
+        ),
+        _artifact_row(
+            "football-new",
+            "football",
+            created_at="2026-12-20T09:28:43+00:00",
+            params={"kind": "football_new", "marker": "new-payload"},
+        ),
+        _artifact_row(
+            "basketball-new",
+            "basketball",
+            created_at="2026-11-03T00:00:00+00:00",
+            training_cutoff="2026-11-03T00:00:00+00:00",
+            params={"kind": "basketball_new", "marker": "basketball-payload"},
+        ),
+    ]
+
+
+def test_candidate_selection_is_independent_per_sport():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    bundle = retrieval.retrieve_candidate_bundle(connection=connection)
+    trust = retrieval.verify_candidate_bundle(bundle)
+
+    football = retrieval.select_candidate(trust, "football")
+    basketball = retrieval.select_candidate(trust, "basketball")
+    assert football["version"] == "football-new"
+    assert basketball["version"] == "basketball-new"
+    # Only the selected artifact per sport is bundled.
+    assert [item["version"] for item in trust["artifacts"]] == [
+        "football-new",
+        "basketball-new",
+    ]
+    assert trust["selection"]["football"]["mode"] == "latest"
+    assert trust["selection"]["football"]["available_candidates"] == 2
+    assert trust["selection"]["basketball"]["available_candidates"] == 1
+
+
+def test_explicit_versions_are_selected_per_sport():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    bundle = retrieval.retrieve_candidate_bundle(
+        connection=connection,
+        versions={"football": "football-old", "basketball": "basketball-new"},
+    )
+    trust = retrieval.verify_candidate_bundle(bundle)
+    assert retrieval.select_candidate(trust, "football")["version"] == "football-old"
+    assert retrieval.select_candidate(trust, "basketball")["version"] == "basketball-new"
+    assert trust["selection"]["football"]["mode"] == "explicit"
+    assert trust["selection"]["basketball"]["mode"] == "explicit"
+
+
+def test_wrong_sport_candidate_version_is_rejected():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    with pytest.raises(retrieval.CandidateRetrievalError, match="was not found"):
+        retrieval.retrieve_candidate_bundle(
+            connection=connection, versions={"basketball": "football-new"}
+        )
+
+
+def test_missing_candidate_version_is_rejected():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    with pytest.raises(retrieval.CandidateRetrievalError, match="was not found"):
+        retrieval.retrieve_candidate_bundle(
+            connection=connection, versions={"football": "no-such-version"}
+        )
+
+
+def test_ambiguous_candidate_version_is_rejected():
+    rows = _multi_candidate_rows() + [
+        _artifact_row(
+            "football-new",
+            "football",
+            created_at="2026-12-20T09:28:43+00:00",
+        )
+    ]
+    connection = _connection(artifact_rows=rows)
+    with pytest.raises(retrieval.CandidateRetrievalError, match="ambiguous"):
+        retrieval.retrieve_candidate_bundle(
+            connection=connection, versions={"football": "football-new"}
+        )
+
+
+def test_ambiguous_newest_candidate_is_rejected():
+    rows = _multi_candidate_rows() + [
+        _artifact_row(
+            "football-tied",
+            "football",
+            created_at="2026-12-20T09:28:43+00:00",
+        )
+    ]
+    connection = _connection(artifact_rows=rows)
+    with pytest.raises(retrieval.CandidateRetrievalError, match="ambiguous"):
+        retrieval.retrieve_candidate_bundle(connection=connection)
+
+
+def test_only_selected_candidate_payloads_enter_the_bundle():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    bundle = retrieval.retrieve_candidate_bundle(
+        connection=connection, versions={"football": "football-new"}
+    )
+    serialized = json.dumps(bundle, sort_keys=True)
+    # The unselected historical payload never leaves the database.
+    assert "old-payload" not in serialized
+    assert "football-old" not in serialized
+    assert bundle["artifacts"][0]["params"]["marker"] == "new-payload"
+    assert len(bundle["artifacts"]) == 2
+
+
+def test_tampered_selection_is_rejected():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    bundle = retrieval.retrieve_candidate_bundle(connection=connection)
+    retrieval.verify_candidate_bundle(bundle)
+    bundle["selection"]["football"]["version"] = "football-old"
+    with pytest.raises(retrieval.CandidateRetrievalError, match="bundle"):
+        retrieval.verify_candidate_bundle(bundle)
+
+
+def test_resigned_duplicate_sport_bundle_is_rejected():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    bundle = retrieval.retrieve_candidate_bundle(connection=connection)
+    duplicate = copy.deepcopy(bundle["artifacts"][0])
+    duplicate["version"] = "football-extra"
+    payload = {
+        key: copy.deepcopy(bundle[key])
+        for key in ("schema_version", "retrieved_at", "source_database", "selection")
+    }
+    payload["artifacts"] = [bundle["artifacts"][0], duplicate, bundle["artifacts"][1]]
+    resigned = retrieval.sign_candidate_bundle(payload)
+    with pytest.raises(retrieval.CandidateRetrievalError, match="more than one artifact"):
+        retrieval.verify_candidate_bundle(resigned)
+
+
+def test_missing_selection_metadata_is_rejected():
+    connection = _connection(artifact_rows=_multi_candidate_rows())
+    bundle = retrieval.retrieve_candidate_bundle(connection=connection)
+    payload = {
+        key: copy.deepcopy(bundle[key])
+        for key in ("schema_version", "retrieved_at", "source_database", "artifacts")
+    }
+    resigned = retrieval.sign_candidate_bundle(payload)
+    with pytest.raises(retrieval.CandidateRetrievalError, match="selection"):
+        retrieval.verify_candidate_bundle(resigned)

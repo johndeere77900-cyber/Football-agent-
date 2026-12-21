@@ -16,10 +16,15 @@ exporter:
   metadata before any artifact row is read;
 * there is no SQLite fallback and no write path. Nothing is ever committed.
 
-Retrieved rows are bound into a small signed bundle. The bundle is signed with
-the existing dataset-manifest HMAC key, so a later job that holds only the
-trusted verification keys can check it. Secrets and parameters are never
-printed.
+Only the selected candidate for each sport enters the bundle: the explicitly
+requested version, or the newest stored candidate for that sport. Every other
+candidate row and its parameter payload is discarded, so unnecessary
+historical model payloads never travel between jobs.
+
+The selected artifacts are bound into a small signed bundle. The bundle is
+signed with the existing dataset-manifest HMAC key, so a later job that holds
+only the trusted verification keys can check it. Secrets and parameters are
+never printed.
 """
 
 from __future__ import annotations
@@ -37,18 +42,25 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import historical_dataset_pipeline as pipeline
 import time_utils
 
-BUNDLE_SCHEMA_VERSION = "offline-candidate-bundle-v1"
+BUNDLE_SCHEMA_VERSION = "offline-candidate-bundle-v2"
 CANDIDATE_STATUS = "candidate"
 DEFAULT_EXPECTED_ROLE = "football_audit_ro"
 DSN_ENV = pipeline.DEFAULT_DSN_ENV
 SUPPORTED_SPORTS = ("football", "basketball")
 
-# One auditable SELECT surface. The read-only role may read this table and
-# holds no write privilege on it, so this statement cannot change state.
+# Two auditable SELECT statements. The read-only role may read this table and
+# holds no write privilege on it, so these statements cannot change state.
+# The index statement carries no parameters, so the parameter payload of an
+# unselected candidate is never read at all. Only the selected version is then
+# read in full.
+CANDIDATE_INDEX_SELECT = (
+    "SELECT version, sport, status, created_at FROM public.model_artifacts "
+    "WHERE sport = %s ORDER BY created_at DESC, version DESC"
+)
 CANDIDATE_SELECT = (
     "SELECT version, sport, status, created_at, training_cutoff, "
     "dataset_fingerprint, params_json, parent_version, feature_version "
-    "FROM public.model_artifacts WHERE sport = %s "
+    "FROM public.model_artifacts WHERE sport = %s AND version = %s "
     "ORDER BY created_at DESC, version DESC"
 )
 
@@ -68,6 +80,7 @@ _BUNDLE_BINDING_FIELDS = (
     "schema_version",
     "retrieved_at",
     "source_database",
+    "selection",
     "artifacts",
 )
 
@@ -167,16 +180,106 @@ def _artifact_from_row(row: Any) -> Dict[str, Any]:
     }
 
 
+def _index_entries(rows: Iterable[Any], sport: str) -> List[Dict[str, Any]]:
+    """Parse the parameter-free candidate index rows for one sport."""
+    entries: List[Dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 4:
+            raise CandidateRetrievalError(
+                "candidate artifact index row has an unexpected shape."
+            )
+        version, row_sport, status, created_at = row
+        version = _text(version)
+        if version is None:
+            raise CandidateRetrievalError("candidate artifact index row has no version.")
+        if row_sport != sport:
+            raise CandidateRetrievalError(
+                f"candidate version {version!r} belongs to sport {row_sport!r}, "
+                f"not {sport!r}."
+            )
+        entries.append(
+            {
+                "version": version,
+                "sport": row_sport,
+                "status": status,
+                "created_at": created_at,
+            }
+        )
+    return entries
+
+
+def _select_version(
+    index_rows: Iterable[Any], sport: str, version: Optional[str] = None
+) -> Tuple[str, Dict[str, Any]]:
+    """Choose exactly one frozen candidate version for one sport.
+
+    An explicit version must match exactly one row. Without an explicit version
+    the newest candidate is chosen, and a tie on the newest creation time is
+    ambiguous and refused. A candidate of another sport is never substituted.
+    Only metadata is inspected here; the selected row is read afterwards.
+    """
+    candidates = [
+        entry
+        for entry in _index_entries(index_rows, sport)
+        if entry["status"] == CANDIDATE_STATUS
+    ]
+    if not candidates:
+        raise CandidateRetrievalError(
+            f"no candidate artifact is stored for sport {sport!r}."
+        )
+    if version is not None:
+        matches = [item for item in candidates if item["version"] == version]
+        if not matches:
+            raise CandidateRetrievalError(
+                f"candidate version {version!r} was not found for sport {sport!r}."
+            )
+        if len(matches) > 1:
+            raise CandidateRetrievalError(
+                f"candidate version {version!r} appears {len(matches)} times for "
+                f"sport {sport!r}; selection is ambiguous."
+            )
+        selected = matches[0]
+        mode = "explicit"
+    else:
+        newest = max(
+            candidates,
+            key=lambda item: (str(item.get("created_at") or ""), item["version"]),
+        )
+        newest_created = str(newest.get("created_at") or "")
+        ties = [
+            item
+            for item in candidates
+            if str(item.get("created_at") or "") == newest_created
+        ]
+        if len(ties) > 1:
+            raise CandidateRetrievalError(
+                f"candidates for sport {sport!r} share the newest creation time "
+                f"{newest_created!r}; selection is ambiguous, request an explicit version."
+            )
+        selected = newest
+        mode = "latest"
+    return selected["version"], {
+        "mode": mode,
+        "version": selected["version"],
+        "available_candidates": len(candidates),
+    }
+
+
 def retrieve_candidate_bundle(
     *,
     dsn: Optional[str] = None,
     sports: Sequence[str] = SUPPORTED_SPORTS,
+    versions: Optional[Mapping[str, Optional[str]]] = None,
     expected_role: Optional[str] = DEFAULT_EXPECTED_ROLE,
     expected_identity: Optional[Mapping[str, Any]] = None,
     retrieved_at: Optional[str] = None,
     connection: Any = None,
 ) -> Dict[str, Any]:
-    """Read frozen candidate artifacts and return a signed bundle.
+    """Read the selected frozen candidate per sport and return a signed bundle.
+
+    ``versions`` maps a sport to an optional explicit candidate version. Only
+    the selected artifact for each sport is read into the bundle; every other
+    candidate payload stays in the database.
 
     ``connection`` exists so tests can inject a fake read-only session. A real
     run always opens its own connection from ``FOOTBALL_AUDIT_RO_DSN``.
@@ -184,6 +287,17 @@ def retrieve_candidate_bundle(
     for sport in sports:
         if sport not in SUPPORTED_SPORTS:
             raise CandidateRetrievalError(f"unsupported sport: {sport!r}")
+    requested = {str(key): value for key, value in (versions or {}).items()}
+    unknown = sorted(set(requested) - {str(sport) for sport in sports})
+    if unknown:
+        raise CandidateRetrievalError(
+            f"candidate version requested for a sport that is not retrieved: {unknown}."
+        )
+    for requested_sport, requested_version in requested.items():
+        if requested_version is not None and _text(requested_version) is None:
+            raise CandidateRetrievalError(
+                f"candidate version for sport {requested_sport!r} is empty."
+            )
 
     owns_connection = connection is None
     if owns_connection:
@@ -226,22 +340,31 @@ def retrieve_candidate_bundle(
                 f"read-only candidate retrieval refused: {exc}"
             ) from None
         artifacts: List[Dict[str, Any]] = []
+        selection: Dict[str, Dict[str, Any]] = {}
         for sport in sports:
-            rows = fetch(CANDIDATE_SELECT, (sport,))
-            candidates = [
-                artifact
-                for artifact in (_artifact_from_row(row) for row in rows)
-                if artifact["status"] == CANDIDATE_STATUS
-            ]
-            if not candidates:
-                raise CandidateRetrievalError(
-                    f"no candidate artifact is stored for sport {sport!r}."
-                )
-            candidates.sort(
-                key=lambda item: (str(item.get("created_at") or ""), item["version"]),
-                reverse=True,
+            index_rows = fetch(CANDIDATE_INDEX_SELECT, (sport,))
+            selected_version, chosen = _select_version(
+                index_rows, sport, requested.get(sport)
             )
-            artifacts.extend(candidates)
+            rows = fetch(CANDIDATE_SELECT, (sport, selected_version))
+            if not rows:
+                raise CandidateRetrievalError(
+                    f"candidate version {selected_version!r} could not be read for "
+                    f"sport {sport!r}."
+                )
+            if len(rows) > 1:
+                raise CandidateRetrievalError(
+                    f"candidate version {selected_version!r} appears {len(rows)} times "
+                    f"for sport {sport!r}; selection is ambiguous."
+                )
+            artifact = _artifact_from_row(rows[0])
+            if artifact["sport"] != sport:
+                raise CandidateRetrievalError(
+                    f"candidate version {selected_version!r} belongs to sport "
+                    f"{artifact['sport']!r}, not {sport!r}."
+                )
+            artifacts.append(artifact)
+            selection[sport] = chosen
     finally:
         if owns_connection:
             try:
@@ -255,6 +378,7 @@ def retrieve_candidate_bundle(
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "retrieved_at": retrieved_at,
         "source_database": identity,
+        "selection": selection,
         "artifacts": artifacts,
     }
     return sign_candidate_bundle(payload)
@@ -314,6 +438,59 @@ def _validate_bundle_artifact(entry: Any) -> Dict[str, Any]:
     return copy.deepcopy(dict(entry))
 
 
+def _validate_bundle_selection(
+    selection: Any, artifacts: Sequence[Mapping[str, Any]]
+) -> Dict[str, Dict[str, Any]]:
+    """Require one documented selection per bundled sport."""
+    if not isinstance(selection, Mapping):
+        raise CandidateRetrievalError(
+            "candidate bundle selection metadata is missing or invalid."
+        )
+    sports = [artifact["sport"] for artifact in artifacts]
+    duplicates = sorted({sport for sport in sports if sports.count(sport) > 1})
+    if duplicates:
+        raise CandidateRetrievalError(
+            f"candidate bundle contains more than one artifact for {duplicates}."
+        )
+    if set(selection) != set(sports):
+        raise CandidateRetrievalError(
+            "candidate bundle selection does not match the bundled sports."
+        )
+    validated: Dict[str, Dict[str, Any]] = {}
+    for sport in sports:
+        entry = selection[sport]
+        if not isinstance(entry, Mapping) or set(entry) != {
+            "mode",
+            "version",
+            "available_candidates",
+        }:
+            raise CandidateRetrievalError(
+                f"candidate bundle selection for sport {sport!r} is invalid."
+            )
+        if entry["mode"] not in ("explicit", "latest"):
+            raise CandidateRetrievalError(
+                f"candidate bundle selection mode for sport {sport!r} is invalid."
+            )
+        if _text(entry["version"]) is None:
+            raise CandidateRetrievalError(
+                f"candidate bundle selection for sport {sport!r} has no version."
+            )
+        artifact = next(item for item in artifacts if item["sport"] == sport)
+        if artifact["version"] != entry["version"]:
+            raise CandidateRetrievalError(
+                f"candidate bundle selection for sport {sport!r} does not match the "
+                "bundled artifact version."
+            )
+        count = entry["available_candidates"]
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise CandidateRetrievalError(
+                f"candidate bundle selection for sport {sport!r} has an invalid "
+                "candidate count."
+            )
+        validated[sport] = dict(entry)
+    return validated
+
+
 def verify_candidate_bundle(bundle: Any) -> Dict[str, Any]:
     """Verify the bundle signature and its source database identity."""
     if not isinstance(bundle, Mapping):
@@ -371,6 +548,10 @@ def verify_candidate_bundle(bundle: Any) -> Dict[str, Any]:
         "bundle_id": bundle["bundle_id"],
         "retrieved_at": bundle.get("retrieved_at"),
         "source_database": dict(source_database),
+        "selection": _validate_bundle_selection(
+            bundle.get("selection"),
+            [_validate_bundle_artifact(entry) for entry in artifacts],
+        ),
         "artifacts": [_validate_bundle_artifact(entry) for entry in artifacts],
     }
 
@@ -396,12 +577,28 @@ def select_candidate(
         matches = [
             artifact for artifact in candidates if artifact.get("version") == version
         ]
-        if len(matches) != 1:
+        if not matches:
             raise CandidateRetrievalError(
-                f"candidate version {version!r} was not found once for sport {sport!r}."
+                f"candidate version {version!r} was not found for sport {sport!r}."
+            )
+        if len(matches) > 1:
+            raise CandidateRetrievalError(
+                f"candidate version {version!r} appears {len(matches)} times for "
+                f"sport {sport!r}; selection is ambiguous."
             )
         return copy.deepcopy(matches[0])
-    return copy.deepcopy(candidates[0])
+    if len(candidates) > 1:
+        raise CandidateRetrievalError(
+            f"candidate bundle carries {len(candidates)} artifacts for sport "
+            f"{sport!r}; selection is ambiguous, request an explicit version."
+        )
+    selected = candidates[0]
+    if selected.get("sport") != sport:
+        raise CandidateRetrievalError(
+            f"candidate artifact sport {selected.get('sport')!r} does not match "
+            f"requested sport {sport!r}."
+        )
+    return copy.deepcopy(selected)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -415,6 +612,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sports", default=" ".join(SUPPORTED_SPORTS), help="Space separated sports"
     )
+    parser.add_argument(
+        "--football-version",
+        default=None,
+        help="Explicit football candidate version; defaults to the newest.",
+    )
+    parser.add_argument(
+        "--basketball-version",
+        default=None,
+        help="Explicit basketball candidate version; defaults to the newest.",
+    )
     parser.add_argument("--expected-role", default=DEFAULT_EXPECTED_ROLE)
     return parser
 
@@ -422,9 +629,19 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     sports = [item for item in str(args.sports).split() if item]
+    versions = {
+        "football": _text(args.football_version),
+        "basketball": _text(args.basketball_version),
+    }
     try:
         bundle = retrieve_candidate_bundle(
-            sports=sports, expected_role=args.expected_role
+            sports=sports,
+            versions={
+                sport: version
+                for sport, version in versions.items()
+                if sport in sports and version is not None
+            },
+            expected_role=args.expected_role,
         )
     except CandidateRetrievalError as exc:
         print(f"CANDIDATE_RETRIEVAL_REJECTED: {exc}", file=sys.stderr)
@@ -441,6 +658,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "status": "CANDIDATES_RETRIEVED",
                 "bundle_id": bundle["bundle_id"],
                 "key_id": bundle["key_id"],
+                "selections": bundle["selection"],
                 "versions": sorted(
                     f"{item['sport']}:{item['version']}" for item in bundle["artifacts"]
                 ),

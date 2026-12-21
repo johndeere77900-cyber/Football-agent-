@@ -12,6 +12,7 @@ import historical_dataset_pipeline as pipeline
 import model_training as mt
 import offline_baseline_reconstruction as obr
 import offline_candidate_retrieval as retrieval
+import time_utils
 import tests.test_baseline_reconstruction as tbr
 import tests.test_historical_dataset_pipeline as tp
 
@@ -76,12 +77,28 @@ def _bundle_artifact(artifact):
     }
 
 
-def _bundle(football, basketball):
+def _selection(football, basketball):
+    return {
+        "football": {
+            "mode": "latest",
+            "version": football["version"],
+            "available_candidates": 1,
+        },
+        "basketball": {
+            "mode": "latest",
+            "version": basketball["version"],
+            "available_candidates": 1,
+        },
+    }
+
+
+def _bundle(football, basketball, *, selection=None):
     return retrieval.sign_candidate_bundle(
         {
             "schema_version": retrieval.BUNDLE_SCHEMA_VERSION,
             "retrieved_at": "2026-12-20T10:00:00+00:00",
             "source_database": copy.deepcopy(tp.VERIFIED_DATABASE_IDENTITY),
+            "selection": selection or _selection(football, basketball),
             "artifacts": [_bundle_artifact(football), _bundle_artifact(basketball)],
         }
     )
@@ -286,6 +303,7 @@ def test_bundle_from_another_database_fails_closed():
             "schema_version": retrieval.BUNDLE_SCHEMA_VERSION,
             "retrieved_at": "2026-12-20T10:00:00+00:00",
             "source_database": other_identity,
+            "selection": _selection(football, basketball),
             "artifacts": [_bundle_artifact(football), _bundle_artifact(basketball)],
         }
     )
@@ -338,13 +356,216 @@ def test_football_basketball_isolation():
     football, basketball = _artifacts()
     football_export, basketball_export = _exports(football, basketball)
     bundle = _bundle(football, basketball)
-    with pytest.raises(retrieval.CandidateRetrievalError):
+    with pytest.raises(retrieval.CandidateRetrievalError, match="was not found"):
         _run(
             football_dataset=football_export,
             basketball_dataset=basketball_export,
             candidate_bundle=bundle,
-            candidate_version="not-a-real-version",
+            football_candidate_version="not-a-real-version",
         )
+
+
+def test_shared_candidate_version_input_is_rejected():
+    football, basketball = _artifacts()
+    football_export, basketball_export = _exports(football, basketball)
+    bundle = _bundle(football, basketball)
+    with pytest.raises(ValueError, match="football_candidate_version"):
+        _run(
+            football_dataset=football_export,
+            basketball_dataset=basketball_export,
+            candidate_bundle=bundle,
+            candidate_version=football["version"],
+        )
+
+
+def test_wrong_sport_artifact_is_rejected():
+    football, basketball = _artifacts()
+    football_export, basketball_export = _exports(football, basketball)
+    with pytest.raises(ValueError, match="never applied to another sport"):
+        _run(
+            football_dataset=football_export,
+            basketball_dataset=basketball_export,
+            football_artifact=copy.deepcopy(basketball),
+            basketball_artifact=copy.deepcopy(basketball),
+        )
+
+
+def test_selected_artifact_ids_are_recorded_per_sport():
+    football, basketball = _artifacts()
+    football_export, basketball_export = _exports(football, basketball)
+    bundle = _bundle(football, basketball)
+
+    report = _run(
+        football_dataset=football_export,
+        basketball_dataset=basketball_export,
+        candidate_bundle=bundle,
+        football_candidate_version=football["version"],
+        basketball_candidate_version=basketball["version"],
+    )
+
+    assert report["candidates"]["football"]["artifact_id"] == football["version"]
+    assert report["candidates"]["basketball"]["artifact_id"] == basketball["version"]
+    assert (
+        report["candidates"]["football"]["requested_version"] == football["version"]
+    )
+    assert report["candidates"]["football"]["sport"] == "football"
+    assert report["candidates"]["basketball"]["sport"] == "basketball"
+    assert report["sports"]["football"]["candidate_artifact_id"] == football["version"]
+    assert (
+        report["sports"]["basketball"]["candidate_artifact_id"]
+        == basketball["version"]
+    )
+    # Automatic selection is independent per sport.
+    automatic = _run(
+        football_dataset=football_export,
+        basketball_dataset=basketball_export,
+        candidate_bundle=bundle,
+    )
+    assert automatic["candidates"]["football"]["artifact_id"] == football["version"]
+    assert automatic["candidates"]["basketball"]["artifact_id"] == basketball["version"]
+    assert automatic["candidates"]["football"]["requested_version"] is None
+    assert automatic["candidates"]["basketball"]["requested_version"] is None
+
+
+def test_production_sample_threshold_is_unchanged():
+    assert mt.PRODUCTION_MIN_EVAL_SAMPLES == 300
+
+
+# ---------------------------------------------------------------------------
+# Complete historical coverage is the default
+# ---------------------------------------------------------------------------
+
+
+def _capture_export(monkeypatch, rows, **kwargs):
+    """Run the read-only export steps with a fake fetch that records SQL."""
+    statements = []
+
+    identity_rows = tp._football_identity_rows(rows)
+
+    def fetch(sql, params=()):
+        statements.append((sql, params))
+        if "model_artifacts" in sql:
+            return []
+        if "team_identities" in sql:
+            return [
+                tuple(row.get(field) for field in pipeline._IDENTITY_FIELDS)
+                for row in identity_rows
+            ]
+        if "ORDER BY league_id, season" in sql:
+            return [
+                tuple(row.get(field) for field in pipeline._FOOTBALL_FIELDS)
+                for row in rows
+            ]
+        return []
+
+    monkeypatch.setattr(
+        pipeline, "_establish_read_only_transaction", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        pipeline, "_assert_read_only_privileges", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_connection_identity",
+        lambda *a, **k: copy.deepcopy(tp.VERIFIED_DATABASE_IDENTITY),
+    )
+    export = pipeline._export_with_fetch(
+        "football", object(), fetch, expected_role="football_audit_ro", **kwargs
+    )
+    return export, statements
+
+
+def _data_statements(statements):
+    return [
+        (sql, params)
+        for sql, params in statements
+        if "ORDER BY league_id, season" in sql
+    ]
+
+
+def test_complete_historical_export_is_the_default(monkeypatch):
+    rows = list(tp._football_full_rows())
+    export, statements = _capture_export(monkeypatch, rows)
+
+    data = _data_statements(statements)
+    assert len(data) == 1
+    sql, params = data[0]
+    # No season and no competition filter unless one is requested.
+    assert "season IN" not in sql
+    assert "league_id IN" not in sql
+    assert params == ()
+    assert export["selection"]["seasons"] is None
+    assert export["selection"]["competition_ids"] is None
+    assert export["counts"]["total_input_records"] == len(rows)
+
+
+def test_explicit_filters_still_apply(monkeypatch):
+    rows = list(tp._football_full_rows())
+    export, statements = _capture_export(
+        monkeypatch,
+        rows,
+        seasons=[2025],
+        competition_ids=[tp.FOOTBALL_LEAGUE],
+    )
+
+    sql, params = _data_statements(statements)[0]
+    assert "season IN" in sql
+    assert "league_id IN" in sql
+    assert 2025 in params
+    assert tp.FOOTBALL_LEAGUE in params
+    assert export["selection"]["seasons"] == [2025]
+    assert export["selection"]["competition_ids"] == [tp.FOOTBALL_LEAGUE]
+
+
+def test_post_cutoff_events_are_not_excluded_by_a_season_default(monkeypatch):
+    alpha, bravo, charlie, delta = tp.FOOTBALL_TEAMS
+    rows = list(tp._football_full_rows())
+    rows.append(
+        tp._football_raw_row(
+            9001,
+            "2026-12-21T15:00:00+00:00",
+            charlie,
+            delta,
+            1,
+            0,
+            season=2026,
+        )
+    )
+    export, statements = _capture_export(monkeypatch, rows)
+
+    assert "season IN" not in _data_statements(statements)[0][0]
+    cutoff = time_utils.parse_utc_datetime(LATEST_CUTOFF)
+    after_cutoff = [
+        record
+        for record in export["records"]
+        if time_utils.parse_utc_datetime(record["kickoff_at"]) >= cutoff
+    ]
+    assert after_cutoff
+
+
+def test_workflow_defaults_to_complete_history_and_independent_candidates():
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    # No restrictive season default remains.
+    assert "'2024 2025'" not in text
+    assert text.count("--seasons") == 2
+    assert text.count('if [ -n "$SEASONS" ]') == 2
+    assert text.count("--competition-ids") == 2
+    assert text.count('if [ -n "$COMPETITIONS" ]') == 2
+
+    # Independent candidate selection per sport; no shared version input.
+    assert "football_candidate_version:" in text
+    assert "basketball_candidate_version:" in text
+    assert "      candidate_version:" not in text
+    assert text.count("--football-version") == 1
+    assert text.count("--basketball-version") == 1
+    assert "--football-candidate-version" in text
+    assert "--basketball-candidate-version" in text
+    assert "inputs.candidate_version" not in text
+
+    # One private short-retention input artifact; reports are kept longer.
+    assert text.count("retention-days: 1") == 1
+    assert text.count("retention-days: 30") == 1
 
 
 # ---------------------------------------------------------------------------

@@ -6,11 +6,16 @@ name: Offline Baseline Reconstruction
 # operations are split by the environment that owns each secret:
 #
 # 1. retrieve-candidates (environment: read-only-export)
-#      - exports both authenticated historical datasets with SELECT only;
-#      - reads frozen candidate artifacts, including parameters, through the
-#        approved read-only role (FOOTBALL_AUDIT_RO_DSN);
+#      - exports both authenticated historical datasets with SELECT only; the
+#        default export is the complete stored history, with no season or
+#        competition filter, so point-in-time history and any post-cutoff
+#        events are not accidentally excluded;
+#      - reads the selected frozen candidate for each sport through the
+#        approved read-only role (FOOTBALL_AUDIT_RO_DSN): the explicitly
+#        requested version, or the newest candidate for that sport;
 #      - signs a small candidate bundle with the existing manifest key and
-#        uploads the inputs as a private, short-retention artifact.
+#        uploads the inputs as a private, short-retention artifact. Only the
+#        selected artifact per sport enters the bundle.
 # 2. reconstruct (environment: dataset-verification)
 #      - holds only FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS;
 #      - verifies both dataset manifests and the candidate bundle signature;
@@ -24,8 +29,12 @@ name: Offline Baseline Reconstruction
 on:
   workflow_dispatch:
     inputs:
-      candidate_version:
-        description: 'Optional frozen candidate version to evaluate (both sports). Defaults to the newest stored candidate.'
+      football_candidate_version:
+        description: 'Optional frozen football candidate version. Defaults to the newest football candidate.'
+        required: false
+        default: ''
+      basketball_candidate_version:
+        description: 'Optional frozen basketball candidate version. Defaults to the newest basketball candidate.'
         required: false
         default: ''
       evaluation_cutoff:
@@ -37,9 +46,13 @@ on:
         required: false
         default: ''
       seasons:
-        description: 'Season years, space separated'
-        required: true
-        default: '2024 2025'
+        description: 'Optional season years, space separated. Leave empty to export the complete stored history.'
+        required: false
+        default: ''
+      competition_ids:
+        description: 'Optional competition IDs, comma separated. Leave empty to export every competition.'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -114,23 +127,34 @@ jobs:
           echo "Required retrieval secrets are present. No secret value is printed."
 
       - name: Validate workflow inputs
+        # Every filter input is optional. An empty value means: no filter, use
+        # the complete stored history.
         env:
           RAW_SEASONS: ${{ inputs.seasons }}
+          RAW_COMPETITIONS: ${{ inputs.competition_ids }}
           RAW_EVAL_CUTOFF: ${{ inputs.evaluation_cutoff }}
           RAW_WINDOW_START: ${{ inputs.window_start }}
         run: |
           set -euo pipefail
-          read -r -a SEASON_LIST <<< "$RAW_SEASONS"
-          if [ "${#SEASON_LIST[@]}" -lt 1 ] || [ "${#SEASON_LIST[@]}" -gt 12 ]; then
-            echo "ERROR: seasons must contain between 1 and 12 values."
-            exit 1
-          fi
-          for year in "${SEASON_LIST[@]}"; do
-            if ! [[ "$year" =~ ^[0-9]{4}$ ]]; then
-              echo "ERROR: season '$year' is not a 4-digit year."
+          if [ -n "$RAW_SEASONS" ]; then
+            read -r -a SEASON_LIST <<< "$RAW_SEASONS"
+            if [ "${#SEASON_LIST[@]}" -lt 1 ] || [ "${#SEASON_LIST[@]}" -gt 12 ]; then
+              echo "ERROR: seasons must contain between 1 and 12 values when provided."
               exit 1
             fi
-          done
+            for year in "${SEASON_LIST[@]}"; do
+              if ! [[ "$year" =~ ^[0-9]{4}$ ]]; then
+                echo "ERROR: season '$year' is not a 4-digit year."
+                exit 1
+              fi
+            done
+          fi
+          if [ -n "$RAW_COMPETITIONS" ]; then
+            if ! [[ "$RAW_COMPETITIONS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+              echo "ERROR: competition_ids must be a comma separated list of numbers when provided."
+              exit 1
+            fi
+          fi
           for stamp in "$RAW_EVAL_CUTOFF" "$RAW_WINDOW_START"; do
             if [ -n "$stamp" ] && ! [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\+00:00|Z)$ ]]; then
               echo "ERROR: optional timestamps must be UTC ISO-8601 values like 2025-01-01T00:00:00+00:00."
@@ -147,14 +171,21 @@ jobs:
           FOOTBALL_DATASET_MANIFEST_KEY: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY }}
           FOOTBALL_DATASET_MANIFEST_KEY_ID: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY_ID }}
           SEASONS: ${{ inputs.seasons }}
+          COMPETITIONS: ${{ inputs.competition_ids }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/dataset
-          SEASONS_ARG="$(echo "$SEASONS" | xargs | tr ' ' ',')"
-          python3 historical_dataset_pipeline.py export \
-            --sport football --dsn-env FOOTBALL_AUDIT_RO_DSN \
-            --expected-role football_audit_ro --seasons "$SEASONS_ARG" \
-            --out artifacts/dataset/football-export.json
+          ARGS=(--sport football
+                --dsn-env FOOTBALL_AUDIT_RO_DSN
+                --expected-role football_audit_ro
+                --out artifacts/dataset/football-export.json)
+          if [ -n "$SEASONS" ]; then
+            ARGS+=(--seasons "$(echo "$SEASONS" | xargs | tr ' ' ',')")
+          fi
+          if [ -n "$COMPETITIONS" ]; then
+            ARGS+=(--competition-ids "$(echo "$COMPETITIONS" | xargs)")
+          fi
+          python3 historical_dataset_pipeline.py export "${ARGS[@]}"
 
       - name: Export basketball dataset (read-only)
         env:
@@ -162,24 +193,41 @@ jobs:
           FOOTBALL_DATASET_MANIFEST_KEY: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY }}
           FOOTBALL_DATASET_MANIFEST_KEY_ID: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY_ID }}
           SEASONS: ${{ inputs.seasons }}
+          COMPETITIONS: ${{ inputs.competition_ids }}
         run: |
           set -euo pipefail
-          SEASONS_ARG="$(echo "$SEASONS" | xargs | tr ' ' ',')"
-          python3 historical_dataset_pipeline.py export \
-            --sport basketball --dsn-env FOOTBALL_AUDIT_RO_DSN \
-            --expected-role football_audit_ro --seasons "$SEASONS_ARG" \
-            --out artifacts/dataset/basketball-export.json
+          ARGS=(--sport basketball
+                --dsn-env FOOTBALL_AUDIT_RO_DSN
+                --expected-role football_audit_ro
+                --out artifacts/dataset/basketball-export.json)
+          if [ -n "$SEASONS" ]; then
+            ARGS+=(--seasons "$(echo "$SEASONS" | xargs | tr ' ' ',')")
+          fi
+          if [ -n "$COMPETITIONS" ]; then
+            ARGS+=(--competition-ids "$(echo "$COMPETITIONS" | xargs)")
+          fi
+          python3 historical_dataset_pipeline.py export "${ARGS[@]}"
 
-      - name: Retrieve frozen candidate artifacts (read-only, signed)
+      - name: Retrieve selected frozen candidate artifacts (read-only, signed)
+        # Only the selected candidate per sport is read into the bundle. An
+        # empty version selects the newest candidate for that sport alone.
         env:
           FOOTBALL_AUDIT_RO_DSN: ${{ secrets.FOOTBALL_AUDIT_RO_DSN }}
           FOOTBALL_DATASET_MANIFEST_KEY: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY }}
           FOOTBALL_DATASET_MANIFEST_KEY_ID: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY_ID }}
+          FOOTBALL_CANDIDATE_VERSION: ${{ inputs.football_candidate_version }}
+          BASKETBALL_CANDIDATE_VERSION: ${{ inputs.basketball_candidate_version }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/candidates
-          python3 offline_candidate_retrieval.py \
-            --out artifacts/candidates/candidate-bundle.json
+          ARGS=(--out artifacts/candidates/candidate-bundle.json)
+          if [ -n "$FOOTBALL_CANDIDATE_VERSION" ]; then
+            ARGS+=(--football-version "$FOOTBALL_CANDIDATE_VERSION")
+          fi
+          if [ -n "$BASKETBALL_CANDIDATE_VERSION" ]; then
+            ARGS+=(--basketball-version "$BASKETBALL_CANDIDATE_VERSION")
+          fi
+          python3 offline_candidate_retrieval.py "${ARGS[@]}"
 
       - name: Upload signed inputs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -248,26 +296,25 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Resolve candidate versions from the signed bundle
+        # Each sport resolves on its own. The bundle is verified before any
+        # version is read, and the selection is never shared across sports.
         id: candidates
         env:
           FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
-          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
-          import os
           import offline_candidate_retrieval as retrieval
 
           with open("artifacts/candidates/candidate-bundle.json", encoding="utf-8") as fh:
               bundle = json.load(fh)
           trust = retrieval.verify_candidate_bundle(bundle)
-          requested = os.environ.get("CANDIDATE_VERSION") or None
           for sport in retrieval.SUPPORTED_SPORTS:
-              artifact = retrieval.select_candidate(trust, sport, version=requested)
+              artifact = retrieval.select_candidate(trust, sport)
               print(f"{sport}={artifact['version']}")
           PY
-          echo "Candidate bundle signature and database identity verified."
+          echo "Candidate bundle signature, selection and database identity verified."
 
       - name: Verify datasets (authenticated, no DB)
         env:
@@ -289,7 +336,8 @@ jobs:
       - name: Run offline reconstruction
         env:
           FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
-          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+          FOOTBALL_CANDIDATE_VERSION: ${{ inputs.football_candidate_version }}
+          BASKETBALL_CANDIDATE_VERSION: ${{ inputs.basketball_candidate_version }}
           EVAL_CUTOFF: ${{ inputs.evaluation_cutoff }}
           WINDOW_START: ${{ inputs.window_start }}
         run: |
@@ -299,7 +347,12 @@ jobs:
                 --basketball-dataset artifacts/dataset/basketball-export.json
                 --candidate-bundle artifacts/candidates/candidate-bundle.json
                 --out-dir artifacts/reconstruction)
-          if [ -n "$CANDIDATE_VERSION" ]; then ARGS+=(--candidate-version "$CANDIDATE_VERSION"); fi
+          if [ -n "$FOOTBALL_CANDIDATE_VERSION" ]; then
+            ARGS+=(--football-candidate-version "$FOOTBALL_CANDIDATE_VERSION")
+          fi
+          if [ -n "$BASKETBALL_CANDIDATE_VERSION" ]; then
+            ARGS+=(--basketball-candidate-version "$BASKETBALL_CANDIDATE_VERSION")
+          fi
           if [ -n "$EVAL_CUTOFF" ]; then ARGS+=(--evaluation-cutoff "$EVAL_CUTOFF"); fi
           if [ -n "$WINDOW_START" ]; then ARGS+=(--window-start "$WINDOW_START"); fi
           python3 offline_baseline_reconstruction.py "${ARGS[@]}"
