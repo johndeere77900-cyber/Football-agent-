@@ -432,6 +432,88 @@ def _provider_candidates(raw_payload: Any, source: str, record: Mapping[str, Any
     return deduped
 
 
+def _normalize_identity_name(value: Any) -> str:
+    """Normalize a team name using the established normalization procedure."""
+    text = _text(value)
+    if text is None:
+        return ""
+    try:
+        import team_identity
+
+        return str(team_identity.normalize_team_name(text)).strip().lower()
+    except Exception:
+        return text.strip().lower()
+
+
+def _names_match_helper(incoming: Any, stored_normalized: Any) -> bool:
+    """Compare an incoming team name with a stored normalized identity name."""
+    incoming_text = _text(incoming)
+    stored_text = _text(stored_normalized)
+    if incoming_text is None or stored_text is None:
+        return False
+    incoming_norm = _normalize_identity_name(incoming_text)
+    stored_norm = _normalize_identity_name(stored_text)
+    if not incoming_norm or not stored_norm:
+        return False
+    if incoming_norm == stored_norm:
+        return True
+    if incoming_text.strip().lower() == stored_text.strip().lower():
+        return True
+    return False
+
+
+def _incoming_team_name(
+    record: Mapping[str, Any], raw_payload: Any, team_id_text: str
+) -> Optional[str]:
+    """Find the incoming team name that corresponds to one provider team id."""
+    names: Dict[str, str] = {}
+
+    def _add(mapping: Any) -> None:
+        if not isinstance(mapping, Mapping):
+            return
+        for side in ("home", "away"):
+            tid = _text(mapping.get(f"{side}_team_id"))
+            name = _text(
+                mapping.get(f"{side}_team")
+                or mapping.get(f"{side}_team_name")
+                or mapping.get(f"{side}_name")
+            )
+            if tid is not None and name is not None:
+                names.setdefault(str(tid), name)
+        teams = mapping.get("teams")
+        if isinstance(teams, Mapping):
+            for side in ("home", "away"):
+                entry = teams.get(side)
+                if isinstance(entry, Mapping):
+                    tid = _text(entry.get("id") or entry.get("team_id"))
+                    name = _text(entry.get("name") or entry.get("team_name"))
+                    if tid is not None and name is not None:
+                        names.setdefault(str(tid), name)
+
+    _add(record)
+    if isinstance(raw_payload, Mapping):
+        _add(raw_payload)
+    return names.get(str(team_id_text))
+
+
+def _competition_id(record: Mapping[str, Any], raw_payload: Any) -> Optional[str]:
+    """Resolve the competition/league id for a record."""
+    for source in (record, raw_payload if isinstance(raw_payload, Mapping) else None):
+        if not isinstance(source, Mapping):
+            continue
+        value = source.get("league_id")
+        if value is None:
+            value = source.get("competition")
+        if value is None:
+            league = source.get("league")
+            if isinstance(league, Mapping):
+                value = league.get("id")
+        text = _text(value)
+        if text is not None:
+            return text
+    return None
+
+
 def _resolve_canonical(
     sport: str,
     snapshot: Mapping[str, Any],
@@ -445,6 +527,11 @@ def _resolve_canonical(
 
     A stored canonical ID is never trusted on its own. It must be present in
     the snapshot and must agree with the unique provider mapping.
+
+    Scoped alias: an ``espn_nba`` provider may reuse an existing verified
+    ``espn_url`` mapping, but only for basketball competition 12, only when the
+    provider team id matches exactly, only when the incoming team name matches
+    the stored identity name, and only when a single canonical is resolved.
     """
     stored = _text(stored_canonical)
     known = snapshot["canonical_ids"]
@@ -457,16 +544,73 @@ def _resolve_canonical(
     resolved_values: set = set()
     conflicts = snapshot["conflicts"]
     index = snapshot["index"]
+    incoming_name = _incoming_team_name(record, raw_payload, team_id_text)
+    competition = _competition_id(record, raw_payload)
     for provider in providers:
         key = (sport, provider, team_id_text)
         if key in conflicts:
             return None, REASON_IDENTITY_MAPPING_CONFLICT
         canonical = index.get(key)
-        if canonical is None:
-            continue
-        if canonical not in known:
-            return None, REASON_UNKNOWN_CANONICAL
-        resolved_values.add(canonical)
+        if canonical is not None:
+            if canonical not in known:
+                return None, REASON_UNKNOWN_CANONICAL
+            resolved_values.add(canonical)
+
+        # Scoped espn_nba -> espn_url alias (basketball, competition 12 only).
+        if (
+            provider == "espn_nba"
+            and str(sport).strip().lower() == "basketball"
+            and competition == "12"
+        ):
+            alias_key = (sport, "espn_url", team_id_text)
+            if alias_key in conflicts:
+                return None, REASON_IDENTITY_MAPPING_CONFLICT
+            duplicate_identical = snapshot.get("duplicate_identical") or ()
+            if alias_key in duplicate_identical:
+                return None, REASON_IDENTITY_MAPPING_CONFLICT
+            alias_canonical = index.get(alias_key)
+            if alias_canonical is not None:
+                if alias_canonical not in known:
+                    return None, REASON_UNKNOWN_CANONICAL
+                alias_rows = [
+                    row
+                    for row in (snapshot.get("rows") or [])
+                    if str(row.get("sport") or "").strip().lower()
+                    == str(sport).strip().lower()
+                    and str(row.get("provider") or "").strip().lower() == "espn_url"
+                    and _text(row.get("provider_team_id")) == team_id_text
+                ]
+                if not alias_rows:
+                    continue
+                # Name must match the stored identity name.
+                name_matched_rows = [
+                    row
+                    for row in alias_rows
+                    if _names_match_helper(incoming_name, row.get("normalized_name"))
+                ]
+                if not name_matched_rows:
+                    # Fail closed: do not reuse the mapping on a name mismatch.
+                    continue
+                # Ambiguous normalized-name match: more than one canonical.
+                global_name_rows = [
+                    row
+                    for row in (snapshot.get("rows") or [])
+                    if str(row.get("sport") or "").strip().lower()
+                    == str(sport).strip().lower()
+                    and str(row.get("provider") or "").strip().lower() == "espn_url"
+                    and _normalize_identity_name(row.get("normalized_name"))
+                    == _normalize_identity_name(incoming_name)
+                    and bool(_normalize_identity_name(row.get("normalized_name")))
+                    and bool(_normalize_identity_name(incoming_name))
+                ]
+                if len({row.get("canonical_id") for row in global_name_rows}) > 1:
+                    return None, REASON_IDENTITY_MAPPING_CONFLICT
+                alias_canonicals = {
+                    row.get("canonical_id") for row in name_matched_rows
+                }
+                if len(alias_canonicals) != 1:
+                    return None, REASON_IDENTITY_MAPPING_CONFLICT
+                resolved_values.add(next(iter(alias_canonicals)))
     if not resolved_values:
         if stored:
             return None, REASON_MISSING_IDENTITY_MAPPING
