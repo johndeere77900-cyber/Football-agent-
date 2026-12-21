@@ -2558,7 +2558,7 @@ def test_espn_nba_alias_all_thirty_observed_ids():
         raw_payload = {
             "provider_provenance": {
                 "provider": "espn_nba",
-                "provider_team_ids": {"home": tid, "away": tid + 1000},
+                "provider_team_ids": {"home": str(tid), "away": str(tid + 1000)},
             },
             "teams": {
                 "home": {"id": tid, "name": name},
@@ -2719,14 +2719,19 @@ def test_espn_nba_alias_source_and_provenance_preserved():
     a, bb = BASKETBALL_TEAMS[0], BASKETBALL_TEAMS[1]
     identities = _basketball_espn_url_identity_rows([(a[0], a[1]), (bb[0], bb[1])])
     row = _espn_nba_basketball_row(6110, a, bb)
+    # Production ESPN NBA rows carry nested provider team ids as strings.
+    row["raw_json"]["provider_provenance"]["provider_team_ids"] = {
+        "home": str(a[0]),
+        "away": str(bb[0]),
+    }
     payload = _export_basketball([row], identity_rows=identities)
     assert len(payload["records"]) == 1
     rec = payload["records"][0]
     assert rec["source"] == "espn_nba"
     assert rec["raw_json"]["source"] == "espn_nba"
     assert rec["raw_json"]["provider_provenance"]["provider"] == "espn_nba"
-    assert rec["raw_json"]["provider_provenance"]["provider_team_ids"]["home"] == a[0]
-    assert rec["raw_json"]["provider_provenance"]["provider_team_ids"]["away"] == bb[0]
+    assert rec["raw_json"]["provider_provenance"]["provider_team_ids"]["home"] == str(a[0])
+    assert rec["raw_json"]["provider_provenance"]["provider_team_ids"]["away"] == str(bb[0])
 
 
 def test_names_match_helper_rejects_empty_normalized():
