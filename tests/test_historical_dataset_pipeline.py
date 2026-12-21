@@ -26,6 +26,38 @@ FOOTBALL_LEAGUE = 39
 BASKETBALL_LEAGUE = 12
 FOOTBALL_TEAMS = [(101, "alpha"), (102, "bravo"), (103, "charlie"), (104, "delta")]
 BASKETBALL_TEAMS = [(201, "Lakers"), (202, "Celtics"), (203, "Bulls"), (204, "Heat")]
+ESPN_NBA_PRODUCTION_TEAMS = [
+    (1, "Atlanta Hawks"),
+    (2, "Boston Celtics"),
+    (3, "New Orleans Pelicans"),
+    (4, "Chicago Bulls"),
+    (5, "Cleveland Cavaliers"),
+    (6, "Dallas Mavericks"),
+    (7, "Denver Nuggets"),
+    (8, "Detroit Pistons"),
+    (9, "Golden State Warriors"),
+    (10, "Houston Rockets"),
+    (11, "Indiana Pacers"),
+    (12, "LA Clippers"),
+    (13, "Los Angeles Lakers"),
+    (14, "Miami Heat"),
+    (15, "Milwaukee Bucks"),
+    (16, "Minnesota Timberwolves"),
+    (17, "Brooklyn Nets"),
+    (18, "New York Knicks"),
+    (19, "Orlando Magic"),
+    (20, "Philadelphia 76ers"),
+    (21, "Phoenix Suns"),
+    (22, "Portland Trail Blazers"),
+    (23, "Sacramento Kings"),
+    (24, "San Antonio Spurs"),
+    (25, "Oklahoma City Thunder"),
+    (26, "Utah Jazz"),
+    (27, "Washington Wizards"),
+    (28, "Toronto Raptors"),
+    (29, "Memphis Grizzlies"),
+    (30, "Charlotte Hornets"),
+]
 FOOTBALL_SOURCE = "synthetic_football"
 BASKETBALL_SOURCE = "synthetic_basketball"
 DEFAULT_CUTOFF = "2025-01-01T00:00:00+00:00"
@@ -171,6 +203,16 @@ def _basketball_raw_row(
                 "away": {"total": away_points},
             },
             "source": source,
+            **(
+                {
+                    "provider_provenance": {
+                        "provider": source,
+                        "provider_team_ids": {"home": home[0], "away": away[0]},
+                    }
+                }
+                if source == "espn_nba"
+                else {}
+            ),
         },
         "fetched_at": fetched_at,
     }
@@ -2508,24 +2550,36 @@ def test_espn_nba_alias_valid_resolves():
 
 
 def test_espn_nba_alias_all_thirty_observed_ids():
-    # Exercise a broad set of provider team ids through the resolver directly.
-    ids = list(range(1, 31))
-    for tid in ids:
-        name = f"Team{tid}"
+    # Exercise every production-observed ESPN NBA team id/name through the
+    # narrowly scoped alias, using the actual nested provenance shape.
+    for tid, name in ESPN_NBA_PRODUCTION_TEAMS:
         identities = _basketball_espn_url_identity_rows([(tid, name)])
         snapshot = pipeline._build_identity_snapshot("basketball", identities)
-        # incoming name matches stored normalized name
+        raw_payload = {
+            "provider_provenance": {
+                "provider": "espn_nba",
+                "provider_team_ids": {"home": tid, "away": tid + 1000},
+            },
+            "teams": {
+                "home": {"id": tid, "name": name},
+                "away": {"id": tid + 1000, "name": "Other"},
+            },
+        }
+        record = {
+            "home_team_id": tid,
+            "home_team": name,
+            "league_id": BASKETBALL_LEAGUE,
+        }
         resolved, reason = pipeline._resolve_canonical(
             "basketball",
             snapshot,
-            {"teams": {"home": {"id": tid, "name": name}, "away": {"id": tid + 1000, "name": "Other"}}},
+            raw_payload,
             "espn_nba",
             tid,
             None,
-            {"home_team_id": tid, "home_team": name, "league_id": BASKETBALL_LEAGUE},
+            record,
         )
-        # away unresolved is fine; home should resolve
-        assert resolved == f"basketball_team_{BASKETBALL_LEAGUE}_{tid}", (tid, resolved, reason)
+        assert resolved == f"basketball_team_{BASKETBALL_LEAGUE}_{tid}", (tid, name, resolved, reason)
 
 
 def test_espn_nba_alias_unknown_provider_id():
@@ -2670,6 +2724,9 @@ def test_espn_nba_alias_source_and_provenance_preserved():
     rec = payload["records"][0]
     assert rec["source"] == "espn_nba"
     assert rec["raw_json"]["source"] == "espn_nba"
+    assert rec["raw_json"]["provider_provenance"]["provider"] == "espn_nba"
+    assert rec["raw_json"]["provider_provenance"]["provider_team_ids"]["home"] == a[0]
+    assert rec["raw_json"]["provider_provenance"]["provider_team_ids"]["away"] == bb[0]
 
 
 def test_names_match_helper_rejects_empty_normalized():
