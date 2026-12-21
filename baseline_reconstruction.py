@@ -1388,19 +1388,15 @@ def _reconstruct(
         else "basketball_model.predict_game(model_artifact=None, calibrator=None, "
         "point-in-time reconstructed home_stats_override/away_stats_override)"
     )
-    if scored > 0:
-        status = "EVALUATED"
-    elif eligible_count > 0:
-        status = "NO_SCORED_EVENTS"
-    elif exclusion_counts.get("BEFORE_CANDIDATE_TRAINING_CUTOFF", 0) > 0:
-        status = "INSUFFICIENT_POST_CUTOFF_EVIDENCE"
-    else:
-        status = "NO_ELIGIBLE_EVENTS"
+    status = (
+        "EVALUATED"
+        if scored > 0
+        else ("NO_SCORED_EVENTS" if eligible_count > 0 else "NO_ELIGIBLE_EVENTS")
+    )
 
     report: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "status": status,
-        "final_decision": status,
         "sport": sport,
         "provenance": {
             "repository_commit": commit,

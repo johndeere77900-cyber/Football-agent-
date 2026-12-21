@@ -1,18 +1,33 @@
 name: Offline Baseline Reconstruction
 
-# Dedicated, read-only offline workflow. It exports authenticated historical
-# datasets through the approved read-only mechanism, verifies them, retrieves
-# frozen candidate artifacts without activating or promoting them, and runs
-# candidate-versus-incumbent reconstruction independently for football and
-# basketball. No database writes, retraining, activation or promotion occur.
+# Dedicated, read-only offline workflow with two separate jobs.
+#
+# GitHub jobs cannot read secrets from two environments at once, so the
+# operations are split by the environment that owns each secret:
+#
+# 1. retrieve-candidates (environment: read-only-export)
+#      - exports both authenticated historical datasets with SELECT only;
+#      - reads frozen candidate artifacts, including parameters, through the
+#        approved read-only role (FOOTBALL_AUDIT_RO_DSN);
+#      - signs a small candidate bundle with the existing manifest key and
+#        uploads the inputs as a private, short-retention artifact.
+# 2. reconstruct (environment: dataset-verification)
+#      - holds only FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS;
+#      - verifies both dataset manifests and the candidate bundle signature;
+#      - runs candidate-versus-incumbent reconstruction for football and
+#        basketball independently and uploads the reports.
+#
+# No database writes, retraining, activation, promotion or export beyond the
+# approved read-only mechanism happen here. Secrets, connection strings,
+# signing keys, trusted keys and artifact parameters are never printed.
 
 on:
   workflow_dispatch:
     inputs:
-      candidate_training_cutoff:
-        description: 'Candidate training cutoff (UTC, ISO-8601)'
-        required: true
-        default: '2026-12-20T09:28:43Z'
+      candidate_version:
+        description: 'Optional frozen candidate version to evaluate (both sports). Defaults to the newest stored candidate.'
+        required: false
+        default: ''
       evaluation_cutoff:
         description: 'Evaluation window end (UTC, ISO-8601). Defaults to now.'
         required: false
@@ -34,39 +49,97 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  reconstruct:
-    name: Offline baseline reconstruction
+  retrieve-candidates:
+    name: Read-only export and candidate retrieval
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    environment: dataset-verification
+    timeout-minutes: 40
+    environment: read-only-export
 
     steps:
+      - name: Enforce approved production repository and ref
+        # Production credentials must never reach workflow code dispatched from
+        # an unapproved repository or ref. This runs before any secret is read
+        # or any database connection is opened, and it does not rely on a
+        # manual input or a user-supplied branch name.
+        env:
+          REQUESTED_REPOSITORY: ${{ github.repository }}
+          REQUESTED_REF: ${{ github.ref }}
+          APPROVED_REPOSITORY: johndeere77900-cyber/Football-agent-
+          APPROVED_REF: refs/heads/main
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED_REPOSITORY" != "$APPROVED_REPOSITORY" ]; then
+            echo "ERROR: production retrieval is only allowed in $APPROVED_REPOSITORY (requested: $REQUESTED_REPOSITORY)."
+            exit 1
+          fi
+          if [ "$REQUESTED_REF" != "$APPROVED_REF" ]; then
+            echo "ERROR: production retrieval is only allowed on $APPROVED_REF (requested: $REQUESTED_REF)."
+            exit 1
+          fi
+          echo "Approved repository and ref confirmed."
+
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: |
-          set -euo pipefail
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-
-      - name: Fail closed when trusted verification keys are missing
+      - name: Fail closed when required secrets are missing
         env:
-          TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
+          AUDIT_RO_DSN: ${{ secrets.FOOTBALL_AUDIT_RO_DSN }}
+          MANIFEST_KEY: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY }}
+          MANIFEST_KEY_ID: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY_ID }}
         run: |
           set -euo pipefail
-          if [ -z "$TRUSTED_KEYS" ]; then
-            echo "ERROR: FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS is not set."
+          missing=0
+          if [ -z "$AUDIT_RO_DSN" ]; then
+            echo "ERROR: FOOTBALL_AUDIT_RO_DSN is not set for environment read-only-export."
+            missing=1
+          fi
+          if [ -z "$MANIFEST_KEY" ]; then
+            echo "ERROR: FOOTBALL_DATASET_MANIFEST_KEY is not set for environment read-only-export."
+            missing=1
+          fi
+          if [ -z "$MANIFEST_KEY_ID" ]; then
+            echo "ERROR: FOOTBALL_DATASET_MANIFEST_KEY_ID is not set for environment read-only-export."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
             exit 1
           fi
-          echo "Trusted verification keys are present. No key value is printed."
+          echo "Required retrieval secrets are present. No secret value is printed."
+
+      - name: Validate workflow inputs
+        env:
+          RAW_SEASONS: ${{ inputs.seasons }}
+          RAW_EVAL_CUTOFF: ${{ inputs.evaluation_cutoff }}
+          RAW_WINDOW_START: ${{ inputs.window_start }}
+        run: |
+          set -euo pipefail
+          read -r -a SEASON_LIST <<< "$RAW_SEASONS"
+          if [ "${#SEASON_LIST[@]}" -lt 1 ] || [ "${#SEASON_LIST[@]}" -gt 12 ]; then
+            echo "ERROR: seasons must contain between 1 and 12 values."
+            exit 1
+          fi
+          for year in "${SEASON_LIST[@]}"; do
+            if ! [[ "$year" =~ ^[0-9]{4}$ ]]; then
+              echo "ERROR: season '$year' is not a 4-digit year."
+              exit 1
+            fi
+          done
+          for stamp in "$RAW_EVAL_CUTOFF" "$RAW_WINDOW_START"; do
+            if [ -n "$stamp" ] && ! [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\+00:00|Z)$ ]]; then
+              echo "ERROR: optional timestamps must be UTC ISO-8601 values like 2025-01-01T00:00:00+00:00."
+              exit 1
+            fi
+          done
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
       - name: Export football dataset (read-only)
         env:
@@ -97,46 +170,126 @@ jobs:
             --expected-role football_audit_ro --seasons "$SEASONS_ARG" \
             --out artifacts/dataset/basketball-export.json
 
-      - name: Verify datasets (authenticated, no DB)
+      - name: Retrieve frozen candidate artifacts (read-only, signed)
         env:
-          FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
-          CUTOFF: ${{ inputs.candidate_training_cutoff }}
-        run: |
-          set -euo pipefail
-          python3 historical_dataset_pipeline.py verify \
-            --path artifacts/dataset/football-export.json \
-            --candidate-training-cutoff "$CUTOFF" \
-            --out artifacts/verification/football-quality.json
-          python3 historical_dataset_pipeline.py verify \
-            --path artifacts/dataset/basketball-export.json \
-            --candidate-training-cutoff "$CUTOFF" \
-            --out artifacts/verification/basketball-quality.json
-
-      - name: Retrieve frozen candidate artifacts (read-only)
-        env:
-          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          FOOTBALL_AUDIT_RO_DSN: ${{ secrets.FOOTBALL_AUDIT_RO_DSN }}
+          FOOTBALL_DATASET_MANIFEST_KEY: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY }}
+          FOOTBALL_DATASET_MANIFEST_KEY_ID: ${{ secrets.FOOTBALL_DATASET_MANIFEST_KEY_ID }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/candidates
-          python3 - <<'PY'
-          import json, os
-          import model_training as mt
-          for sport in ("football", "basketball"):
-              arts = [a for a in mt.list_artifacts(sport) if a.get("status") == "candidate"]
-              if not arts:
-                  raise SystemExit(f"no candidate artifact for {sport}")
-              # Use the latest candidate by created_at/version ordering already returned.
-              art = arts[0]
-              with open(f"artifacts/candidates/{sport}-candidate.json", "w", encoding="utf-8") as fh:
-                  json.dump(art, fh, ensure_ascii=False, indent=2, sort_keys=True)
-                  fh.write("\n")
-              print(f"{sport}: {art.get('version')}")
+          python3 offline_candidate_retrieval.py \
+            --out artifacts/candidates/candidate-bundle.json
+
+      - name: Upload signed inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: offline-reconstruction-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/dataset/
+            artifacts/candidates/
+          if-no-files-found: error
+          retention-days: 1
+
+  reconstruct:
+    name: Authenticated verification and reconstruction
+    needs: retrieve-candidates
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: dataset-verification
+
+    steps:
+      - name: Enforce approved production repository and ref
+        env:
+          REQUESTED_REPOSITORY: ${{ github.repository }}
+          REQUESTED_REF: ${{ github.ref }}
+          APPROVED_REPOSITORY: johndeere77900-cyber/Football-agent-
+          APPROVED_REF: refs/heads/main
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED_REPOSITORY" != "$APPROVED_REPOSITORY" ]; then
+            echo "ERROR: production reconstruction is only allowed in $APPROVED_REPOSITORY (requested: $REQUESTED_REPOSITORY)."
+            exit 1
+          fi
+          if [ "$REQUESTED_REF" != "$APPROVED_REF" ]; then
+            echo "ERROR: production reconstruction is only allowed on $APPROVED_REF (requested: $REQUESTED_REF)."
+            exit 1
+          fi
+          echo "Approved repository and ref confirmed."
+
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Fail closed when the trusted verification keys are missing
+        env:
+          TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TRUSTED_KEYS" ]; then
+            echo "ERROR: FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS is not set for environment dataset-verification."
+            exit 1
+          fi
+          echo "Trusted verification keys are present. No key value is printed."
+
+      - name: Download signed inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: offline-reconstruction-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve candidate versions from the signed bundle
+        id: candidates
+        env:
+          FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import offline_candidate_retrieval as retrieval
+
+          with open("artifacts/candidates/candidate-bundle.json", encoding="utf-8") as fh:
+              bundle = json.load(fh)
+          trust = retrieval.verify_candidate_bundle(bundle)
+          requested = os.environ.get("CANDIDATE_VERSION") or None
+          for sport in retrieval.SUPPORTED_SPORTS:
+              artifact = retrieval.select_candidate(trust, sport, version=requested)
+              print(f"{sport}={artifact['version']}")
           PY
+          echo "Candidate bundle signature and database identity verified."
+
+      - name: Verify datasets (authenticated, no DB)
+        env:
+          FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
+          FOOTBALL_VERSION: ${{ steps.candidates.outputs.football }}
+          BASKETBALL_VERSION: ${{ steps.candidates.outputs.basketball }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/verification
+          python3 historical_dataset_pipeline.py verify \
+            --path artifacts/dataset/football-export.json \
+            --candidate-version "$FOOTBALL_VERSION" \
+            --out artifacts/verification/football-quality.json
+          python3 historical_dataset_pipeline.py verify \
+            --path artifacts/dataset/basketball-export.json \
+            --candidate-version "$BASKETBALL_VERSION" \
+            --out artifacts/verification/basketball-quality.json
 
       - name: Run offline reconstruction
         env:
           FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS: ${{ secrets.FOOTBALL_DATASET_MANIFEST_TRUSTED_KEYS }}
-          CUTOFF: ${{ inputs.candidate_training_cutoff }}
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
           EVAL_CUTOFF: ${{ inputs.evaluation_cutoff }}
           WINDOW_START: ${{ inputs.window_start }}
         run: |
@@ -144,18 +297,17 @@ jobs:
           mkdir -p artifacts/reconstruction
           ARGS=(--football-dataset artifacts/dataset/football-export.json
                 --basketball-dataset artifacts/dataset/basketball-export.json
-                --football-artifact artifacts/candidates/football-candidate.json
-                --basketball-artifact artifacts/candidates/basketball-candidate.json
-                --candidate-training-cutoff "$CUTOFF"
+                --candidate-bundle artifacts/candidates/candidate-bundle.json
                 --out-dir artifacts/reconstruction)
+          if [ -n "$CANDIDATE_VERSION" ]; then ARGS+=(--candidate-version "$CANDIDATE_VERSION"); fi
           if [ -n "$EVAL_CUTOFF" ]; then ARGS+=(--evaluation-cutoff "$EVAL_CUTOFF"); fi
           if [ -n "$WINDOW_START" ]; then ARGS+=(--window-start "$WINDOW_START"); fi
           python3 offline_baseline_reconstruction.py "${ARGS[@]}"
 
       - name: Upload reconstruction report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: offline-reconstruction-${{ github.run_id }}-${{ github.run_attempt }}
+          name: offline-reconstruction-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/reconstruction/
           if-no-files-found: error
           retention-days: 30
