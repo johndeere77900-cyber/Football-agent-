@@ -2457,3 +2457,224 @@ def test_real_postgresql_transaction_rejects_writes():
     finally:
         connection.rollback()
         connection.close()
+
+
+# ---------------------------------------------------------------------------
+# Scoped espn_nba -> espn_url identity alias (historical dataset export)
+# ---------------------------------------------------------------------------
+
+def _basketball_espn_url_identity_rows(team_specs):
+    """Identity rows under the espn_url provider for basketball competition 12."""
+    rows = []
+    for team_id, name in team_specs:
+        rows.append(
+            {
+                "sport": "basketball",
+                "canonical_id": f"basketball_team_{BASKETBALL_LEAGUE}_{team_id}",
+                "provider": "espn_url",
+                "provider_team_id": str(team_id),
+                "normalized_name": str(name).lower(),
+                "display_name": name,
+                "league_id": BASKETBALL_LEAGUE,
+            }
+        )
+    return rows
+
+
+def _espn_nba_basketball_row(game_id, home, away):
+    return _basketball_raw_row(
+        game_id,
+        "2025-01-06T23:00:00+00:00",
+        home,
+        away,
+        110,
+        100,
+        source="espn_nba",
+    )
+
+
+def test_espn_nba_alias_valid_resolves():
+    row = _espn_nba_basketball_row(6101, BASKETBALL_TEAMS[0], BASKETBALL_TEAMS[1])
+    identities = _basketball_espn_url_identity_rows(
+        [(BASKETBALL_TEAMS[0][0], BASKETBALL_TEAMS[0][1]), (BASKETBALL_TEAMS[1][0], BASKETBALL_TEAMS[1][1])]
+    )
+    payload = _export_basketball([row], identity_rows=identities)
+    assert len(payload["records"]) == 1
+    rec = payload["records"][0]
+    assert rec["canonical_home_id"] == f"basketball_team_{BASKETBALL_LEAGUE}_{BASKETBALL_TEAMS[0][0]}"
+    assert rec["canonical_away_id"] == f"basketball_team_{BASKETBALL_LEAGUE}_{BASKETBALL_TEAMS[1][0]}"
+    assert rec["source"] == "espn_nba"
+    assert rec["raw_json"] is not None
+
+
+def test_espn_nba_alias_all_thirty_observed_ids():
+    # Exercise a broad set of provider team ids through the resolver directly.
+    ids = list(range(1, 31))
+    for tid in ids:
+        name = f"Team{tid}"
+        identities = _basketball_espn_url_identity_rows([(tid, name)])
+        snapshot = pipeline._build_identity_snapshot("basketball", identities)
+        # incoming name matches stored normalized name
+        resolved, reason = pipeline._resolve_canonical(
+            "basketball",
+            snapshot,
+            {"teams": {"home": {"id": tid, "name": name}, "away": {"id": tid + 1000, "name": "Other"}}},
+            "espn_nba",
+            tid,
+            None,
+            {"home_team_id": tid, "home_team": name, "league_id": BASKETBALL_LEAGUE},
+        )
+        # away unresolved is fine; home should resolve
+        assert resolved == f"basketball_team_{BASKETBALL_LEAGUE}_{tid}", (tid, resolved, reason)
+
+
+def test_espn_nba_alias_unknown_provider_id():
+    identities = _basketball_espn_url_identity_rows([(BASKETBALL_TEAMS[0][0], BASKETBALL_TEAMS[0][1])])
+    row = _espn_nba_basketball_row(6102, (9999, "Ghost"), BASKETBALL_TEAMS[1])
+    # identity rows do not contain 9999
+    payload = _export_basketball([row], identity_rows=identities)
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] in (
+        pipeline.REASON_UNRESOLVED_CANONICAL,
+        pipeline.REASON_MISSING_IDENTITY_MAPPING,
+    )
+
+
+def test_espn_nba_alias_wrong_name_rejected():
+    identities = _basketball_espn_url_identity_rows(
+        [(BASKETBALL_TEAMS[0][0], "CompletelyDifferentName")]
+    )
+    row = _espn_nba_basketball_row(6103, BASKETBALL_TEAMS[0], BASKETBALL_TEAMS[1])
+    # identity for team 0 has wrong name; away team has no identity at all
+    payload = _export_basketball([row], identity_rows=identities)
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] in (
+        pipeline.REASON_UNRESOLVED_CANONICAL,
+        pipeline.REASON_MISSING_IDENTITY_MAPPING,
+    )
+
+
+def test_espn_nba_alias_conflicting_canonical_rejected():
+    a = BASKETBALL_TEAMS[0]
+    identities = _basketball_espn_url_identity_rows([(a[0], a[1])]) + [
+        {
+            "sport": "basketball",
+            "canonical_id": "basketball_team_12_conflict",
+            "provider": "espn_url",
+            "provider_team_id": str(a[0]),
+            "normalized_name": a[1].lower(),
+            "display_name": a[1],
+            "league_id": BASKETBALL_LEAGUE,
+        }
+    ]
+    row = _espn_nba_basketball_row(6104, a, BASKETBALL_TEAMS[1])
+    payload = _export_basketball([row], identity_rows=identities)
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] == pipeline.REASON_IDENTITY_MAPPING_CONFLICT
+
+
+def test_espn_nba_alias_duplicate_identical_rejected():
+    a = BASKETBALL_TEAMS[0]
+    identities = _basketball_espn_url_identity_rows([(a[0], a[1])]) + [
+        {
+            "sport": "basketball",
+            "canonical_id": f"basketball_team_{BASKETBALL_LEAGUE}_{a[0]}",
+            "provider": "espn_url",
+            "provider_team_id": str(a[0]),
+            "normalized_name": a[1].lower(),
+            "display_name": a[1],
+            "league_id": BASKETBALL_LEAGUE,
+        }
+    ]
+    row = _espn_nba_basketball_row(6105, a, BASKETBALL_TEAMS[1])
+    # away team lacks identity -> overall unresolved, but home alias must be rejected as conflict.
+    # Build a scenario where both teams resolve via espn_url duplicate-identical for home only is enough to
+    # observe conflict on home: provide identity for away via normal espn_url too.
+    away = BASKETBALL_TEAMS[1]
+    identities = identities + _basketball_espn_url_identity_rows([(away[0], away[1])])
+    payload = _export_basketball([row], identity_rows=identities)
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] == pipeline.REASON_IDENTITY_MAPPING_CONFLICT
+
+
+def test_espn_nba_alias_ambiguous_name_rejected():
+    a = BASKETBALL_TEAMS[0]
+    b = BASKETBALL_TEAMS[1]
+    # Two different canonicals share the same normalized name "lakers".
+    identities = [
+        {
+            "sport": "basketball",
+            "canonical_id": "basketball_team_12_201",
+            "provider": "espn_url",
+            "provider_team_id": str(a[0]),
+            "normalized_name": "lakers",
+            "display_name": "Lakers",
+            "league_id": BASKETBALL_LEAGUE,
+        },
+        {
+            "sport": "basketball",
+            "canonical_id": "basketball_team_12_999",
+            "provider": "espn_url",
+            "provider_team_id": str(b[0]),
+            "normalized_name": "lakers",
+            "display_name": "Lakers",
+            "league_id": BASKETBALL_LEAGUE,
+        },
+    ]
+    # incoming espn_nba row for team a (id present) with name Lakers
+    row = _espn_nba_basketball_row(6106, a, b)
+    # provide espn_url identity for away team b under its own name to avoid away-side noise
+    identities = identities + _basketball_espn_url_identity_rows([(b[0], b[1])])
+    payload = _export_basketball([row], identity_rows=identities)
+    assert payload["records"] == []
+    assert payload["excluded_records"][0]["reason"] == pipeline.REASON_IDENTITY_MAPPING_CONFLICT
+
+
+def test_espn_nba_alias_outside_competition_12_rejected():
+    a, bb = BASKETBALL_TEAMS[0], BASKETBALL_TEAMS[1]
+    identities = _basketball_espn_url_identity_rows([(a[0], a[1]), (bb[0], bb[1])])
+    row = _basketball_raw_row(
+        6107, "2025-01-06T23:00:00+00:00", a, bb, 110, 100, source="espn_nba", league=13
+    )
+    payload = _export_basketball([row], identity_rows=identities)
+    # competition 13 not 12 -> alias not applied; identities are for comp 12 but league_id in row 13.
+    # Either way should not resolve cleanly.
+    assert payload["records"] == []
+
+
+def test_espn_url_direct_behavior_preserved():
+    a, bb = BASKETBALL_TEAMS[0], BASKETBALL_TEAMS[1]
+    identities = _basketball_espn_url_identity_rows([(a[0], a[1]), (bb[0], bb[1])])
+    row = _basketball_raw_row(
+        6108, "2025-01-06T23:00:00+00:00", a, bb, 110, 100, source="espn_url"
+    )
+    payload = _export_basketball([row], identity_rows=identities)
+    assert len(payload["records"]) == 1
+    assert payload["records"][0]["source"] == "espn_url"
+
+
+def test_football_identity_resolution_unchanged():
+    a, b = FOOTBALL_TEAMS[0], FOOTBALL_TEAMS[1]
+    row = _football_raw_row(6109, "2025-01-10T15:00:00+00:00", a, b, 1, 0)
+    payload = _export_football([row])
+    assert len(payload["records"]) == 1
+    assert payload["records"][0]["canonical_home_id"] == _football_canonical("alpha")
+
+
+def test_espn_nba_alias_source_and_provenance_preserved():
+    a, bb = BASKETBALL_TEAMS[0], BASKETBALL_TEAMS[1]
+    identities = _basketball_espn_url_identity_rows([(a[0], a[1]), (bb[0], bb[1])])
+    row = _espn_nba_basketball_row(6110, a, bb)
+    payload = _export_basketball([row], identity_rows=identities)
+    assert len(payload["records"]) == 1
+    rec = payload["records"][0]
+    assert rec["source"] == "espn_nba"
+    assert rec["raw_json"]["source"] == "espn_nba"
+
+
+def test_names_match_helper_rejects_empty_normalized():
+    assert pipeline._names_match_helper("", "") is False
+    assert pipeline._names_match_helper(None, "Lakers") is False
+    assert pipeline._names_match_helper("Lakers", "") is False
+    # normalized empty from whitespace-only stored name
+    assert pipeline._names_match_helper("Lakers", "   ") is False

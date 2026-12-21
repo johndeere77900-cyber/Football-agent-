@@ -451,7 +451,11 @@ def _names_match_helper(incoming: Any, stored_normalized: Any) -> bool:
     stored_text = _text(stored_normalized)
     if incoming_text is None or stored_text is None:
         return False
-    if _normalize_identity_name(incoming_text) == _normalize_identity_name(stored_text):
+    incoming_norm = _normalize_identity_name(incoming_text)
+    stored_norm = _normalize_identity_name(stored_text)
+    if not incoming_norm or not stored_norm:
+        return False
+    if incoming_norm == stored_norm:
         return True
     if incoming_text.strip().lower() == stored_text.strip().lower():
         return True
@@ -561,6 +565,9 @@ def _resolve_canonical(
             alias_key = (sport, "espn_url", team_id_text)
             if alias_key in conflicts:
                 return None, REASON_IDENTITY_MAPPING_CONFLICT
+            duplicate_identical = snapshot.get("duplicate_identical") or ()
+            if alias_key in duplicate_identical:
+                return None, REASON_IDENTITY_MAPPING_CONFLICT
             alias_canonical = index.get(alias_key)
             if alias_canonical is not None:
                 if alias_canonical not in known:
@@ -593,6 +600,8 @@ def _resolve_canonical(
                     and str(row.get("provider") or "").strip().lower() == "espn_url"
                     and _normalize_identity_name(row.get("normalized_name"))
                     == _normalize_identity_name(incoming_name)
+                    and bool(_normalize_identity_name(row.get("normalized_name")))
+                    and bool(_normalize_identity_name(incoming_name))
                 ]
                 if len({row.get("canonical_id") for row in global_name_rows}) > 1:
                     return None, REASON_IDENTITY_MAPPING_CONFLICT
