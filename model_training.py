@@ -33,6 +33,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import config
 import fixture_identity
+import team_identity
 import historical_target_policy
 import model_activation
 import poisson_model
@@ -268,8 +269,11 @@ def _team_keys(row: Dict[str, Any], sport: str) -> Tuple[Optional[str], Optional
         home = row.get("canonical_home_id") or row.get("home_team_id") or row.get("home_team")
         away = row.get("canonical_away_id") or row.get("away_team_id") or row.get("away_team")
     else:
-        home = row.get("home_team_id") or row.get("home_team")
-        away = row.get("away_team_id") or row.get("away_team")
+        # Basketball uses verified canonical ids only, so training and inference
+        # share one identity representation. A provider id or display name is
+        # never a fitting key.
+        home = row.get("canonical_home_id")
+        away = row.get("canonical_away_id")
     return (
         str(home) if home is not None else None,
         str(away) if away is not None else None,
@@ -519,24 +523,8 @@ def build_dataset(
                 # A football model key is a verified canonical id only. A
                 # provider id or a display name stays a display field and is
                 # never a fitting key.
-                "home": (
-                    item.get("canonical_home_id")
-                    if sport == FOOTBALL
-                    else (
-                        item.get("canonical_home_id")
-                        or item.get("home_team_id")
-                        or item.get("home_team")
-                    )
-                ),
-                "away": (
-                    item.get("canonical_away_id")
-                    if sport == FOOTBALL
-                    else (
-                        item.get("canonical_away_id")
-                        or item.get("away_team_id")
-                        or item.get("away_team")
-                    )
-                ),
+                "home": item.get("canonical_home_id"),
+                "away": item.get("canonical_away_id"),
                 "home_team": item.get("home_team"),
                 "away_team": item.get("away_team"),
                 "canonical_home_id": item.get("canonical_home_id"),
@@ -2289,6 +2277,32 @@ def run_training(
     return result
 
 
+def _resolve_basketball_canonical(record: Dict[str, Any], side: str) -> Optional[str]:
+    """Resolve a basketball row's team to its verified canonical id.
+
+    Uses the same resolver as the live prediction path, so training and
+    inference share one identity representation. Returns None when no verified
+    mapping (including the scoped espn_nba -> espn_url alias) exists; the row
+    then stays unresolved and is excluded rather than falling back to a raw
+    provider id.
+    """
+    if side == "home":
+        name = record.get("home_team")
+        provider_id = record.get("home_team_id")
+    else:
+        name = record.get("away_team")
+        provider_id = record.get("away_team_id")
+    provider = str(record.get("source") or "").strip()
+    league_id = record.get("league_id")
+    try:
+        resolved = team_identity.resolve_canonical_team_id(
+            name, provider, provider_id, league_id=league_id, sport=BASKETBALL
+        )
+    except Exception:
+        return None
+    return str(resolved) if resolved is not None else None
+
+
 # ---------------------------------------------------------------- source rows
 
 
@@ -2340,7 +2354,18 @@ def load_rows(sport: str, cutoff: str) -> List[Dict[str, Any]]:
     finally:
         conn.close()
     fields = _ROW_FIELDS[sport]
-    return [dict(zip(fields, row)) for row in rows]
+    result = [dict(zip(fields, row)) for row in rows]
+    if sport == BASKETBALL:
+        for record in result:
+            if record.get("canonical_home_id") is None:
+                record["canonical_home_id"] = _resolve_basketball_canonical(
+                    record, "home"
+                )
+            if record.get("canonical_away_id") is None:
+                record["canonical_away_id"] = _resolve_basketball_canonical(
+                    record, "away"
+                )
+    return result
 
 
 def _decode_raw_payload(value: Any) -> Optional[Dict[str, Any]]:

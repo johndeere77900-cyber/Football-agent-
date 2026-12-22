@@ -77,6 +77,8 @@ def _basketball_rows(count: int = _PROMOTION_CORPUS):
                 "away_team": f"T{(index + 1) % 10}",
                 "home_team_id": f"T{index % 10}",
                 "away_team_id": f"T{(index + 1) % 10}",
+                "canonical_home_id": f"T{index % 10}",
+                "canonical_away_id": f"T{(index + 1) % 10}",
                 "home_points": 100 + index % 20,
                 "away_points": 95 + index % 15,
             }

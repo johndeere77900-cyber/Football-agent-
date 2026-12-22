@@ -971,9 +971,11 @@ def test_training_cutoff_rule_matches_build_dataset_inclusion():
                 "status_short": "FT",
                 "home_team": "Lakers",
                 "away_team": "Celtics",
-                "home_team_id": "201",
-                "away_team_id": "202",
-                "home_points": 110,
+                                    "home_team_id": "201",
+                    "away_team_id": "202",
+                    "canonical_home_id": "201",
+                    "canonical_away_id": "202",
+                    "home_points": 110,
                 "away_points": 100,
             }
         )
