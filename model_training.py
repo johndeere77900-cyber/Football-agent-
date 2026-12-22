@@ -975,15 +975,86 @@ def predict_football_full(
     return {"expected_home_goals": expected[0], "expected_away_goals": expected[1]}
 
 
+def _normalize_basketball_team_key(value: Any) -> Optional[str]:
+    """Canonical string key for a basketball provider team id.
+
+    Integer and string representations of the same provider key resolve to the
+    same string, so a model fitted with integer keys and serialized through
+    JSON (which turns keys into strings) can still be scored. Missing, null,
+    boolean and malformed identifiers never become valid keys, and a key is
+    never invented.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        return text
+    return None
+
+
+def _normalized_basketball_maps(
+    params: Dict[str, Any],
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Return (offence, defence) with normalized string keys.
+
+    Returns None when the parameters are malformed or when two distinct source
+    keys collapse onto the same normalized key, so a collision is detected
+    instead of silently overwriting one team's parameters. Offence and defence
+    are normalized with the same rule, so both resolve against one identity set.
+    """
+    offence_raw = params.get("offence")
+    defence_raw = params.get("defence")
+    if not isinstance(offence_raw, dict) or not isinstance(defence_raw, dict):
+        return None
+    offence_norm: Dict[str, Any] = {}
+    for raw_key, value in offence_raw.items():
+        key = _normalize_basketball_team_key(raw_key)
+        # A malformed key is not a recoverable condition: the whole artifact is
+        # refused rather than silently dropping that team's parameters.
+        if key is None:
+            return None
+        if key in offence_norm:
+            return None
+        offence_norm[key] = value
+    defence_norm: Dict[str, Any] = {}
+    for raw_key, value in defence_raw.items():
+        key = _normalize_basketball_team_key(raw_key)
+        if key is None:
+            return None
+        if key in defence_norm:
+            return None
+        defence_norm[key] = value
+    return offence_norm, defence_norm
+
+
 def predict_basketball(params: Dict[str, Any], home: str, away: str) -> Optional[Dict[str, float]]:
-    offence = params.get("offence") or {}
-    defence = params.get("defence") or {}
-    if home not in offence or away not in offence or home not in defence or away not in defence:
+    maps = _normalized_basketball_maps(params)
+    if maps is None:
+        return None
+    offence, defence = maps
+    home_key = _normalize_basketball_team_key(home)
+    away_key = _normalize_basketball_team_key(away)
+    if home_key is None or away_key is None:
+        return None
+    if (
+        home_key not in offence
+        or away_key not in offence
+        or home_key not in defence
+        or away_key not in defence
+    ):
         return None
     league_avg = float(params["league_average_points"])
     home_edge = float(params["home_edge"])
-    expected_home = league_avg * offence[home] * defence[away] + home_edge / 2.0
-    expected_away = league_avg * offence[away] * defence[home] - home_edge / 2.0
+    expected_home = (
+        league_avg * offence[home_key] * defence[away_key] + home_edge / 2.0
+    )
+    expected_away = (
+        league_avg * offence[away_key] * defence[home_key] - home_edge / 2.0
+    )
     margin = expected_home - expected_away
     std = max(float(params.get("margin_std_dev") or 12.0), 1e-6)
     home_win = 0.5 * (1.0 + math.erf(margin / (std * math.sqrt(2))))

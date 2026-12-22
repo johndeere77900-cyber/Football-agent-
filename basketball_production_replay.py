@@ -504,10 +504,9 @@ def _replay_fixture(
     fixture_key = logical_fixture_key(game, competition)
     home_id = _team_id(game, "home")
     away_id = _team_id(game, "away")
-    # Resolve a canonical identity when a verified mapping exists; otherwise
-    # fall back to a provider-namespaced key so a live fixture with usable
-    # team ids is not misclassified as unresolved. Provider ids are never
-    # treated as interchangeable across providers.
+    # Require verified canonical resolution for both teams. A provider id is
+    # never manufactured into a canonical id; unresolved identities are
+    # excluded with an explicit reason instead.
     provider = (game.get("provider_provenance") or {}).get("provider") or "espn_nba"
     teams = game.get("teams") or {}
     home_name = (teams.get("home") or {}).get("name")
@@ -527,10 +526,6 @@ def _replay_fixture(
     except Exception:
         home_canonical = None
         away_canonical = None
-    if home_canonical is None and home_id is not None:
-        home_canonical = f"{provider}:{home_id}"
-    if away_canonical is None and away_id is not None:
-        away_canonical = f"{provider}:{away_id}"
     identity_row = {
         "home_team_id": home_id,
         "away_team_id": away_id,

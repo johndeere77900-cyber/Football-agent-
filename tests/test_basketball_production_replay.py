@@ -31,13 +31,14 @@ def _game(
     status: str = "FT",
     season: int = SEASON,
 ):
+    _names = {1: "Lakers", 2: "Celtics", 3: "Bucks", 4: "Heat"}
     return {
         "id": game_id,
         "date": kickoff,
         "league": {"id": LEAGUE, "season": season, "name": "NBA"},
         "teams": {
-            "home": {"id": home, "name": f"Team {home}"},
-            "away": {"id": away, "name": f"Team {away}"},
+            "home": {"id": home, "name": _names.get(home, f"Team {home}")},
+            "away": {"id": away, "name": _names.get(away, f"Team {away}")},
         },
         "scores": {"home": {"total": home_points}, "away": {"total": away_points}},
         "status": {"short": status},
@@ -1083,3 +1084,22 @@ def test_a_prediction_made_on_another_line_is_rejected(monkeypatch):
     assert report["exclusions"]["total_line_mismatch"] >= 1
     assert _target_records(report) == []
     assert report["expected_ledger_rows"] == 0
+
+
+def test_unresolved_provider_ids_cannot_pass_replay_canonical_eligibility():
+    game = _game(2001, TARGET_KICKOFF, 1, 2, 112, 105, status="FT")
+    game["teams"]["home"]["name"] = "Team 1"
+    game["teams"]["away"]["name"] = "Team 2"
+    outcome = replay_mod._replay_fixture(
+        game,
+        _history(),
+        competition="NBA",
+        season=SEASON,
+        minimum_matches=1,
+        total_line=215.5,
+        simulation_run_id=None,
+        registry=[],
+        activations=[],
+    )
+    assert outcome["status"] == "EXCLUDED"
+    assert outcome["reason"] == "UNRESOLVED_IDENTITY"
