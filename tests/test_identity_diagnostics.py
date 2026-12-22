@@ -81,3 +81,65 @@ def test_verify_basketball_aliases_reports_collision():
     verified = {("a", 12), ("b", 12)}
     issues = ti.verify_basketball_aliases(configured, verified)
     assert any(i["issue"] == "multiple_aliases_same_canonical" for i in issues)
+
+def test_basketball_cross_source_duplicates_same_orientation():
+    rows = [
+        {"source": "espn_url", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+        {"source": "espn_nba", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+    ]
+    dups = fi.basketball_cross_source_duplicates(rows)
+    assert len(dups) == 1
+
+
+def test_basketball_cross_source_duplicates_reversed_orientation_and_scores():
+    rows = [
+        {"source": "espn_url", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+        {"source": "espn_nba", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 2, "away_team_id": 1, "home_points": 90, "away_points": 100},
+    ]
+    dups = fi.basketball_cross_source_duplicates(rows)
+    assert len(dups) == 1
+    assert set(dups[0]["sources"]) == {"espn_url", "espn_nba"}
+
+
+def test_basketball_cross_source_duplicates_different_scores_not_duplicate():
+    rows = [
+        {"source": "espn_url", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+        {"source": "espn_nba", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 101, "away_points": 90},
+    ]
+    assert fi.basketball_cross_source_duplicates(rows) == []
+
+
+def test_basketball_cross_source_duplicates_different_competition_not_duplicate():
+    rows = [
+        {"source": "espn_url", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+        {"source": "espn_nba", "league_id": 13, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+    ]
+    assert fi.basketball_cross_source_duplicates(rows) == []
+
+
+def test_basketball_cross_source_duplicates_different_kickoff_not_duplicate():
+    rows = [
+        {"source": "espn_url", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+        {"source": "espn_nba", "league_id": 12, "game_date": "2025-01-02T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+    ]
+    assert fi.basketball_cross_source_duplicates(rows) == []
+
+
+def test_basketball_cross_source_duplicates_same_source_not_reported():
+    rows = [
+        {"source": "espn_url", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+        {"source": "espn_url", "league_id": 12, "game_date": "2025-01-01T00:00:00+00:00",
+         "home_team_id": 1, "away_team_id": 2, "home_points": 100, "away_points": 90},
+    ]
+    assert fi.basketball_cross_source_duplicates(rows) == []

@@ -509,13 +509,22 @@ def basketball_cross_source_duplicates(
         as_ = row.get("away_points")
         if as_ is None:
             as_ = row.get("away_score")
+        # Normalize the unordered team pair and orient the score pair to the
+        # same canonical team ordering, so a reversed home/away representation
+        # of the same fixture yields the same diagnostic key.
+        if home_s <= away_s:
+            first_team, second_team = home_s, away_s
+            first_score, second_score = hs, as_
+        else:
+            first_team, second_team = away_s, home_s
+            first_score, second_score = as_, hs
         key = (
             competition,
             kickoff,
-            min(home_s, away_s),
-            max(home_s, away_s),
-            hs,
-            as_,
+            first_team,
+            second_team,
+            first_score,
+            second_score,
         )
         groups[key].append(row)
 
