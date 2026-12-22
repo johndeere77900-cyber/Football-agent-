@@ -430,6 +430,119 @@ def deduplicate_logical_fixtures(
     }
 
 
+def football_canonical_gap_report(rows: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    """Read-only counts of football identity coverage gaps.
+
+    Never mutates input and never assigns an identity. Used to make the 98
+    missing-canonical / 562 missing-provider-id gaps auditable without a
+    production write.
+    """
+    counts = {
+        "input_rows": 0,
+        "missing_canonical_home": 0,
+        "missing_canonical_away": 0,
+        "missing_provider_home": 0,
+        "missing_provider_away": 0,
+        "unresolved": 0,
+        "quarantined": 0,
+    }
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        counts["input_rows"] += 1
+        home, away = canonical_teams(row)
+        if not home:
+            counts["missing_canonical_home"] += 1
+        if not away:
+            counts["missing_canonical_away"] += 1
+        ph = row.get("home_team_id")
+        pa = row.get("away_team_id")
+        if ph is None or str(ph).strip() == "":
+            counts["missing_provider_home"] += 1
+        if pa is None or str(pa).strip() == "":
+            counts["missing_provider_away"] += 1
+        status = model_eligibility(row, "football")
+        if status == "UNRESOLVED":
+            counts["unresolved"] += 1
+        elif status == "QUARANTINED":
+            counts["quarantined"] += 1
+    return counts
+
+
+def basketball_cross_source_duplicates(
+    rows: Iterable[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Detect (report only) potential cross-source basketball duplicates.
+
+    Groups rows sharing competition, UTC kickoff, provider team keys and final
+    score. Only groups spanning more than one source are reported. No rows are
+    merged, modified or removed; canonical identity is still required before any
+    merge. This is a diagnostic, not a deduplication decision.
+    """
+    from collections import defaultdict
+
+    groups: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        competition = competition_of(row)
+        kickoff = kickoff_of(row)
+        home = row.get("home_team_id")
+        if home is None:
+            home = row.get("home_team")
+        if home is None:
+            home = row.get("home")
+        away = row.get("away_team_id")
+        if away is None:
+            away = row.get("away_team")
+        if away is None:
+            away = row.get("away")
+        if competition == "" or kickoff == "" or home is None or away is None:
+            continue
+        home_s = str(home).strip()
+        away_s = str(away).strip()
+        if not home_s or not away_s or home_s == away_s:
+            continue
+        hs = row.get("home_points")
+        if hs is None:
+            hs = row.get("home_score")
+        as_ = row.get("away_points")
+        if as_ is None:
+            as_ = row.get("away_score")
+        # Normalize the unordered team pair and orient the score pair to the
+        # same canonical team ordering, so a reversed home/away representation
+        # of the same fixture yields the same diagnostic key.
+        if home_s <= away_s:
+            first_team, second_team = home_s, away_s
+            first_score, second_score = hs, as_
+        else:
+            first_team, second_team = away_s, home_s
+            first_score, second_score = as_, hs
+        key = (
+            competition,
+            kickoff,
+            first_team,
+            second_team,
+            first_score,
+            second_score,
+        )
+        groups[key].append(row)
+
+    result: List[Dict[str, Any]] = []
+    for key, members in groups.items():
+        sources = {_source_of(r) for r in members}
+        if len(members) > 1 and len(sources) > 1:
+            result.append(
+                {
+                    "key": key,
+                    "sources": sorted(s for s in sources if s),
+                    "row_count": len(members),
+                }
+            )
+    result.sort(key=lambda item: (str(item["key"][0]), str(item["key"][1])))
+    return result
+
+
 __all__ = [
     "LOGICAL_IDENTITY_POLICY_VERSION",
     "MODEL_ELIGIBILITY_POLICY_VERSION",
@@ -439,4 +552,6 @@ __all__ = [
     "logical_fixture_key",
     "identity_status",
     "deduplicate_logical_fixtures",
+    "football_canonical_gap_report",
+    "basketball_cross_source_duplicates",
 ]

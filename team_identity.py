@@ -820,3 +820,48 @@ def build_identity_conflict_report(sport="football"):
     if report.get("report_path"):
         print(f"  report: {report['report_path']}", flush=True)
     return report
+
+
+def verify_basketball_aliases(configured_aliases, verified_aliases):
+    """Read-only verification of basketball alias mappings.
+
+    Returns a list of issue dictionaries. Never mutates input and never writes
+    to storage. Invariants checked:
+
+    - every configured alias has a non-empty target
+    - no two configured aliases collapse to the same canonical id
+    - verified aliases must be configured
+    - configured-but-unverified aliases are reported (not usable by historical
+      reconstruction until verified)
+    """
+    issues = []
+    configured = configured_aliases or {}
+    verified = set(verified_aliases or [])
+
+    canonical_to_aliases = {}
+    for alias_key, target in configured.items():
+        if not target or (isinstance(target, str) and not target.strip()):
+            issues.append({"alias": alias_key, "issue": "empty_target"})
+            continue
+        canonical_id = "basketball_team_{}".format(sanitize_canonical_slug(str(target)))
+        canonical_to_aliases.setdefault(canonical_id, []).append(alias_key)
+
+    for canonical_id, alias_keys in canonical_to_aliases.items():
+        if len(alias_keys) > 1:
+            issues.append(
+                {
+                    "canonical_id": canonical_id,
+                    "issue": "multiple_aliases_same_canonical",
+                    "aliases": sorted(str(k) for k in alias_keys),
+                }
+            )
+
+    for verified_key in verified:
+        if verified_key not in configured:
+            issues.append({"alias": verified_key, "issue": "verified_alias_not_configured"})
+
+    for configured_key in configured:
+        if configured_key not in verified:
+            issues.append({"alias": configured_key, "issue": "configured_but_unverified"})
+
+    return issues
