@@ -427,9 +427,9 @@ def test_concise_reply_shows_market_probability_and_historical_confidence():
         "Fixture: Arsenal vs Chelsea",
         "Best Market: 1X2 — Match Result",
         "Selection: Arsenal Win",
-        "Probability: 62%",
+        "Model probability: 62% for this fixture",
+        "Historical market accuracy: 65.0% on 40 settled examples (95% CI 50%–78%)",
         "Confidence: MODERATE",
-        "Historical: 65.0% (n=40, 95% CI 50%–78%)",
     ]
 
 
@@ -611,3 +611,48 @@ def test_decision_before_cutoff_remains_strict():
         "football", "match_result", "home_win", before="2026-12-01T00:00:00+00:00", min_samples=1, rows=rows
     )
     assert evidence["samples"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Market label formatting
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("selection", "line", "expected"),
+    [
+        ("home_win", None, "Arsenal Win"),
+        ("away_win", None, "Chelsea Win"),
+        ("draw", None, "Draw"),
+        ("home_or_draw", None, "Arsenal or Draw"),
+        ("away_or_draw", None, "Chelsea or Draw"),
+        ("home_or_away", None, "Home or Away (No Draw)"),
+        ("yes", None, "Yes"),
+        ("no", None, "No"),
+        ("over", 2.5, "Over 2.5"),
+        ("under", 3.5, "Under 3.5"),
+        ("home_over_0_5", 0.5, "Home Over 0.5"),
+        ("home_under_2_5", 2.5, "Home Under 2.5"),
+        ("away_over_1_5", 1.5, "Away Over 1.5"),
+        ("away_under_2_5", 2.5, "Away Under 2.5"),
+        ("over_2_5", None, "Over 2.5"),
+        ("under_3_5", None, "Under 3.5"),
+        ("home_under_2_5", None, "Home Under 2.5"),
+    ],
+)
+def test_selection_labels_are_rendered_once_with_a_single_line(selection, line, expected):
+    label = mi._selection_label(selection, line, "Arsenal", "Chelsea")
+    assert label == expected
+    # A line is a decimal number, never spaced digits followed by the line again.
+    assert " 2 5" not in label
+
+
+def test_team_goal_candidates_carry_a_clean_label():
+    candidates = mi.extract_candidates(
+        "football",
+        {"team_goals": {"home_under_2_5": 0.44, "away_over_0_5": 0.71}},
+        home_team="Arsenal",
+        away_team="Chelsea",
+    )
+    labels = {candidate["selection"]: candidate["label"] for candidate in candidates}
+    assert labels["home_under_2_5"] == "Home Under 2.5"
+    assert labels["away_over_0_5"] == "Away Over 0.5"

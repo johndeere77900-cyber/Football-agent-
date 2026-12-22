@@ -48,6 +48,15 @@ FAILED = "notification_failed"
 RETRY_SCHEDULED = "notification_retry_scheduled"
 ABANDONED = "notification_abandoned"
 HELD = "notification_held"
+SUPPRESSED = "notification_suppressed"
+
+# The autonomous workflow runs every few minutes. Its STARTED / COMPLETE /
+# FAILED messages reached the owner as a steady stream of operational noise.
+# They are suppressed by default, but the durable operation events behind them
+# are still recorded, so the run log and the failure record stay complete.
+AUTONOMOUS_OPERATION_PREFIXES = ("autonomous:",)
+AUTONOMOUS_NOTIFICATION_ENV = "AUTONOMOUS_TELEGRAM_OPERATIONAL_NOTIFICATIONS"
+SUPPRESSION_REASON = "autonomous_operational_telegram_suppressed"
 
 TASK_STARTED = "operation_started"
 TASK_COMPLETED = "operation_completed"
@@ -75,6 +84,55 @@ SIGNAL_TYPES = (
 MAX_ATTEMPTS = 5
 BASE_BACKOFF_SECONDS = 30
 MAX_BACKOFF_SECONDS = 1800
+
+
+def autonomous_telegram_notifications_enabled() -> bool:
+    """Whether autonomous operational messages may reach Telegram.
+
+    Off unless explicitly turned on. Prediction messages never pass through
+    this switch: they are sent by ``telegram_bot`` directly.
+    """
+    value = os.environ.get(AUTONOMOUS_NOTIFICATION_ENV)
+    if value is None:
+        value = getattr(config, "AUTONOMOUS_TELEGRAM_OPERATIONAL_NOTIFICATIONS", False)
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
+
+
+def telegram_notifications_allowed(operation: str) -> bool:
+    """Whether this operation may queue an owner-facing Telegram message."""
+    name = str(operation or "")
+    if any(name.startswith(prefix) for prefix in AUTONOMOUS_OPERATION_PREFIXES):
+        return autonomous_telegram_notifications_enabled()
+    return True
+
+
+def notification_id_for(operation: str, dedupe_key: str) -> str:
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"football-agent:{operation}:{dedupe_key}").hex
+
+
+def suppress_notification(
+    notification_id: str,
+    *,
+    operation: str = "",
+    reason: str = SUPPRESSION_REASON,
+) -> Dict[str, Any]:
+    """Record that a queued operational message will never be delivered.
+
+    The event is durable, so a suppressed message is auditable rather than
+    simply missing.
+    """
+    try:
+        lifecycle_storage.record_event(
+            SUPPRESSED,
+            correlation_id=notification_id,
+            stage=operation or None,
+            outcome="suppressed",
+            detail={"notification_id": notification_id, "reason": reason},
+            event_key=f"{SUPPRESSED}|{notification_id}",
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Could not record suppressed notification %s: %s", notification_id, exc)
+    return {"notification_id": notification_id, "state": "suppressed", "reason": reason}
 
 
 def _now() -> str:
@@ -249,9 +307,7 @@ def enqueue(
     A repeated enqueue of the same logical event is ignored, which is what keeps
     a retry loop from producing a notification storm.
     """
-    notification_id = uuid.uuid5(
-        uuid.NAMESPACE_URL, f"football-agent:{operation}:{dedupe_key}"
-    ).hex
+    notification_id = notification_id_for(operation, dedupe_key)
     payload = {
         "notification_id": notification_id,
         "chat_id": str(chat_id or default_chat_id() or ""),
@@ -308,6 +364,23 @@ def notify_operation(
             dedupe_key=key,
         )
         message = format_operation_message(operation, status, payload, sport=sport)
+        if not telegram_notifications_allowed(operation):
+            # The operation event above is already durable. The message text is
+            # kept in the log instead of being queued for Telegram.
+            logger.info(
+                "Autonomous operational Telegram message suppressed (%s/%s): %s",
+                operation,
+                status,
+                message.replace("\n", "; "),
+            )
+            suppressed = suppress_notification(
+                notification_id_for(operation, key), operation=operation
+            )
+            return {
+                "event": event_type,
+                "notification": suppressed,
+                "telegram_suppressed": True,
+            }
         result = enqueue(
             message,
             dedupe_key=key,
@@ -404,6 +477,11 @@ def _fold_states(events: Optional[Iterable[Dict[str, Any]]] = None) -> Dict[str,
             state["state"] = "held"
             state["last_error"] = detail.get("reason")
             state["next_attempt_at"] = None
+        elif event_type == SUPPRESSED:
+            # This message will never be sent. It is not pending either.
+            state["state"] = "suppressed"
+            state["last_error"] = detail.get("reason")
+            state["next_attempt_at"] = None
     return states
 
 
@@ -446,10 +524,21 @@ def dispatch(
     send = transport or telegram_bot.send_message
     folder = states or _fold_states()
     due = pending(now=now, states=folder)
-    attempted = delivered = failed = held = 0
+    attempted = delivered = failed = held = suppressed = 0
     results: List[Dict[str, Any]] = []
 
     for state in due[: max(1, int(limit))]:
+        # A message queued before the suppression was in place is drained here,
+        # not delivered: a delayed autonomous STARTED or COMPLETE must not
+        # arrive later as if the suppression had not happened.
+        if not telegram_notifications_allowed(state.get("operation")):
+            suppressed += 1
+            results.append(
+                suppress_notification(
+                    state["notification_id"], operation=state.get("operation") or ""
+                )
+            )
+            continue
         # Addressability only matters for the real Telegram transport. A caller
         # that injects its own transport owns its addressing, so an unset
         # TELEGRAM_CHAT_ID must not make an in-process delivery look abandoned.
@@ -573,6 +662,7 @@ def dispatch(
         "delivered": delivered,
         "failed": failed,
         "held": held,
+        "suppressed": suppressed,
         "results": results,
         "telegram_configured": bool(telegram_bot.TELEGRAM_TOKEN and telegram_bot.CHAT_ID),
     }

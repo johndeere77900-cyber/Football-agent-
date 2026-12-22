@@ -133,13 +133,13 @@ def test_notify_operation_records_start_and_completion_messages():
     storage.init_db()
     lifecycle_storage.ensure_schema()
     operational_notifications.notify_operation(
-        "autonomous:prematch",
+        "workflow:prematch",
         "started",
         {"started_at": "2026-12-06T10:00:00+00:00"},
         dedupe_key="prematch:1",
     )
     operational_notifications.notify_operation(
-        "autonomous:prematch",
+        "workflow:prematch",
         "success",
         {
             "started_at": "2026-12-06T10:00:00+00:00",
@@ -216,3 +216,136 @@ def test_operations_are_routable():
     assert telegram_bot.resolve_operation("show recent events")[0] == "events"
     assert telegram_bot.resolve_operation("what is undelivered")[0] == "notifications"
     assert telegram_bot.resolve_operation("scheduler status")[0] == "jobs"
+
+
+# ---------------------------------------------------------------------------
+# Autonomous operational notification suppression
+# ---------------------------------------------------------------------------
+
+def test_autonomous_operational_messages_are_suppressed_but_still_recorded():
+    storage.init_db()
+    lifecycle_storage.ensure_schema()
+    result = operational_notifications.notify_operation(
+        "autonomous:prematch",
+        "success",
+        {"fixtures_processed": 3, "snapshots_created": 3},
+        dedupe_key="autonomous-suppress:1",
+    )
+    assert result["telegram_suppressed"] is True
+    assert result["notification"]["state"] == "suppressed"
+
+    # The operation event itself is durable: the run is still auditable.
+    completed = lifecycle_storage.get_events(event_type="operation_completed", limit=50)
+    assert any(
+        (event.get("detail") or {}).get("operation") == "autonomous:prematch"
+        for event in completed
+    )
+    # No Telegram message was queued for it.
+    queued = lifecycle_storage.get_events(event_type="notification_queued", limit=200)
+    queued_ids = {(event.get("detail") or {}).get("notification_id") for event in queued}
+    assert result["notification"]["notification_id"] not in queued_ids
+
+
+def test_suppressed_autonomous_failure_keeps_its_error_record():
+    storage.init_db()
+    lifecycle_storage.ensure_schema()
+    operational_notifications.notify_operation(
+        "autonomous:prematch",
+        "failed",
+        {"error": "RuntimeError: stage budget exhausted"},
+        dedupe_key="autonomous-failure:1",
+    )
+    failed = lifecycle_storage.get_events(event_type="operation_failed", limit=50)
+    assert any(
+        (event.get("detail") or {}).get("error") == "RuntimeError: stage budget exhausted"
+        for event in failed
+    )
+
+
+def test_a_message_queued_before_suppression_is_drained_not_delivered():
+    storage.init_db()
+    lifecycle_storage.ensure_schema()
+    queued = operational_notifications.enqueue(
+        "AUTONOMOUS complete",
+        dedupe_key="autonomous-drain:1",
+        operation="autonomous:live",
+        task_status="success",
+    )
+    sent = []
+
+    def transport(text):
+        sent.append(text)
+        return {"ok": True, "result": {"message_id": 11}}
+
+    result = operational_notifications.dispatch(limit=50, transport=transport)
+    assert "AUTONOMOUS complete" not in sent
+    assert result["suppressed"] >= 1
+    states = operational_notifications._fold_states()
+    assert states[queued["notification_id"]]["state"] == "suppressed"
+
+
+def test_non_autonomous_operational_messages_still_deliver():
+    storage.init_db()
+    lifecycle_storage.ensure_schema()
+    queued = operational_notifications.notify_operation(
+        "workflow:daily_predictions",
+        "success",
+        {"predictions_created": 4},
+        dedupe_key="daily-wiring:1",
+    )
+    assert queued["notification"]["queued"] is True
+    sent = []
+
+    operational_notifications.dispatch(
+        limit=50, transport=lambda text: sent.append(text) or {"ok": True, "result": {"message_id": 5}}
+    )
+    assert any("workflow:daily_predictions" in text for text in sent)
+
+
+def test_autonomous_telegram_notifications_can_be_turned_back_on(monkeypatch):
+    storage.init_db()
+    lifecycle_storage.ensure_schema()
+    monkeypatch.setenv(operational_notifications.AUTONOMOUS_NOTIFICATION_ENV, "true")
+    result = operational_notifications.notify_operation(
+        "autonomous:discover",
+        "success",
+        {"fixtures_processed": 2},
+        dedupe_key="autonomous-enabled:1",
+    )
+    assert result["notification"]["queued"] is True
+
+
+def test_prediction_delivery_is_outside_the_operational_suppression():
+    import telegram_bot
+
+    posted = []
+    monkeypatch_targets = {"_post_telegram"}
+    original_post = telegram_bot._post_telegram
+    telegram_bot._post_telegram = lambda payload: posted.append(payload) or {
+        "ok": True,
+        "result": {"message_id": 99},
+    }
+    original_token, original_chat = telegram_bot.TELEGRAM_TOKEN, telegram_bot.CHAT_ID
+    telegram_bot.TELEGRAM_TOKEN, telegram_bot.CHAT_ID = "token", "12345"
+    try:
+        telegram_bot.send_message("Fixture: A vs B\nPICK: A Win")
+    finally:
+        telegram_bot._post_telegram = original_post
+        telegram_bot.TELEGRAM_TOKEN, telegram_bot.CHAT_ID = original_token, original_chat
+    assert posted and posted[0]["chat_id"] == "12345"
+    assert "PICK: A Win" in posted[0]["text"]
+    assert monkeypatch_targets == {"_post_telegram"}
+
+
+def test_the_autonomous_workflow_still_runs_and_still_reports_outcomes():
+    from pathlib import Path
+
+    workflow = (
+        Path(__file__).resolve().parents[1] / ".github" / "workflows" / "autonomous.yml"
+    ).read_text(encoding="utf-8")
+    # Suppression is a message policy, not a workflow switch: every stage still runs.
+    for stage in ("live", "discover", "prematch", "verify-results", "learn"):
+        assert f"python3 main.py --autonomous {stage}" in workflow
+    # The run outcome is still recorded for the log and the Command Center.
+    assert 'python3 main.py --notify-event "autonomous:run"' in workflow
+    assert "--notify-status" in workflow

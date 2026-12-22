@@ -937,6 +937,39 @@ _SELECTION_LABELS = {
 }
 
 
+def _line_from_selection_key(selection: Any) -> Optional[float]:
+    """The line embedded in a selection key (``home_under_2_5`` -> 2.5)."""
+    parts = str(selection).split("_")
+    if len(parts) < 3 or parts[-3] not in ("over", "under"):
+        return None
+    whole, decimal = parts[-2], parts[-1]
+    if not whole.isdigit() or not decimal.isdigit():
+        return None
+    try:
+        return float(f"{int(whole)}.{decimal}")
+    except ValueError:  # pragma: no cover - defensive
+        return None
+
+
+def _line_selection_label(selection: Any) -> Optional[str]:
+    """Label a line-bearing selection key exactly once.
+
+    ``home_under_2_5`` is one selection with a line of 2.5. Rendering its raw
+    underscores gave ``Home Under 2 5`` and then appended the caller's line
+    again, which produced ``Home Under 2 5 2.5``. The key is authoritative for
+    its own line, so the caller's line is never appended on top of it.
+    """
+    parts = str(selection).split("_")
+    if len(parts) < 3 or parts[-3] not in ("over", "under"):
+        return None
+    line = _line_from_selection_key(selection)
+    if line is None:
+        return None
+    prefix = " ".join(part.title() for part in parts[:-3] if part)
+    side = parts[-3].title()
+    return " ".join(part for part in (prefix, side, f"{line:g}") if part)
+
+
 def _selection_label(selection: Any, line: Optional[float], home: str, away: str) -> str:
     if selection == "home_win":
         return f"{home} Win" if home else "Home Win"
@@ -950,6 +983,9 @@ def _selection_label(selection: Any, line: Optional[float], home: str, away: str
         return f"{away or 'Away'} or Draw"
     if selection == "home_or_away":
         return "Home or Away (No Draw)"
+    embedded = _line_selection_label(selection)
+    if embedded:
+        return embedded
     base = _SELECTION_LABELS.get(str(selection), str(selection).replace("_", " ").title())
     if line is not None and str(selection).startswith(("home_", "away_")):
         return f"{base} {line:g}"

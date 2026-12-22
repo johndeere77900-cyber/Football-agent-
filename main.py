@@ -3128,6 +3128,7 @@ def main():
                             "delivered": delivery["delivered"],
                             "failed": delivery["failed"],
                             "held": delivery.get("held"),
+                            "suppressed": delivery.get("suppressed"),
                             "telegram_configured": delivery["telegram_configured"],
                         },
                     },
