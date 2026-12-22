@@ -78,7 +78,7 @@ def _artifact(
             "kind": "football_poisson_strengths",
             "training_target": "regulation",
             "target_policy_version": "historical-targets-v1",
-            "model_eligibility_policy_version": "model-eligibility-v1",
+            "model_eligibility_policy_version": "model-eligibility-v2",
             "training_rows": 10,
             "league_home_goals": 1.5,
             "league_away_goals": 1.2,

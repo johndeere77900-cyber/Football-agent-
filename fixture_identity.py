@@ -30,8 +30,8 @@ import hashlib
 import json
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-LOGICAL_IDENTITY_POLICY_VERSION = "logical-fixture-identity-v1"
-MODEL_ELIGIBILITY_POLICY_VERSION = "model-eligibility-v1"
+LOGICAL_IDENTITY_POLICY_VERSION = "logical-fixture-identity-v2"
+MODEL_ELIGIBILITY_POLICY_VERSION = "model-eligibility-v2"
 
 
 def _parse_instant(value: Any) -> Optional[_dt.datetime]:
@@ -174,19 +174,15 @@ def model_eligibility(record: Dict[str, Any], sport: str = "football") -> str:
     if status == "QUARANTINED":
         return "QUARANTINED"
     if str(sport).lower() == "basketball":
-        home = (
-            record.get("home")
-            or record.get("home_team_id")
-            or record.get("home_team")
-        )
-        away = (
-            record.get("away")
-            or record.get("away_team_id")
-            or record.get("away_team")
-        )
-        if home is not None and away is not None and str(home) != str(away):
-            return "ELIGIBLE"
-        return "UNRESOLVED"
+        # Basketball now uses the same canonical identity contract as football.
+        # A provider team id or display name is never a fitting key; the row
+        # must carry a verified canonical id (resolved from team_identities,
+        # including the scoped espn_nba -> espn_url alias). Rows without one
+        # stay UNRESOLVED and cannot reach a fitted parameter or a prediction.
+        home, away = canonical_teams(record)
+        if not home or not away or home == away:
+            return "UNRESOLVED"
+        return "ELIGIBLE"
     home, away = canonical_teams(record)
     if not home or not away or home == away:
         return "UNRESOLVED"

@@ -95,6 +95,10 @@ def _basketball_rows(games=60):
                 "status_short": "FT",
                 "home_team": home,
                 "away_team": away,
+                "home_team_id": home,
+                "away_team_id": away,
+                "canonical_home_id": home,
+                "canonical_away_id": away,
                 "home_points": 118 if home == "Home" else 104,
                 "away_points": 104 if home == "Home" else 118,
             }

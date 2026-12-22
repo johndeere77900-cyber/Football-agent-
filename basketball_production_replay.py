@@ -502,9 +502,40 @@ def _replay_fixture(
         outcome["reason"] = "UNRESOLVED_KICKOFF"
         return outcome
     fixture_key = logical_fixture_key(game, competition)
+    home_id = _team_id(game, "home")
+    away_id = _team_id(game, "away")
+    # Resolve a canonical identity when a verified mapping exists; otherwise
+    # fall back to a provider-namespaced key so a live fixture with usable
+    # team ids is not misclassified as unresolved. Provider ids are never
+    # treated as interchangeable across providers.
+    provider = (game.get("provider_provenance") or {}).get("provider") or "espn_nba"
+    teams = game.get("teams") or {}
+    home_name = (teams.get("home") or {}).get("name")
+    away_name = (teams.get("away") or {}).get("name")
+    league_id = (game.get("league") or {}).get("id")
+    home_canonical = None
+    away_canonical = None
+    try:
+        import team_identity
+
+        home_canonical = team_identity.resolve_canonical_team_id(
+            home_name, provider, home_id, league_id=league_id, sport="basketball"
+        )
+        away_canonical = team_identity.resolve_canonical_team_id(
+            away_name, provider, away_id, league_id=league_id, sport="basketball"
+        )
+    except Exception:
+        home_canonical = None
+        away_canonical = None
+    if home_canonical is None and home_id is not None:
+        home_canonical = f"{provider}:{home_id}"
+    if away_canonical is None and away_id is not None:
+        away_canonical = f"{provider}:{away_id}"
     identity_row = {
-        "home_team_id": _team_id(game, "home"),
-        "away_team_id": _team_id(game, "away"),
+        "home_team_id": home_id,
+        "away_team_id": away_id,
+        "canonical_home_id": home_canonical,
+        "canonical_away_id": away_canonical,
         "identity_status": game.get("identity_status"),
     }
     eligibility = fixture_identity.model_eligibility(identity_row, SPORT)

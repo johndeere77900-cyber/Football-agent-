@@ -264,7 +264,7 @@ def test_policy_version_change_moves_the_fingerprint(monkeypatch):
     )
     assert mt.target_fingerprint(rows, "football", "regulation") == baseline
     monkeypatch.setattr(
-        fixture_identity, "MODEL_ELIGIBILITY_POLICY_VERSION", "model-eligibility-v2"
+        fixture_identity, "MODEL_ELIGIBILITY_POLICY_VERSION", "model-eligibility-v99"
     )
     assert mt.target_fingerprint(rows, "football", "regulation") != baseline
 

@@ -407,6 +407,8 @@ def test_basketball_final_score_semantics_are_unchanged():
                 "status_short": "AOT" if index == 0 else "FT",
                 "home_team": "Home" if index % 2 == 0 else "Away",
                 "away_team": "Away" if index % 2 == 0 else "Home",
+                "canonical_home_id": "Home" if index % 2 == 0 else "Away",
+                "canonical_away_id": "Away" if index % 2 == 0 else "Home",
                 "home_points": 118 if index % 2 == 0 else 104,
                 "away_points": 104 if index % 2 == 0 else 118,
             }
@@ -460,4 +462,18 @@ def test_eligibility_policy_is_shared_and_versioned():
         )
         == "ELIGIBLE"
     )
-    assert fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION == "model-eligibility-v1"
+    assert fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION == "model-eligibility-v2"
+    # Basketball now shares the canonical-identity contract: a provider id or
+    # display name alone is unresolved, and a verified canonical pair is eligible.
+    assert (
+        fixture_identity.model_eligibility(
+            {"home_team_id": 1, "away_team_id": 2}, "basketball"
+        )
+        == "UNRESOLVED"
+    )
+    assert (
+        fixture_identity.model_eligibility(
+            {"canonical_home_id": "a", "canonical_away_id": "b"}, "basketball"
+        )
+        == "ELIGIBLE"
+    )

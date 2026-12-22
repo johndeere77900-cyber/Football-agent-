@@ -130,7 +130,18 @@ def load_rows(sport: str, cutoff: str) -> List[Dict[str, Any]]:
                 rows = cur.fetchall()
     finally:
         conn.close()
-    return [dict(zip(_FIELDS[sport], row)) for row in rows]
+    result = [dict(zip(_FIELDS[sport], row)) for row in rows]
+    if sport == "basketball":
+        for record in result:
+            if record.get("canonical_home_id") is None:
+                record["canonical_home_id"] = mt._resolve_basketball_canonical(
+                    record, "home"
+                )
+            if record.get("canonical_away_id") is None:
+                record["canonical_away_id"] = mt._resolve_basketball_canonical(
+                    record, "away"
+                )
+    return result
 
 
 def terminal_only(sport: str, rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:

@@ -46,9 +46,11 @@ def test_basketball_requires_its_own_terminal_statuses():
         "league_id": 12,
         "season": 2026,
         "game_date": "2025-01-01",
-        "home_team": "Celtics",
-        "away_team": "Lakers",
-        "home_points": 110,
+                    "home_team": "Celtics",
+            "away_team": "Lakers",
+            "canonical_home_id": "celtics",
+            "canonical_away_id": "lakers",
+            "home_points": 110,
         "away_points": 104,
     }
     assert mt.build_dataset("basketball", [dict(base, status_short="AOT")], "2026-01-01")["row_count"] == 1

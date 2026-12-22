@@ -91,7 +91,7 @@ def _artifact(
         "feature_version": "basketball-features-v1",
         "params": {
             "kind": "basketball_offence_defence",
-            "model_eligibility_policy_version": "model-eligibility-v1",
+            "model_eligibility_policy_version": "model-eligibility-v2",
             "offence": {"1": 1.01, "2": 0.99},
             "defence": {"1": 0.99, "2": 1.01},
             "league_average_points": 220.0,
