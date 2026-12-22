@@ -17,6 +17,7 @@ Does not perform polling or run background getUpdates loops.
 """
 
 import json
+import logging
 import math
 import os
 import re
@@ -43,6 +44,8 @@ TELEGRAM_TOKEN = (
 )
 
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+
+logger = logging.getLogger(__name__)
 
 TELEGRAM_API = (
     f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
@@ -1570,13 +1573,25 @@ def _lifecycle_status_text(sport, diagnostics):
     counts = diagnostics.get("counts") or {}
     lines = []
     if counts.get("in_play"):
+        in_play = diagnostics.get("in_play") or []
+        total = int(counts.get("in_play") or len(in_play))
+        shown = in_play[:5]
         names = ", ".join(
-            f"{item['home']} vs {item['away']}" for item in (diagnostics.get("in_play") or [])[:5]
+            f"{item.get('home') or 'Home'} vs {item.get('away') or 'Away'}" for item in shown
         )
-        lines.append(
-            f"⏱ *In play now:* {counts['in_play']} {sport} fixture(s) have already started "
-            f"and are monitored LIVE rather than predicted pre-match ({names})."
-        )
+        if total > len(shown):
+            # The summary shows five names at most. Without the counts, those
+            # five read as every fixture in play.
+            lines.append(
+                f"⏱ *In play now:* {total} in play; showing {len(shown)}: {names}. "
+                "These fixtures have already started and are monitored LIVE rather "
+                "than predicted pre-match."
+            )
+        else:
+            lines.append(
+                f"⏱ *In play now:* {total} {sport} fixture(s) have already started "
+                f"and are monitored LIVE rather than predicted pre-match ({names})."
+            )
     if counts.get("finished"):
         lines.append(
             f"✅ *Already finished:* {counts['finished']} {sport} fixture(s) moved to result "
@@ -2415,6 +2430,63 @@ def _probability_block_lines(rec, sport, home, away):
     return ["Calculated probabilities:"] + lines
 
 
+def _evidence_scope_text(evidence, sport):
+    """Where the settled history came from, in plain words.
+
+    ``sport`` scope means every competition of that sport. It is never shown as
+    if it described this competition only.
+    """
+    scope = str((evidence or {}).get("scope") or "").strip().lower()
+    label = str(sport or "football").title()
+    if scope == "competition":
+        return f"competition-specific ({label}, this competition only)"
+    if scope == "sport":
+        return f"sport-wide ({label}, all competitions) — not competition-specific"
+    return "not recorded"
+
+
+def _evidence_lines(evidence, sport):
+    """Historical accuracy, its sample size, its lift and its scope.
+
+    Kept apart from the model probability: that number is this fixture, these
+    numbers are settled history for the market and selection.
+    """
+    evidence = evidence if isinstance(evidence, dict) else {}
+    accuracy = evidence.get("accuracy")
+    samples = evidence.get("samples")
+    has_samples = isinstance(samples, (int, float)) and not isinstance(samples, bool)
+    lines = []
+    if isinstance(accuracy, (int, float)) and not isinstance(accuracy, bool):
+        sample_text = (
+            f"{int(samples)} settled examples" if has_samples else "sample size not recorded"
+        )
+        interval = evidence.get("accuracy_ci95") or []
+        ci_text = ""
+        if len(interval) >= 2 and all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            for value in interval[:2]
+        ):
+            ci_text = f" (95% CI {float(interval[0]):.0%}–{float(interval[1]):.0%})"
+        lines.append(f"Historical market accuracy: {float(accuracy):.1%} on {sample_text}{ci_text}")
+    elif has_samples:
+        lines.append(f"Historical evidence sample: {int(samples)} settled examples")
+
+    lift = evidence.get("lift")
+    if isinstance(lift, (int, float)) and not isinstance(lift, bool):
+        lift_text = f"Historical lift: {float(lift):+.1%}"
+        baseline = evidence.get("baseline_win_rate")
+        if isinstance(baseline, (int, float)) and not isinstance(baseline, bool):
+            lift_text += f" above the {float(baseline):.1%} base rate"
+        lift_low = evidence.get("lift_wilson_low")
+        if isinstance(lift_low, (int, float)) and not isinstance(lift_low, bool):
+            lift_text += f" (95% lower bound {float(lift_low):+.1%})"
+        lines.append(lift_text)
+
+    if str(evidence.get("scope") or "").strip():
+        lines.append(f"Evidence scope: {_evidence_scope_text(evidence, sport)}")
+    return lines
+
+
 def _kickoff_display(value):
     """Kickoff in the reader's timezone; the stored UTC instant is untouched."""
     parsed = _parse_kickoff(value)
@@ -2477,22 +2549,18 @@ def format_prediction_concise(prediction, sport="football"):
         lines.append(f"Kickoff: {kickoff_text}")
 
     if is_selected:
+        evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
         lines.extend(
             [
-                f"Best Market: {selection['market_label']}",
-                f"Selection: {selection['selection_label']}",
-                f"Probability: {float(probability):.0%}",
+                "Best Market: " + str(selection["market_label"]),
+                "Selection: " + str(selection["selection_label"]),
+                # This number is the model's probability for this fixture. It is
+                # not the historical hit rate, and the two must never be mixed.
+                f"Model probability: {float(probability):.0%} for this fixture",
+                *_evidence_lines(evidence, sport),
                 f"Confidence: {selection.get('confidence') or 'INSUFFICIENT_DATA'}",
             ]
         )
-        evidence = selection.get("evidence") if isinstance(selection.get("evidence"), dict) else {}
-        accuracy = evidence.get("accuracy")
-        samples = evidence.get("samples")
-        if isinstance(accuracy, (int, float)) and samples:
-            low, high = evidence.get("accuracy_ci95") or [0.0, 1.0]
-            lines.append(
-                f"Historical: {float(accuracy):.1%} (n={int(samples)}, 95% CI {float(low):.0%}–{float(high):.0%})"
-            )
     elif not isinstance(selection, dict) or not selection:
         # No selector decision is stored for this snapshot. That is a missing
         # record, not an abstention: reporting it as "no market passed the
@@ -2606,6 +2674,7 @@ def _simple_entry(prediction, sport="football"):
         samples = evidence.get("samples")
         evidence_text = str(int(samples)) if isinstance(samples, (int, float)) and not isinstance(samples, bool) else "—"
         reason = ""
+        market = selection.get("market_label") or selection.get("market") or ""
         selected_count = 1
         abstained_count = 0
     else:
@@ -2625,6 +2694,7 @@ def _simple_entry(prediction, sport="football"):
                 reason = "insufficient evidence"
             else:
                 reason = "no qualifying market"
+        market = selection.get("market_label") or selection.get("market") or ""
         selected_count = 0
         abstained_count = 1
     return {
@@ -2633,9 +2703,12 @@ def _simple_entry(prediction, sport="football"):
         "competition": competition or "",
         "kickoff": kickoff,
         "pick": pick_text,
+        "market": market,
+        "model_probability": prob_text,
         "probability": prob_text,
         "confidence": confidence,
         "evidence": evidence_text,
+        "evidence_lines": _evidence_lines(evidence, sport),
         "reason": reason,
         "selected": selected_count,
         "abstained": abstained_count,
@@ -2664,7 +2737,7 @@ def format_predictions_simple(predictions, sport="football"):
     if sport_label == "FOOTBALL":
         sport_label = "FOOTBALL"
     lines = [f"{sport_label} — predictions", ""]
-    for index, entry in enumerate(entries, start=1):
+    for entry in entries:
         lines.append(f"Fixture: {entry['home']} vs {entry['away']}")
         comp_kickoff = " · ".join(part for part in (entry["competition"], entry["kickoff"]) if part)
         if comp_kickoff:
@@ -2672,17 +2745,28 @@ def format_predictions_simple(predictions, sport="football"):
         lines.append("")
         if entry.get("selection_not_recorded"):
             lines.append("Best Market: SELECTION NOT RECORDED")
+        elif entry["market"]:
+            lines.append(f"Best Market: {entry['market']}")
         lines.append(f"PICK: {entry['pick']}")
-        lines.append(f"Probability: {entry['probability']}")
+        # This figure is the model's probability for this fixture. It is labelled
+        # as such, next to (not instead of) the settled historical record below.
+        probability_line = f"Model probability: {entry['model_probability']}"
+        if entry["selected"]:
+            probability_line += " for this fixture"
+        lines.append(probability_line)
+        lines.extend(entry["evidence_lines"])
         lines.append(f"Confidence: {entry['confidence']}")
-        lines.append(f"Evidence: {entry['evidence']}")
         if entry["reason"]:
             lines.append(f"Reason: {entry['reason']}")
         lines.append("")
-    lines.append("SUMMARY")
-    lines.append(f"Fixtures analysed: {len(entries)}")
-    lines.append(f"Selections: {sum(e['selected'] for e in entries)}")
-    lines.append(f"Abstentions: {sum(e['abstained'] for e in entries)}")
+    run_totals = (
+        f"fixtures_analysed={len(entries)} selections="
+        f"{sum(e['selected'] for e in entries)} abstentions="
+        f"{sum(e['abstained'] for e in entries)}"
+    )
+    # Run counters are operational detail. They stay in the log, not in the
+    # ordinary prediction message.
+    logger.info("Prediction reply run counters (%s): %s", sport_label, run_totals)
     return "\n".join(lines).rstrip()
 
 
@@ -3071,7 +3155,17 @@ def _predict_reply(sport, date_str, date_label, quantity, league_id, show_detail
     ranking_text = _global_ranking_text(ranking)
     if ranking_text:
         text = f"{text}\n\n---\n\n{ranking_text}"
-    text = f"{text}\n\n---\n\n{_prediction_totals_text(sport, diagnostics, len(results))}"
+    # Operational counters and per-stage diagnostics are for the log and for an
+    # explicit details request. The ordinary prediction message stays about the
+    # fixtures, their probabilities and their settled evidence.
+    totals_text = _prediction_totals_text(sport, diagnostics, len(results))
+    logger.info(
+        "Prediction reply operational totals (%s): %s",
+        sport,
+        totals_text.replace("\n", "; "),
+    )
+    if show_details:
+        text = f"{text}\n\n---\n\n{totals_text}"
     return text
 
 
@@ -4180,8 +4274,15 @@ def handle_live_op():
             for row in rows
             if row.get("stage") in ("LIVE", "INPLAY_OBSERVATION_RECORDED")
         ]
-        lines.append(f"\n{icon} *{sport.title()} in play:* {len(active)}")
-        for row in active[:10]:
+        shown_rows = active[:10]
+        if len(active) > len(shown_rows):
+            lines.append(
+                f"\n{icon} *{sport.title()} in play:* {len(active)} in play; "
+                f"showing {len(shown_rows)}"
+            )
+        else:
+            lines.append(f"\n{icon} *{sport.title()} in play:* {len(active)}")
+        for row in shown_rows:
             home, away = _lifecycle_team_names(row)
             lines.append(f"• {home} vs {away} — {_live_state_line(row)}")
             lines.append(f"  {_live_prediction_line(row)}")

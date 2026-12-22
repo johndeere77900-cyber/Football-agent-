@@ -752,15 +752,15 @@ def _concise_prediction(**overrides):
 def test_default_prediction_reply_shows_market_probability_and_confidence():
     message = telegram_bot.format_prediction_concise(_concise_prediction())
     lines = message.splitlines()
-    assert lines[:7] == [
+    assert lines[:6] == [
         "Fixture: Arsenal vs Chelsea",
         "Competition: Premier League · PRE_MATCH",
         "Best Market: 1X2 — Match Result",
         "Selection: Arsenal Win",
-        "Probability: 72%",
-        "Confidence: MODERATE",
-        "Historical: 66.0% (n=40, 95% CI 50%–80%)",
+        "Model probability: 72% for this fixture",
+        "Historical market accuracy: 66.0% on 40 settled examples (95% CI 50%–80%)",
     ]
+    assert "Confidence: MODERATE" in lines
     # The calculated distributions are always shown, selected market or not.
     assert "Calculated probabilities:" in lines
     assert (
@@ -801,7 +801,10 @@ def test_default_prediction_reply_shows_the_selected_market_probability():
             "evidence": {"accuracy": 0.55, "samples": 40, "accuracy_ci95": [0.40, 0.69]},
         }
     )
-    assert "Probability: 60%" in telegram_bot.format_prediction_concise(selected).splitlines()
+    assert (
+        "Model probability: 60% for this fixture"
+        in telegram_bot.format_prediction_concise(selected).splitlines()
+    )
 
 
 def test_default_prediction_reply_reports_missing_selection_metadata_without_inventing_a_pick():
@@ -864,3 +867,162 @@ def test_parse_operation_parameters_marks_detail_requests():
     assert telegram_bot.parse_operation_parameters("predict", "predict Arsenal details")["details"] is True
     assert telegram_bot.parse_operation_parameters("predict", "predict Arsenal explain")["details"] is True
     assert telegram_bot.parse_operation_parameters("predict", "predict Arsenal today")["details"] is False
+
+
+def test_model_probability_and_historical_evidence_are_labelled_separately():
+    prediction = _concise_prediction(
+        market_selection={
+            "status": "SELECTED",
+            "market_label": "1X2 — Match Result",
+            "selection_label": "Arsenal Win",
+            "model_probability": 0.72,
+            "confidence": "MODERATE",
+            "evidence": {
+                "accuracy": 0.523,
+                "samples": 137,
+                "accuracy_ci95": [0.44, 0.61],
+                "baseline_win_rate": 0.452,
+                "lift": 0.071,
+                "lift_wilson_low": 0.021,
+                "scope": "sport",
+            },
+        }
+    )
+    lines = telegram_bot.format_prediction_concise(prediction).splitlines()
+    assert "Model probability: 72% for this fixture" in lines
+    assert "Historical market accuracy: 52.3% on 137 settled examples (95% CI 44%–61%)" in lines
+    assert "Historical lift: +7.1% above the 45.2% base rate (95% lower bound +2.1%)" in lines
+    # The model probability is never presented as a historical hit rate.
+    assert "Historical market accuracy: 72.0%" not in lines
+
+
+def test_sport_wide_evidence_is_never_presented_as_competition_specific():
+    sport_wide = _concise_prediction(
+        market_selection={
+            "status": "SELECTED",
+            "market_label": "1X2 — Match Result",
+            "selection_label": "Arsenal Win",
+            "model_probability": 0.60,
+            "confidence": "MODERATE",
+            "evidence": {"accuracy": 0.55, "samples": 60, "scope": "sport"},
+        }
+    )
+    text = telegram_bot.format_prediction_concise(sport_wide)
+    assert "Evidence scope: sport-wide (Football, all competitions) — not competition-specific" in text
+
+    competition = _concise_prediction(
+        market_selection={
+            "status": "SELECTED",
+            "market_label": "1X2 — Match Result",
+            "selection_label": "Arsenal Win",
+            "model_probability": 0.60,
+            "confidence": "MODERATE",
+            "evidence": {"accuracy": 0.55, "samples": 60, "scope": "competition"},
+        }
+    )
+    assert "Evidence scope: competition-specific" in telegram_bot.format_prediction_concise(competition)
+
+
+def test_ordinary_prediction_message_is_concise_and_has_no_operational_counters():
+    predictions = [
+        {
+            "home_team": "Arsenal",
+            "away_team": "Chelsea",
+            "market_selection": {
+                "status": "SELECTED",
+                "market_label": "Total Goals Over/Under",
+                "selection_label": "Home Under 2.5",
+                "model_probability": 0.58,
+                "confidence": "HIGH",
+                "evidence": {
+                    "accuracy": 0.61,
+                    "samples": 90,
+                    "accuracy_ci95": [0.51, 0.70],
+                    "baseline_win_rate": 0.52,
+                    "lift": 0.09,
+                    "lift_wilson_low": 0.03,
+                    "scope": "sport",
+                },
+            },
+        }
+    ]
+    text = telegram_bot.format_predictions_simple(predictions, sport="football")
+    assert "PICK: Home Under 2.5" in text
+    assert "Model probability: 58% for this fixture" in text
+    assert "Historical market accuracy: 61.0% on 90 settled examples" in text
+    assert "Historical lift: +9.0% above" in text
+    assert "Evidence scope: sport-wide" in text
+    for hidden in ("SUMMARY", "Fixtures analysed", "Abstentions:", "Deferred placeholders"):
+        assert hidden not in text
+
+
+def test_in_play_summary_reports_the_full_count_against_the_shown_fixtures():
+    in_play = [
+        {"home": f"Home {index}", "away": f"Away {index}"} for index in range(5)
+    ]
+    diagnostics = {"in_play": in_play, "counts": {"in_play": 9}}
+    text = telegram_bot._lifecycle_status_text("football", diagnostics)
+    assert "9 in play; showing 5" in text
+    # The five listed fixtures are not presented as the whole in-play set.
+    assert "Home 0 vs Away 0" in text
+
+
+def test_in_play_summary_lists_every_fixture_when_all_are_shown():
+    diagnostics = {
+        "in_play": [{"home": "A", "away": "B"}, {"home": "C", "away": "D"}],
+        "counts": {"in_play": 2},
+    }
+    text = telegram_bot._lifecycle_status_text("football", diagnostics)
+    assert "showing" not in text
+    assert "2 football fixture(s)" in text
+
+
+def test_operational_totals_are_logged_and_only_shown_on_a_details_request(monkeypatch):
+    diagnostics = {
+        "discovery": {"discovered": 7, "tracked": 7, "deferred_placeholders": 2},
+        "prematch": {"status": "success", "eligible": 5, "processed": 5, "snapshots_saved": 5},
+        "lifecycle": {},
+        "unsnapshotted": [],
+        "in_play": [],
+        "finished": [],
+        "stale": [],
+        "postponed": [],
+        "unknown": [],
+        "tracked_names": [],
+        "counts": {"upcoming": 1},
+    }
+    results = [
+        {
+            "prediction": {
+                "home_team": "A",
+                "away_team": "B",
+                "markets": {},
+                "market_selection": {
+                    "status": "SELECTED",
+                    "market_label": "1X2 — Match Result",
+                    "selection_label": "A Win",
+                    "model_probability": 0.6,
+                    "confidence": "MODERATE",
+                    "evidence": {
+                        "accuracy": 0.55,
+                        "samples": 40,
+                        "accuracy_ci95": [0.41, 0.69],
+                        "wins": 22,
+                        "losses": 18,
+                        "scope": "sport",
+                    },
+                },
+            }
+        }
+    ]
+    monkeypatch.setattr(
+        telegram_bot, "_lifecycle_predictions", lambda *a, **k: (list(results), dict(diagnostics))
+    )
+    ordinary = telegram_bot._predict_reply("football", "2026-12-21", "today", 1, None, False)
+    assert "Fixtures discovered" not in ordinary
+    assert "Deferred placeholders" not in ordinary
+    assert "1X2 — Match Result" in ordinary
+
+    detailed = telegram_bot._predict_reply("football", "2026-12-21", "today", 1, None, True)
+    assert "Fixtures discovered: 7" in detailed
+    assert "Deferred placeholders: 2" in detailed
