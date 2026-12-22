@@ -1025,8 +1025,10 @@ def _normalized_basketball_maps(
     offence_norm: Dict[str, Any] = {}
     for raw_key, value in offence_raw.items():
         key = _normalize_basketball_team_key(raw_key)
+        # A malformed key is not a recoverable condition: the whole artifact is
+        # refused rather than silently dropping that team's parameters.
         if key is None:
-            continue
+            return None
         if key in offence_norm:
             return None
         offence_norm[key] = value
@@ -1034,7 +1036,7 @@ def _normalized_basketball_maps(
     for raw_key, value in defence_raw.items():
         key = _normalize_basketball_team_key(raw_key)
         if key is None:
-            continue
+            return None
         if key in defence_norm:
             return None
         defence_norm[key] = value

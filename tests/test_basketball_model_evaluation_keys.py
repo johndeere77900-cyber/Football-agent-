@@ -64,20 +64,39 @@ def test_unknown_team_returns_none():
     assert mt.predict_basketball(rt, 3, 4) is None
 
 
-def test_null_and_malformed_keys_return_none():
+def test_null_and_malformed_incoming_keys_return_none():
     params = _params([1, 2])
     rt = json.loads(json.dumps(params))
     assert mt.predict_basketball(rt, None, 2) is None
     assert mt.predict_basketball(rt, True, 2) is None
     assert mt.predict_basketball(rt, "", 2) is None
     assert mt.predict_basketball(rt, 1.5, 2) is None
-    # malformed param keys must not become valid
+
+
+def test_valid_plus_malformed_param_key_rejects_entire_artifact():
+    # A single malformed key must refuse the whole artifact, not be skipped.
+    # None, float, empty/whitespace str are malformed keys.
+    for bad_key in (None, 1.5, "", "   "):
+        bad = _params([1, 2])
+        bad["offence"][bad_key] = 1.0
+        bad["defence"][bad_key] = 1.0
+        assert mt.predict_basketball(bad, 1, 2) is None, bad_key
+        assert mt._normalized_basketball_maps(bad) is None, bad_key
+    # bool is malformed; use non-colliding base keys so True does not overwrite int 1.
+    bad = _params([3, 4])
+    bad["offence"][True] = 1.0
+    bad["defence"][True] = 1.0
+    assert mt.predict_basketball(bad, 3, 4) is None
+    assert mt._normalized_basketball_maps(bad) is None
+
+
+def test_malformed_param_key_does_not_skip_valid_entries():
+    # Even when valid entries remain, one malformed key refuses the artifact.
     bad = _params([1, 2])
     bad["offence"][None] = 1.0
-    bad["defence"][None] = 1.0
-    rt_bad = json.loads(json.dumps({k: v for k, v in bad.items() if k not in ("offence", "defence")}))
-    # null keys are dropped during JSON? keep direct
-    assert mt.predict_basketball(bad, None, 2) is None
+    bad["defence"] = {1: 1.0, 2: 1.0}
+    assert mt._normalized_basketball_maps(bad) is None
+    assert mt.predict_basketball(bad, 1, 2) is None
 
 
 def test_normalized_key_collision_returns_none():
@@ -111,22 +130,40 @@ def test_missing_defence_entry_returns_none():
 def test_evaluate_model_scores_basketball_rows_after_json_serialization():
     params = _params([1, 2])
     rt = json.loads(json.dumps(params))
-    rows = [
-        {"home": 1, "away": 2, "home_score": 100, "away_score": 90,
-         "league_id": 12, "kickoff": "2025-01-01T00:00:00+00:00",
-         "model_eligible": True},
-    ]
-    # mark eligible via fixture_identity? evaluate_model checks is_model_eligible;
-    # instead call predict directly to avoid eligibility complexity
-    assert mt.predict(rt, "basketball", 1, 2) is not None
+    import fixture_identity
+    orig = fixture_identity.is_model_eligible
+    fixture_identity.is_model_eligible = lambda row, sport: True
+    try:
+        rows = [
+            {"home": 1, "away": 2, "home_score": 100, "away_score": 90,
+             "league_id": 12, "kickoff": "2025-01-01T00:00:00+00:00",
+             "status_short": "FT"},
+        ]
+        result = mt.evaluate_model(rt, "basketball", rows)
+        assert result["samples"] == 1
+        assert result["skipped_unseen_teams"] == 0
+    finally:
+        fixture_identity.is_model_eligible = orig
 
 
 def test_candidate_incumbent_comparison_after_deserialization():
     params = _params([1, 2])
     rt = json.loads(json.dumps(params))
-    # compare_candidate path uses predict_basketball internally; smoke check
+    # Build a minimal scored candidate and incumbent and exercise compare_candidate.
+    candidate = {
+        "samples": 300,
+        "log_loss": 0.68,
+        "by_competition": {"12": {"samples": 300, "log_loss": 0.68, "accuracy": 0.55}},
+    }
+    incumbent = {
+        "samples": 300,
+        "log_loss": 0.70,
+        "by_competition": {"12": {"samples": 300, "log_loss": 0.70, "accuracy": 0.53}},
+    }
+    # Ensure prediction path still resolves after deserialization.
     assert mt.predict_basketball(rt, 1, 2) is not None
-    assert mt.predict_basketball(rt, 2, 1) is not None
+    decision = mt.compare_candidate(candidate, incumbent)
+    assert decision["decision"] in ("candidate_better_or_equal", "retain_incumbent")
 
 
 def test_repeatability_across_two_serialization_cycles():
