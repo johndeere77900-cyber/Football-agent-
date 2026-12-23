@@ -175,19 +175,45 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
                 reasons.append("MISSING_UNCERTAINTY_TRAINING_CUTOFF")
             # shrinkage evidence
             sk = params.get("shrinkage_k")
-            if sk is None or not isinstance(sk, (int, float)) or float(sk) < 0:
+            if sk is None or not isinstance(sk, (int, float)) or not math.isfinite(float(sk)) or float(sk) < 0:
                 reasons.append("MISSING_SHRINKAGE_EVIDENCE")
-            if not isinstance(params.get("team_effective_sample_sizes"), dict):
+            ess = params.get("team_effective_sample_sizes")
+            if not isinstance(ess, dict):
                 reasons.append("MISSING_EFFECTIVE_SAMPLE_SIZES")
+            else:
+                offence = params.get("offence") if isinstance(params.get("offence"), dict) else {}
+                if set(ess.keys()) != set(offence.keys()):
+                    reasons.append("MISSING_OR_EXTRA_EFFECTIVE_SAMPLE_SIZES")
+                for _team, _value in ess.items():
+                    if isinstance(_value, bool) or not isinstance(_value, (int, float)) or not math.isfinite(float(_value)) or float(_value) < 0:
+                        reasons.append("INVALID_EFFECTIVE_SAMPLE_SIZE")
+                        break
             # calibration evidence: uncalibrated (None) is allowed, but a declared
-            # calibration must carry cutoff + observations + method.
+            # calibration must carry cutoff + observations + method + params.
             cal_version = params.get("calibration_version")
             if cal_version is not None:
                 cal_cutoff = params.get("calibration_cutoff")
                 cal_obs = params.get("calibration_observations")
                 cal_method = params.get("calibration_method")
+                cal_params = params.get("calibration_parameters")
                 if cal_cutoff is None or cal_obs is None or cal_method is None:
                     reasons.append("MISSING_CALIBRATION_EVIDENCE")
+                if not isinstance(cal_obs, int) or cal_obs <= 0:
+                    reasons.append("MISSING_CALIBRATION_EVIDENCE")
+                if not isinstance(cal_params, dict):
+                    reasons.append("MISSING_CALIBRATION_PARAMETERS")
+                else:
+                    a = cal_params.get("a")
+                    b = cal_params.get("b")
+                    if (isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(float(a))
+                            or isinstance(b, bool) or not isinstance(b, (int, float)) or not math.isfinite(float(b))):
+                        reasons.append("INVALID_CALIBRATION_PARAMETERS")
+                cal_fold_count = params.get("calibration_fold_count")
+                if cal_fold_count is not None and (not isinstance(cal_fold_count, int) or cal_fold_count < 0):
+                    reasons.append("INVALID_CALIBRATION_FOLD_COUNT")
+                cspv = params.get("calibration_source_policy_version")
+                if cspv is not None and cspv != "basketball-oof-sigma-v1":
+                    reasons.append("MISSING_OR_STALE_CALIBRATION_SOURCE_POLICY")
             # evaluation protocol version must match the implemented protocol.
             epv = params.get("evaluation_protocol_version")
             if epv is None:
@@ -1023,6 +1049,7 @@ def fit_basketball_model(
     boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
     oof_residuals: List[float] = []
     oof_cutoffs: List[str] = []
+    oof_predictions: List[Tuple[float, float]] = []
     for boundary in boundaries:
         train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
         test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
@@ -1040,7 +1067,9 @@ def fit_basketball_model(
             if home not in i_off or away not in i_off or home not in i_def or away not in i_def:
                 continue
             margin = _basketball_margin(i_off, i_def, i_la, i_he, home, away)
-            oof_residuals.append(margin - (row["home_score"] - row["away_score"]))
+            actual_margin = row["home_score"] - row["away_score"]
+            oof_residuals.append(margin - actual_margin)
+            oof_predictions.append((margin, actual_margin))
         if test_rows:
             oof_cutoffs.append(boundary)
     if len(oof_residuals) < min_oof:
@@ -1053,6 +1082,49 @@ def fit_basketball_model(
     if oof_cutoffs:
         # The earliest held-out boundary is the first OOF training cutoff.
         uncertainty_cutoff = oof_cutoffs[0]
+
+    # Training-only calibration: fit Platt scaling on OOF moneyline predictions.
+    # The calibrator is never fit on a prediction that was used to train the
+    # model that produced it, because oof_predictions come from inner (OOF)
+    # models only. Uncalibrated (None) is an honest, supported state.
+    calibration_version = None
+    calibration_method = None
+    calibration_parameters = None
+    calibration_observations = 0
+    calibration_fold_count = 0
+    calibration_source_policy = None
+    try:
+        import calibration as _cal
+
+        def _phi(x: float) -> float:
+            return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+        cal_samples = []
+        for pred_margin, actual_margin in oof_predictions:
+            p_home = _phi(pred_margin / max(std, 1.0))
+            y = 1 if actual_margin > 0 else 0
+            # Exclude ties from the binary moneyline outcome.
+            if actual_margin == 0:
+                continue
+            cal_samples.append((p_home, y))
+        if len(cal_samples) >= 20:
+            positives = sum(y for _, y in cal_samples)
+            if 0 < positives < len(cal_samples):
+                calibrator = _cal.fit_platt_scaling(cal_samples)
+                if calibrator is not None:
+                    calibration_version = "basketball-platt-oof-v1"
+                    calibration_method = "platt"
+                    calibration_parameters = {"a": float(calibrator.a), "b": float(calibrator.b)}
+                    calibration_observations = len(cal_samples)
+                    calibration_fold_count = len(oof_cutoffs)
+                    calibration_source_policy = "basketball-oof-sigma-v1"
+    except Exception:
+        calibration_version = None
+        calibration_method = None
+        calibration_parameters = None
+        calibration_observations = 0
+        calibration_fold_count = 0
+        calibration_source_policy = None
 
     return {
         "kind": "basketball_offence_defence",
@@ -1082,10 +1154,13 @@ def fit_basketball_model(
         "shrinkage_policy_version": "basketball-shrinkage-v1",
         "shrinkage_k": shrinkage_k,
         "evaluation_protocol_version": EVALUATION_PROTOCOL_VERSION,
-        "calibration_version": None,
-        "calibration_method": None,
-        "calibration_cutoff": None,
-        "calibration_observations": 0,
+        "calibration_version": calibration_version,
+        "calibration_method": calibration_method,
+        "calibration_cutoff": uncertainty_cutoff,
+        "calibration_observations": calibration_observations,
+        "calibration_parameters": calibration_parameters,
+        "calibration_fold_count": calibration_fold_count,
+        "calibration_source_policy_version": calibration_source_policy,
     }
 
 
@@ -1118,40 +1193,60 @@ def _shrink_basketball_ratings(
     return offence, defence, n_eff_by_team
 
 
-def _basketball_baseline_oof_sigma(
+def _basketball_baseline_oof_evidence(
     rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
-) -> float:
-    """Training-only OOF sigma for the equal-strength basketball baseline.
+) -> Dict[str, Any]:
+    """Training-only OOF evidence for the equal-strength basketball baseline.
 
     Uses the same chronological expanding-window principle as the candidate,
     but with all team strengths fixed at 1.0 (so the predicted margin is just
-    the training home edge). Returns an in-sample fallback only when OOF
-    evidence is insufficient.
+    the training home edge). Raises TrainingError when OOF evidence is
+    insufficient. Never falls back to in-sample residuals.
     """
     if not rows:
-        return 12.0
+        raise TrainingError("cannot estimate baseline uncertainty without completed games.")
     settings = _settings(settings)
     ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
     min_inner = max(5, int(settings.get("min_train_samples", 200)) // 8)
     boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
     residuals: List[float] = []
+    oof_cutoffs: List[str] = []
     for boundary in boundaries:
         train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
         test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
         if len(train_rows) < min_inner or not test_rows:
             continue
+        # Same-instant grouping: train rows strictly earlier than boundary.
         margins = [r["home_score"] - r["away_score"] for r in train_rows]
         home_edge = sum(margins) / len(margins) if margins else 0.0
         for r in test_rows:
             residuals.append(home_edge - (r["home_score"] - r["away_score"]))
+        if test_rows:
+            oof_cutoffs.append(boundary)
     min_oof = min(30, max(5, len(ordered) // 4 if ordered else 5))
-    if len(residuals) >= min_oof:
-        return round(max(math.sqrt(sum(r * r for r in residuals) / len(residuals)), 1.0), 6)
-    # In-sample fallback (still training-only, not a fixed constant).
-    margins_all = [r["home_score"] - r["away_score"] for r in ordered]
-    mean_m = sum(margins_all) / len(margins_all) if margins_all else 0.0
-    var = sum((m - mean_m) ** 2 for m in margins_all) / len(margins_all) if margins_all else 0.0
-    return round(max(math.sqrt(var), 1.0), 6)
+    if len(residuals) < min_oof:
+        raise TrainingError(
+            f"insufficient out-of-fold residuals for baseline uncertainty estimation "
+            f"({len(residuals)} < {min_oof})."
+        )
+    sigma = math.sqrt(sum(r * r for r in residuals) / len(residuals))
+    sigma = max(sigma, 1.0)
+    uncertainty_cutoff = oof_cutoffs[0] if oof_cutoffs else None
+    return {
+        "sigma": round(sigma, 6),
+        "uncertainty_sample_count": len(residuals),
+        "uncertainty_training_cutoff": uncertainty_cutoff,
+        "oof_fold_count": len(oof_cutoffs),
+    }
+
+
+def _basketball_baseline_oof_sigma(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> float:
+    """Backward-compatible wrapper returning the baseline OOF sigma."""
+    evidence = _basketball_baseline_oof_evidence(rows, settings)
+    return float(evidence["sigma"])
+
 
 
 def _basketball_margin(offence, defence, league_avg, home_edge, home, away) -> float:

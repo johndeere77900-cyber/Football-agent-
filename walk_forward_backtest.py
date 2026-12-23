@@ -33,6 +33,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -129,6 +130,39 @@ def _brier_skill(candidate: Dict[str, Any], baseline: Dict[str, Any]) -> Optiona
     return 1.0 - (float(c) / float(b))
 
 
+def _normalize_period(value: Any) -> str:
+    text = str(value or "month").strip().lower().replace("-", "_").replace(" ", "_")
+    if text in ("month", "monthly", "m"):
+        return "month"
+    if text in ("quarter", "quarterly", "q"):
+        return "quarter"
+    return "month"
+
+
+def _period_start(dt: _dt.datetime, period: str) -> _dt.datetime:
+    if period == "quarter":
+        month = ((dt.month - 1) // 3) * 3 + 1
+        return dt.replace(month=month, day=1, hour=0, minute=0, second=0, microsecond=0)
+    return dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _next_period_start(start: _dt.datetime, period: str) -> _dt.datetime:
+    if period == "quarter":
+        month = start.month + 3
+        year = start.year
+        if month > 12:
+            month -= 12
+            year += 1
+        return start.replace(year=year, month=month, day=1, hour=0, minute=0, second=0, microsecond=0)
+    # next month
+    year = start.year
+    month = start.month + 1
+    if month > 12:
+        month = 1
+        year += 1
+    return start.replace(year=year, month=month, day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
 def walk_forward(
     sport: str,
     *,
@@ -136,8 +170,25 @@ def walk_forward(
     folds: int = 6,
     eval_fraction: float = 0.40,
     settings: Optional[Dict[str, Any]] = None,
+    period: Optional[Any] = None,
+    calendar_period: Optional[Any] = None,
+    fold_period: Optional[Any] = None,
+    calendar: Optional[Any] = None,
+    period_type: Optional[Any] = None,
+    calendar_boundaries: Optional[Any] = None,
 ) -> Dict[str, Any]:
     settings = mt._settings(settings)
+    period_type_resolved = _normalize_period(
+        period if period is not None else (
+            calendar_period if calendar_period is not None else (
+                fold_period if fold_period is not None else (
+                    calendar if calendar is not None else (
+                        period_type if period_type is not None else calendar_boundaries
+                    )
+                )
+            )
+        )
+    )
     raw = vr.load_rows(sport, cutoff)
     settled = vr.terminal_only(sport, raw)
     dataset = mt.build_dataset(
@@ -175,99 +226,229 @@ def walk_forward(
         return {**base, "status": "INSUFFICIENT_DATA", "reason": "dataset below minimum train size"}
 
     # Group rows into kickoff instants so all fixtures sharing a kickoff stay
-    # in the same evaluation block (calendar-based expanding windows).
-    instants: List[str] = []
+    # in the same evaluation block.
     instant_to_rows: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:
         k = r["kickoff"]
         instant_to_rows.setdefault(k, []).append(r)
-        if k not in instants:
-            instants.append(k)
     instants = sorted(instant_to_rows.keys())
 
-    # Evaluation period = last eval_fraction of the distinct instants.
+    # Parse instants to datetimes for calendar boundaries.
+    def _parse(s: str) -> Optional[_dt.datetime]:
+        text = str(s).strip().replace("Z", "+00:00")
+        try:
+            parsed = _dt.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(_dt.timezone.utc)
+
+    instants_dt = [_parse(s) for s in instants]
+    # If any instant cannot be parsed, fall back to instant-based grouping.
+    use_calendar = all(d is not None for d in instants_dt)
+
+    # Determine evaluation start instant based on eval_fraction.
     eval_instant_count = int(len(instants) * max(0.0, min(1.0, eval_fraction)))
     eval_instant_count = max(1, eval_instant_count) if instants else 0
     eval_start_idx = max(0, len(instants) - eval_instant_count)
-    eval_instants = instants[eval_start_idx:]
 
-    # Split evaluation instants into `folds` contiguous calendar blocks.
-    fold_instant_groups: List[List[str]] = [[] for _ in range(folds)]
-    if eval_instants:
-        per_fold = max(1, len(eval_instants) // folds)
-        remainder = len(eval_instants) % folds
-        cursor = 0
-        for i in range(folds):
-            take = per_fold + (1 if i < remainder else 0)
-            group = eval_instants[cursor:cursor + take]
-            cursor += take
-            fold_instant_groups[i] = group
+    if use_calendar:
+        first_eval_dt = instants_dt[eval_start_idx] if eval_start_idx < len(instants_dt) else instants_dt[-1]
+        first_period_start = _period_start(first_eval_dt, period_type_resolved)
+        # evaluation periods from first_period_start through last instant's period
+        last_dt = instants_dt[-1]
+        last_period_start = _period_start(last_dt, period_type_resolved)
+        periods: List[_dt.datetime] = []
+        cur = first_period_start
+        while cur <= last_period_start:
+            periods.append(cur)
+            cur = _next_period_start(cur, period_type_resolved)
+        # Take the last `folds` periods (if folds > 0).
+        if folds and folds > 0 and len(periods) > folds:
+            periods = periods[-folds:]
+    else:
+        # Fallback: use instants as boundaries (no calendar).
+        periods = None
 
     fit = mt.fit_football_model if sport == "football" else mt.fit_basketball_model
 
     fold_reports: List[Dict[str, Any]] = []
     candidate_reports: List[Dict[str, Any]] = []
     baseline_reports: List[Dict[str, Any]] = []
-    for index in range(folds):
-        group = fold_instant_groups[index]
-        if not group:
-            fold_reports.append(
-                {
-                    "fold": index + 1,
-                    "status": "INSUFFICIENT_DATA",
-                    "reason": "no_evaluation_instants",
-                    "train_samples": 0,
-                    "test_samples": 0,
-                }
+
+    # Build list of period folds.
+    if use_calendar:
+        period_folds = periods
+    else:
+        # Original instant-based folds.
+        eval_instants = instants[eval_start_idx:]
+        fold_instant_groups: List[List[str]] = [[] for _ in range(folds)]
+        if eval_instants:
+            per_fold = max(1, len(eval_instants) // folds)
+            remainder = len(eval_instants) % folds
+            cursor = 0
+            for i in range(folds):
+                take = per_fold + (1 if i < remainder else 0)
+                group = eval_instants[cursor:cursor + take]
+                cursor += take
+                fold_instant_groups[i] = group
+        period_folds = None
+
+    if use_calendar:
+        for index, period_start in enumerate(period_folds):
+            period_end = _next_period_start(period_start, period_type_resolved)
+            # test rows in [period_start, period_end)
+            test_rows = []
+            for inst in instants:
+                dti = _parse(inst)
+                if dti is None:
+                    continue
+                if period_start <= dti < period_end:
+                    test_rows.extend(instant_to_rows.get(inst, []))
+            train_rows = [r for r in rows if _parse(r["kickoff"]) is not None and _parse(r["kickoff"]) < period_start]
+            # Actually filter by kickoff < period_start using string compare? Use parsed.
+            train_rows = [r for r in rows if (lambda d: d is not None and d < period_start)(_parse(r["kickoff"]))]
+            boundary_str = period_start.isoformat()
+            leak_free = all((_parse(r["kickoff"]) is not None and _parse(r["kickoff"]) < period_start) for r in train_rows) and all((_parse(r["kickoff"]) is not None and period_start <= _parse(r["kickoff"]) < period_end) for r in test_rows)
+            if not leak_free and (train_rows or test_rows):
+                raise RuntimeError("walk-forward split leaked future rows into training")
+            fold_no = index + 1
+            if not test_rows:
+                fold_reports.append(
+                    {
+                        "fold": fold_no,
+                        "status": "INSUFFICIENT_DATA",
+                        "reason": "empty_calendar_period",
+                        "train_samples": len(train_rows),
+                        "test_samples": 0,
+                        "training_cutoff_utc": period_start.isoformat(),
+                        "evaluation_start_utc": period_start.isoformat(),
+                        "evaluation_end_utc": period_end.isoformat(),
+                        "train_boundary_utc": period_start.isoformat(),
+                        "test_window": None,
+                        "leak_free": True,
+                    }
+                )
+                continue
+            if len(train_rows) < min_train:
+                fold_reports.append(
+                    {
+                        "fold": fold_no,
+                        "status": "INSUFFICIENT_DATA",
+                        "reason": "insufficient_training_samples",
+                        "train_samples": len(train_rows),
+                        "test_samples": len(test_rows),
+                        "training_cutoff_utc": period_start.isoformat(),
+                        "evaluation_start_utc": period_start.isoformat(),
+                        "evaluation_end_utc": period_end.isoformat(),
+                        "train_boundary_utc": period_start.isoformat(),
+                        "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
+                        "leak_free": True,
+                    }
+                )
+                continue
+            try:
+                params = fit(train_rows, settings)
+            except Exception as exc:
+                fold_reports.append(
+                    {
+                        "fold": fold_no,
+                        "status": "FAILED",
+                        "reason": f"{type(exc).__name__}: {str(exc)[:200]}",
+                        "train_samples": len(train_rows),
+                        "test_samples": len(test_rows),
+                        "training_cutoff_utc": period_start.isoformat(),
+                        "evaluation_start_utc": period_start.isoformat(),
+                        "evaluation_end_utc": period_end.isoformat(),
+                        "train_boundary_utc": period_start.isoformat(),
+                        "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
+                        "leak_free": True,
+                    }
+                )
+                continue
+            try:
+                baseline = vr.baseline_params(sport, train_rows)
+            except Exception as exc:
+                fold_reports.append(
+                    {
+                        "fold": fold_no,
+                        "status": "INCONCLUSIVE",
+                        "reason": f"baseline estimation failed: {type(exc).__name__}: {str(exc)[:200]}",
+                        "train_samples": len(train_rows),
+                        "test_samples": len(test_rows),
+                        "training_cutoff_utc": period_start.isoformat(),
+                        "evaluation_start_utc": period_start.isoformat(),
+                        "evaluation_end_utc": period_end.isoformat(),
+                        "train_boundary_utc": period_start.isoformat(),
+                        "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
+                        "leak_free": True,
+                        "candidate": None,
+                        "baseline": None,
+                    }
+                )
+                continue
+            candidate = mt.primary_pick_report(params, sport, test_rows, target=0.70, min_samples=100)
+            baseline_report = mt.primary_pick_report(
+                baseline, sport, test_rows, target=0.70, min_samples=100
             )
-            continue
-        boundary = group[0]
-        test_rows = [r for inst in group for r in instant_to_rows.get(inst, [])]
-        train_rows = [r for r in rows if r["kickoff"] < boundary]
-        leak_free = bool(train_rows) and all(
-            r["kickoff"] < boundary for r in train_rows
-        ) and all(r["kickoff"] >= boundary for r in test_rows)
-        if not leak_free:
-            raise RuntimeError("walk-forward split leaked future rows into training")
-        if len(train_rows) < min_train:
+            candidate_reports.append(candidate)
+            baseline_reports.append(baseline_report)
             fold_reports.append(
                 {
-                    "fold": index + 1,
-                    "status": "INSUFFICIENT_DATA",
-                    "reason": "insufficient_training_samples",
+                    "fold": fold_no,
+                    "status": candidate.get("status"),
                     "train_samples": len(train_rows),
                     "test_samples": len(test_rows),
-                    "train_boundary_utc": boundary,
+                    "train_window": [train_rows[0]["kickoff"], train_rows[-1]["kickoff"]] if train_rows else None,
                     "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
-                    "leak_free": leak_free,
+                    "training_cutoff_utc": period_start.isoformat(),
+                    "evaluation_start_utc": period_start.isoformat(),
+                    "evaluation_end_utc": period_end.isoformat(),
+                    "train_boundary_utc": period_start.isoformat(),
+                    "leak_free": True,
+                    "candidate": {
+                        key: (candidate.get("overall") or candidate).get(key)
+                        for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")
+                    },
+                    "baseline": {
+                        key: (baseline_report.get("overall") or baseline_report).get(key)
+                        for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")
+                    },
                 }
             )
-            continue
-        try:
-            params = fit(train_rows, settings)
-        except Exception as exc:
-            fold_reports.append(
-                {
-                    "fold": index + 1,
-                    "status": "FAILED",
-                    "reason": f"{type(exc).__name__}: {str(exc)[:200]}",
-                    "train_samples": len(train_rows),
-                    "test_samples": len(test_rows),
-                    "train_boundary_utc": boundary,
-                    "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
-                    "leak_free": leak_free,
-                }
-            )
-            continue
-        baseline = vr.baseline_params(sport, train_rows)
-        candidate = mt.primary_pick_report(params, sport, test_rows, target=0.70, min_samples=100)
-        baseline_report = mt.primary_pick_report(
-            baseline, sport, test_rows, target=0.70, min_samples=100
-        )
-        candidate_reports.append(candidate)
-        baseline_reports.append(baseline_report)
-        fold_reports.append(
-            {
+    else:
+        # Fallback instant-based (original behaviour).
+        fold_instant_groups = fold_instant_groups
+        for index in range(folds):
+            group = fold_instant_groups[index]
+            if not group:
+                fold_reports.append({"fold": index + 1, "status": "INSUFFICIENT_DATA", "reason": "no_evaluation_instants", "train_samples": 0, "test_samples": 0})
+                continue
+            boundary = group[0]
+            test_rows = [r for inst in group for r in instant_to_rows.get(inst, [])]
+            train_rows = [r for r in rows if r["kickoff"] < boundary]
+            leak_free = bool(train_rows) and all(r["kickoff"] < boundary for r in train_rows) and all(r["kickoff"] >= boundary for r in test_rows)
+            if not leak_free:
+                raise RuntimeError("walk-forward split leaked future rows into training")
+            if len(train_rows) < min_train:
+                fold_reports.append({"fold": index + 1, "status": "INSUFFICIENT_DATA", "reason": "insufficient_training_samples", "train_samples": len(train_rows), "test_samples": len(test_rows), "train_boundary_utc": boundary, "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None, "leak_free": leak_free})
+                continue
+            try:
+                params = fit(train_rows, settings)
+            except Exception as exc:
+                fold_reports.append({"fold": index + 1, "status": "FAILED", "reason": f"{type(exc).__name__}: {str(exc)[:200]}", "train_samples": len(train_rows), "test_samples": len(test_rows), "train_boundary_utc": boundary, "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None, "leak_free": leak_free})
+                continue
+            try:
+                baseline = vr.baseline_params(sport, train_rows)
+            except Exception as exc:
+                fold_reports.append({"fold": index + 1, "status": "INCONCLUSIVE", "reason": f"baseline estimation failed: {type(exc).__name__}: {str(exc)[:200]}", "train_samples": len(train_rows), "test_samples": len(test_rows), "train_boundary_utc": boundary, "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None, "leak_free": leak_free})
+                continue
+            candidate = mt.primary_pick_report(params, sport, test_rows, target=0.70, min_samples=100)
+            baseline_report = mt.primary_pick_report(baseline, sport, test_rows, target=0.70, min_samples=100)
+            candidate_reports.append(candidate)
+            baseline_reports.append(baseline_report)
+            fold_reports.append({
                 "fold": index + 1,
                 "status": candidate.get("status"),
                 "train_samples": len(train_rows),
@@ -276,16 +457,22 @@ def walk_forward(
                 "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
                 "train_boundary_utc": boundary,
                 "leak_free": leak_free,
-                "candidate": {
-                    key: (candidate.get("overall") or candidate).get(key)
-                    for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")
-                },
-                "baseline": {
-                    key: (baseline_report.get("overall") or baseline_report).get(key)
-                    for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")
-                },
-            }
-        )
+                "candidate": {key: (candidate.get("overall") or candidate).get(key) for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")},
+                "baseline": {key: (baseline_report.get("overall") or baseline_report).get(key) for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")},
+            })
+
+    pooled_candidate = _pool(candidate_reports)
+    pooled_baseline = _pool(baseline_reports)
+    return {
+        **base,
+        "status": "EVALUATED" if pooled_candidate.get("samples") else "INSUFFICIENT_DATA",
+        "folds": fold_reports,
+        "candidate": pooled_candidate,
+        "baseline": pooled_baseline,
+        "brier_skill_score_vs_baseline": _brier_skill(pooled_candidate, pooled_baseline),
+        "calendar_period": period_type_resolved,
+        "evaluation_protocol_version": mt.EVALUATION_PROTOCOL_VERSION,
+    }
 
     pooled_candidate = _pool(candidate_reports)
     pooled_baseline = _pool(baseline_reports)

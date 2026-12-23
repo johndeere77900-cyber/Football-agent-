@@ -166,6 +166,8 @@ def baseline_params(sport: str, train_rows: Sequence[Dict[str, Any]]) -> Dict[st
     }
     if not train_rows:
         return params
+    if sport == "basketball":
+        _baseline_evidence = mt._basketball_baseline_oof_evidence(train_rows, None)
     if sport == "football":
         params.update(
             kind="football_poisson_strengths",
@@ -186,9 +188,12 @@ def baseline_params(sport: str, train_rows: Sequence[Dict[str, Any]]) -> Dict[st
                 sum(r["home_score"] + r["away_score"] for r in train_rows) / (2 * len(train_rows))
             ),
             home_edge=sum(r["home_score"] - r["away_score"] for r in train_rows) / len(train_rows),
-            margin_std_dev=mt._basketball_baseline_oof_sigma(train_rows, None),
+            margin_std_dev=_baseline_evidence["sigma"],
             uncertainty_estimator_version="basketball-baseline-equal-strength-oof",
             uncertainty_method="chronological-expanding-oof-equal-strength",
+            uncertainty_sample_count=_baseline_evidence["uncertainty_sample_count"],
+            uncertainty_training_cutoff=_baseline_evidence["uncertainty_training_cutoff"],
+            oof_fold_count=_baseline_evidence["oof_fold_count"],
         )
     return params
 
