@@ -64,7 +64,8 @@ SUPPORTED_SPORTS = (FOOTBALL, BASKETBALL)
 
 # Bumped whenever a rule changes what a version's parameters mean, so a retrain
 # with new rules never collides with (and silently reuses) an older artefact.
-TRAINING_RULES_VERSION = "r2"
+TRAINING_RULES_VERSION = "r3"
+EVALUATION_PROTOCOL_VERSION = "calendar-expanding-window-v1"
 
 FOOTBALL_ARTIFACT_KIND = "football_poisson_strengths"
 BASKETBALL_ARTIFACT_KIND = "basketball_offence_defence"
@@ -144,6 +145,42 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             reasons.append("UNSUPPORTED_ARTIFACT_KIND")
         elif not basketball_params_verified(params):
             reasons.append("UNVERIFIED_MODEL_ELIGIBILITY_POLICY_VERSION")
+        # Additive evidence checks: only enforced for artifacts that already
+        # declare at least one of the new evidence fields (new-style artifacts).
+        # Legacy rows without any new field stay readable under the old rules.
+        new_evidence_fields = (
+            "phase_policy_version",
+            "uncertainty_estimator_version",
+            "shrinkage_policy_version",
+            "calibration_version",
+            "evaluation_protocol_version",
+        )
+        declares_new = any(params.get(f) is not None for f in new_evidence_fields) or (
+            isinstance(params.get("metrics"), dict)
+            and any(params["metrics"].get(f) is not None for f in new_evidence_fields)
+        )
+        if declares_new:
+            required = [
+                ("phase_policy_version", fixture_identity.BASKETBALL_PHASE_POLICY_VERSION),
+                ("uncertainty_estimator_version", "basketball-oof-sigma-v1"),
+                ("shrinkage_policy_version", "basketball-shrinkage-v1"),
+            ]
+            for field, expected in required:
+                if params.get(field) != expected:
+                    reasons.append(f"MISSING_OR_STALE_{field.upper()}")
+            # calibration evidence
+            cal_version = params.get("calibration_version")
+            if cal_version is not None:
+                cal_cutoff = params.get("calibration_cutoff")
+                cal_obs = params.get("calibration_observations")
+                if cal_cutoff is None or cal_obs is None:
+                    reasons.append("MISSING_CALIBRATION_EVIDENCE")
+            # evaluation protocol version
+            if params.get("evaluation_protocol_version") is None:
+                # allow nested under metrics
+                m = params.get("metrics") if isinstance(params.get("metrics"), dict) else {}
+                if m.get("evaluation_protocol_version") is None:
+                    reasons.append("MISSING_EVALUATION_PROTOCOL_VERSION")
         verified = not reasons
         return {
             "verified": verified,
@@ -429,6 +466,9 @@ def build_dataset(
         "incomplete_target": 0,
         "contradictory_target": 0,
         "ineligible_model_identity": 0,
+        "phase_missing": 0,
+        "phase_excluded": 0,
+        "phase_play_in": 0,
         "missing_regulation_target": 0,
         "missing_full_match_target": 0,
     }
@@ -484,6 +524,7 @@ def build_dataset(
                 "home_points": row.get("home_points"),
                 "away_points": row.get("away_points"),
                 "provider_provenance": row.get("provider_provenance"),
+                "season_type": row.get("season_type"),
                 "raw_sha256": None,
             }
         )
@@ -500,6 +541,23 @@ def build_dataset(
             item, sport=sport, raw_fixture=raw_fixture
         )
         eligibility_status = fixture_identity.model_eligibility(item, sport)
+        phase = None
+        if sport == BASKETBALL:
+            phase = fixture_identity.basketball_phase_of(item, raw_fixture)
+        # Phase eligibility: primary model allow-list only. Fail closed on
+        # missing/malformed phase; play-in and excluded phases are tracked
+        # separately and never enter the primary model.
+        if sport == BASKETBALL:
+            reason = fixture_identity.basketball_phase_reason(phase)
+            if reason == "phase_missing":
+                rejected["phase_missing"] += 1
+                continue
+            if reason == "phase_play_in_excluded_pending_evaluation":
+                rejected["phase_play_in"] += 1
+                continue
+            if reason is not None:
+                rejected["phase_excluded"] += 1
+                continue
         home_score = targets.get("full_home_score")
         away_score = targets.get("full_away_score")
         if home_score is None or away_score is None:
@@ -534,6 +592,12 @@ def build_dataset(
                 "eligibility_reason": (
                     None if eligibility_status == "ELIGIBLE" else eligibility_status
                 ),
+                "phase": phase if sport == BASKETBALL else None,
+                "phase_policy_version": (
+                    fixture_identity.BASKETBALL_PHASE_POLICY_VERSION
+                    if sport == BASKETBALL
+                    else None
+                ),
                 "home_score": int(home_score),
                 "away_score": int(away_score),
                 "regulation_home_score": targets.get("regulation_home_score"),
@@ -541,6 +605,7 @@ def build_dataset(
                 "source": item.get("source"),
                 "provider_fixture_id": item.get("fixture_id"),
                 "source_provenance": item.get("source_provenance"),
+                "season_type": item.get("season_type"),
                 "source_records": item.get("source_records") or [],
                 "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
                 "targets": targets,
@@ -566,6 +631,11 @@ def build_dataset(
     )
     eligibility = {
         "model_eligibility_policy_version": fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
+        "phase_policy_version": (
+            fixture_identity.BASKETBALL_PHASE_POLICY_VERSION
+            if sport == BASKETBALL
+            else None
+        ),
         "source_rows": len(candidate_rows),
         "identity_eligible_rows": identity["counts"]["accepted"]
         - identity["counts"]["unresolved"],
@@ -576,6 +646,13 @@ def build_dataset(
         - rejected["missing_regulation_target"],
         "full_match_fit_rows": len(eligible_for_model)
         - rejected["missing_full_match_target"],
+        "phase_counts": {
+            "phase_missing": rejected.get("phase_missing", 0),
+            "phase_excluded": rejected.get("phase_excluded", 0),
+            "phase_play_in": rejected.get("phase_play_in", 0),
+        }
+        if sport == BASKETBALL
+        else None,
     }
     # One fingerprint per fitting target, over the rows and scores that model
     # actually fits. Only model-eligible rows are hashed, so adding an
@@ -598,6 +675,11 @@ def build_dataset(
         "identity": identity["counts"],
         "identity_policy_version": fixture_identity.LOGICAL_IDENTITY_POLICY_VERSION,
         "model_eligibility_policy_version": fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
+        "phase_policy_version": (
+            fixture_identity.BASKETBALL_PHASE_POLICY_VERSION
+            if sport == BASKETBALL
+            else None
+        ),
         "eligibility": eligibility,
         "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
         "fingerprint": fingerprint,
@@ -808,21 +890,15 @@ def _normalise(strengths: Dict[str, float]) -> None:
 # ----------------------------------------------------------------- basketball
 
 
-def fit_basketball_model(
-    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """Fit time-decayed offensive/defensive ratings, home edge and margin spread.
+def _fit_basketball_core(
+    rows: Sequence[Dict[str, Any]], settings: Dict[str, Any]
+) -> Tuple[Dict[str, float], Dict[str, float], float, float, List[float], Dict[str, int]]:
+    """Fit ratings on ``rows`` and return in-sample residuals (training-only helper).
 
-    Ratings are multiplicative around the league scoring average, mirroring the
-    football fit so both sports expose the same parameter shape. The margin
-    standard deviation is learned from the training residuals; it is what turns a
-    rating difference into a moneyline probability.
+    This is the low-level rating fit. It is used both for the final artifact and
+    for the inner (out-of-fold) sigma estimate. It does NOT apply shrinkage; the
+    caller decides whether to shrink.
     """
-    settings = _settings(settings)
-    eligible, ineligible = model_eligible_rows(rows, BASKETBALL)
-    rows = eligible
-    if not rows:
-        raise TrainingError("cannot fit a basketball model without completed games.")
     weights = _decay_weights(rows, float(settings["half_life_days"]))
     total_weight = sum(weights)
     league_avg = (
@@ -835,12 +911,10 @@ def fit_basketball_model(
         sum(w * (r["home_score"] - r["away_score"]) for w, r in zip(weights, rows))
         / total_weight
     )
-
     teams = sorted({r["home"] for r in rows} | {r["away"] for r in rows})
     offence = {team: 1.0 for team in teams}
     defence = {team: 1.0 for team in teams}
     damping = float(settings["damping"])
-
     for _ in range(int(settings["iterations"])):
         off_num = {team: 0.0 for team in teams}
         off_den = {team: 0.0 for team in teams}
@@ -867,12 +941,81 @@ def fit_basketball_model(
                 defence[team] *= (def_num[team] / def_den[team]) ** damping
         _normalise(offence)
         _normalise(defence)
-
     residuals = []
     for row in rows:
         margin = _basketball_margin(offence, defence, league_avg, home_edge, row["home"], row["away"])
         residuals.append(margin - (row["home_score"] - row["away_score"]))
-    std = math.sqrt(sum(r * r for r in residuals) / len(residuals)) if residuals else 12.0
+    team_matches = {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams}
+    return offence, defence, league_avg, home_edge, residuals, team_matches
+
+
+def fit_basketball_model(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Fit time-decayed offensive/defensive ratings, home edge and margin spread.
+
+    The margin standard deviation is estimated from chronologically held-out
+    (out-of-fold) predictions only: no residual from a fixture the model was
+    trained on enters the uncertainty estimate. Ratings are shrunk toward neutral
+    (1.0) by effective team sample size.
+    """
+    settings = _settings(settings)
+    eligible, ineligible = model_eligible_rows(rows, BASKETBALL)
+    rows = eligible
+    if not rows:
+        raise TrainingError("cannot fit a basketball model without completed games.")
+    if len(rows) < int(settings.get("min_train_samples", 200)):
+        # Still fit, but sigma evidence may be insufficient; handled below.
+        pass
+    # Effective sample sizes (team match counts) drive shrinkage.
+    ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
+    # Final ratings on all rows.
+    offence, defence, league_avg, home_edge, _in_sample_residuals, team_matches = (
+        _fit_basketball_core(ordered, settings)
+    )
+    if league_avg <= 0:
+        raise TrainingError("training set has no points; cannot estimate a scoring rate.")
+
+    # Out-of-fold sigma: chronologically split, fit inner model on the early part,
+    # predict the later part, collect residuals. No future data enters an earlier
+    # fold's estimate.
+    n = len(ordered)
+    split = max(1, int(n * 0.8))
+    inner_train = ordered[:split]
+    inner_test = ordered[split:]
+    oof_residuals: List[float] = []
+    if len(inner_train) >= max(10, int(settings.get("min_train_samples", 200)) // 4) and inner_test:
+        try:
+            i_off, i_def, i_la, i_he, _ir, _tm = _fit_basketball_core(inner_train, settings)
+            for row in inner_test:
+                home, away = row["home"], row["away"]
+                if home not in i_off or away not in i_off or home not in i_def or away not in i_def:
+                    continue
+                margin = _basketball_margin(i_off, i_def, i_la, i_he, home, away)
+                oof_residuals.append(margin - (row["home_score"] - row["away_score"]))
+        except TrainingError:
+            oof_residuals = []
+    min_oof = min(30, max(5, len(inner_test) // 2 if inner_test else 5))
+    if len(oof_residuals) < min_oof:
+        # Fail closed: insufficient out-of-fold evidence.
+        raise TrainingError(
+            f"insufficient out-of-fold residuals for uncertainty estimation "
+            f"({len(oof_residuals)} < {min_oof})."
+        )
+    std = math.sqrt(sum(r * r for r in oof_residuals) / len(oof_residuals))
+
+    # Shrinkage toward neutral (1.0) by effective team sample size.
+    shrinkage_k = float(settings.get("shrinkage_k", 10.0))
+    if shrinkage_k < 0:
+        raise TrainingError("shrinkage_k must be non-negative.")
+    for team in list(offence.keys()):
+        n_eff = float(team_matches.get(team, 0))
+        factor = n_eff / (n_eff + shrinkage_k) if (n_eff + shrinkage_k) > 0 else 0.0
+        # Shrink in log space.
+        offence[team] = math.exp(math.log(max(offence[team], 1e-12)) * factor)
+        defence[team] = math.exp(math.log(max(defence[team], 1e-12)) * factor)
+    _normalise(offence)
+    _normalise(defence)
 
     return {
         "kind": "basketball_offence_defence",
@@ -880,6 +1023,7 @@ def fit_basketball_model(
         "model_eligibility_policy_version": (
             fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
         ),
+        "phase_policy_version": fixture_identity.BASKETBALL_PHASE_POLICY_VERSION,
         "training_rows": len(rows),
         "excluded_ineligible_identity": (
             ineligible["unresolved_identity"] + ineligible["quarantined_identity"]
@@ -890,8 +1034,19 @@ def fit_basketball_model(
         "defence": {k: round(v, 6) for k, v in defence.items()},
         "margin_std_dev": round(max(std, 1.0), 6),
         "half_life_days": float(settings["half_life_days"]),
-        "teams_seen": len(teams),
-        "team_matches": {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams},
+        "teams_seen": len(offence),
+        "team_matches": {team: int(team_matches.get(team, 0)) for team in offence},
+        "uncertainty_estimator_version": "basketball-oof-sigma-v1",
+        "uncertainty_sample_count": len(oof_residuals),
+        "uncertainty_training_cutoff": (
+            ordered[split]["kickoff"] if split < n and isinstance(ordered[split], dict) else None
+        ),
+        "shrinkage_policy_version": "basketball-shrinkage-v1",
+        "shrinkage_k": shrinkage_k,
+        "evaluation_protocol_version": EVALUATION_PROTOCOL_VERSION,
+        "calibration_version": None,
+        "calibration_cutoff": None,
+        "calibration_observations": 0,
     }
 
 

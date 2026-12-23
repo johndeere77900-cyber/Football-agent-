@@ -409,9 +409,10 @@ def test_basketball_final_score_semantics_are_unchanged():
                 "away_team": "Away" if index % 2 == 0 else "Home",
                 "canonical_home_id": "Home" if index % 2 == 0 else "Away",
                 "canonical_away_id": "Away" if index % 2 == 0 else "Home",
-                "home_points": 118 if index % 2 == 0 else 104,
-                "away_points": 104 if index % 2 == 0 else 118,
-            }
+                                    "home_points": 118 if index % 2 == 0 else 104,
+                    "away_points": 104 if index % 2 == 0 else 118,
+                    "season_type": "regular_season",
+                }
         )
     dataset = mt.build_dataset("basketball", rows, "2026-01-01")
     assert dataset["row_count"] == 40

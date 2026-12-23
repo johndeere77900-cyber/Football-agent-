@@ -52,6 +52,7 @@ def test_basketball_requires_its_own_terminal_statuses():
             "canonical_away_id": "lakers",
             "home_points": 110,
         "away_points": 104,
+        "season_type": "regular_season",
     }
     assert mt.build_dataset("basketball", [dict(base, status_short="AOT")], "2026-01-01")["row_count"] == 1
     assert mt.build_dataset("basketball", [dict(base, status_short="PEN")], "2026-01-01")["row_count"] == 0

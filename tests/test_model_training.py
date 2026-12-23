@@ -101,6 +101,7 @@ def _basketball_rows(games=60):
                 "canonical_away_id": away,
                 "home_points": 118 if home == "Home" else 104,
                 "away_points": 104 if home == "Home" else 118,
+                "season_type": "regular_season",
             }
         )
     return rows
