@@ -168,19 +168,40 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             for field, expected in required:
                 if params.get(field) != expected:
                     reasons.append(f"MISSING_OR_STALE_{field.upper()}")
-            # calibration evidence
+            # uncertainty OOF evidence
+            if not isinstance(params.get("uncertainty_sample_count"), int) or params.get("uncertainty_sample_count", 0) <= 0:
+                reasons.append("MISSING_UNCERTAINTY_SAMPLE_COUNT")
+            if params.get("uncertainty_training_cutoff") is None:
+                reasons.append("MISSING_UNCERTAINTY_TRAINING_CUTOFF")
+            # shrinkage evidence
+            sk = params.get("shrinkage_k")
+            if sk is None or not isinstance(sk, (int, float)) or float(sk) < 0:
+                reasons.append("MISSING_SHRINKAGE_EVIDENCE")
+            if not isinstance(params.get("team_effective_sample_sizes"), dict):
+                reasons.append("MISSING_EFFECTIVE_SAMPLE_SIZES")
+            # calibration evidence: uncalibrated (None) is allowed, but a declared
+            # calibration must carry cutoff + observations + method.
             cal_version = params.get("calibration_version")
             if cal_version is not None:
                 cal_cutoff = params.get("calibration_cutoff")
                 cal_obs = params.get("calibration_observations")
-                if cal_cutoff is None or cal_obs is None:
+                cal_method = params.get("calibration_method")
+                if cal_cutoff is None or cal_obs is None or cal_method is None:
                     reasons.append("MISSING_CALIBRATION_EVIDENCE")
-            # evaluation protocol version
-            if params.get("evaluation_protocol_version") is None:
-                # allow nested under metrics
+            # evaluation protocol version must match the implemented protocol.
+            epv = params.get("evaluation_protocol_version")
+            if epv is None:
                 m = params.get("metrics") if isinstance(params.get("metrics"), dict) else {}
-                if m.get("evaluation_protocol_version") is None:
-                    reasons.append("MISSING_EVALUATION_PROTOCOL_VERSION")
+                epv = m.get("evaluation_protocol_version")
+            if epv != EVALUATION_PROTOCOL_VERSION:
+                reasons.append("MISSING_OR_STALE_EVALUATION_PROTOCOL_VERSION")
+            # artifact-level cutoff + fingerprint must be present.
+            artifact_cutoff = artifact.get("training_cutoff")
+            artifact_fp = artifact.get("dataset_fingerprint")
+            if artifact_cutoff is None:
+                reasons.append("MISSING_TRAINING_CUTOFF")
+            if not artifact_fp:
+                reasons.append("MISSING_DATASET_FINGERPRINT")
         verified = not reasons
         return {
             "verified": verified,
@@ -892,12 +913,16 @@ def _normalise(strengths: Dict[str, float]) -> None:
 
 def _fit_basketball_core(
     rows: Sequence[Dict[str, Any]], settings: Dict[str, Any]
-) -> Tuple[Dict[str, float], Dict[str, float], float, float, List[float], Dict[str, int]]:
+) -> Tuple[Dict[str, float], Dict[str, float], float, float, List[float], Dict[str, int], Dict[str, float], Dict[str, float]]:
     """Fit ratings on ``rows`` and return in-sample residuals (training-only helper).
 
     This is the low-level rating fit. It is used both for the final artifact and
     for the inner (out-of-fold) sigma estimate. It does NOT apply shrinkage; the
     caller decides whether to shrink.
+
+    Returns offence, defence, league_avg, home_edge, residuals, team_matches,
+    team_weight_sum and team_weight_sumsq so callers can compute the weighted
+    effective sample size per team.
     """
     weights = _decay_weights(rows, float(settings["half_life_days"]))
     total_weight = sum(weights)
@@ -946,7 +971,13 @@ def _fit_basketball_core(
         margin = _basketball_margin(offence, defence, league_avg, home_edge, row["home"], row["away"])
         residuals.append(margin - (row["home_score"] - row["away_score"]))
     team_matches = {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams}
-    return offence, defence, league_avg, home_edge, residuals, team_matches
+    team_weight_sum: Dict[str, float] = {team: 0.0 for team in teams}
+    team_weight_sumsq: Dict[str, float] = {team: 0.0 for team in teams}
+    for row, weight in zip(rows, weights):
+        for team in (row["home"], row["away"]):
+            team_weight_sum[team] = team_weight_sum.get(team, 0.0) + float(weight)
+            team_weight_sumsq[team] = team_weight_sumsq.get(team, 0.0) + float(weight) * float(weight)
+    return offence, defence, league_avg, home_edge, residuals, team_matches, team_weight_sum, team_weight_sumsq
 
 
 def fit_basketball_model(
@@ -957,65 +988,71 @@ def fit_basketball_model(
     The margin standard deviation is estimated from chronologically held-out
     (out-of-fold) predictions only: no residual from a fixture the model was
     trained on enters the uncertainty estimate. Ratings are shrunk toward neutral
-    (1.0) by effective team sample size.
+    (1.0) by weighted effective team sample size. Inner (OOF) models use the
+    same eligibility, weighting and shrinkage rules as the final model.
     """
     settings = _settings(settings)
     eligible, ineligible = model_eligible_rows(rows, BASKETBALL)
     rows = eligible
     if not rows:
         raise TrainingError("cannot fit a basketball model without completed games.")
-    if len(rows) < int(settings.get("min_train_samples", 200)):
-        # Still fit, but sigma evidence may be insufficient; handled below.
-        pass
-    # Effective sample sizes (team match counts) drive shrinkage.
     ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
     # Final ratings on all rows.
-    offence, defence, league_avg, home_edge, _in_sample_residuals, team_matches = (
+    offence_raw, defence_raw, league_avg, home_edge, _in_sample_residuals, team_matches, team_weight_sum, team_weight_sumsq = (
         _fit_basketball_core(ordered, settings)
     )
     if league_avg <= 0:
         raise TrainingError("training set has no points; cannot estimate a scoring rate.")
 
-    # Out-of-fold sigma: chronologically split, fit inner model on the early part,
-    # predict the later part, collect residuals. No future data enters an earlier
-    # fold's estimate.
-    n = len(ordered)
-    split = max(1, int(n * 0.8))
-    inner_train = ordered[:split]
-    inner_test = ordered[split:]
+    shrinkage_k = float(settings.get("shrinkage_k", 10.0))
+    if shrinkage_k < 0:
+        raise TrainingError("shrinkage_k must be non-negative.")
+    # Apply shrinkage to a copy for the final model.
+    offence = {k: v for k, v in offence_raw.items()}
+    defence = {k: v for k, v in defence_raw.items()}
+    offence, defence, n_eff_by_team = _shrink_basketball_ratings(
+        offence, defence, team_weight_sum, team_weight_sumsq, shrinkage_k
+    )
+
+    # Out-of-fold sigma: expanding chronological windows. Each OOF prediction
+    # is generated from a model trained only on fixtures with a strictly earlier
+    # kickoff instant (same-instant fixtures never enter training). The same
+    # eligibility, weighting and shrinkage rules are applied to every inner model.
+    min_inner = max(10, int(settings.get("min_train_samples", 200)) // 4)
+    min_oof = min(30, max(5, len(ordered) // 4 if ordered else 5))
+    boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
     oof_residuals: List[float] = []
-    if len(inner_train) >= max(10, int(settings.get("min_train_samples", 200)) // 4) and inner_test:
+    oof_cutoffs: List[str] = []
+    for boundary in boundaries:
+        train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
+        test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
+        if len(train_rows) < min_inner or not test_rows:
+            continue
         try:
-            i_off, i_def, i_la, i_he, _ir, _tm = _fit_basketball_core(inner_train, settings)
-            for row in inner_test:
-                home, away = row["home"], row["away"]
-                if home not in i_off or away not in i_off or home not in i_def or away not in i_def:
-                    continue
-                margin = _basketball_margin(i_off, i_def, i_la, i_he, home, away)
-                oof_residuals.append(margin - (row["home_score"] - row["away_score"]))
+            i_off_raw, i_def_raw, i_la, i_he, _ir, _tm, i_tws, i_twsq = _fit_basketball_core(train_rows, settings)
         except TrainingError:
-            oof_residuals = []
-    min_oof = min(30, max(5, len(inner_test) // 2 if inner_test else 5))
+            continue
+        i_off = {k: v for k, v in i_off_raw.items()}
+        i_def = {k: v for k, v in i_def_raw.items()}
+        i_off, i_def, _ = _shrink_basketball_ratings(i_off, i_def, i_tws, i_twsq, shrinkage_k)
+        for row in test_rows:
+            home, away = row["home"], row["away"]
+            if home not in i_off or away not in i_off or home not in i_def or away not in i_def:
+                continue
+            margin = _basketball_margin(i_off, i_def, i_la, i_he, home, away)
+            oof_residuals.append(margin - (row["home_score"] - row["away_score"]))
+        if test_rows:
+            oof_cutoffs.append(boundary)
     if len(oof_residuals) < min_oof:
-        # Fail closed: insufficient out-of-fold evidence.
         raise TrainingError(
             f"insufficient out-of-fold residuals for uncertainty estimation "
             f"({len(oof_residuals)} < {min_oof})."
         )
     std = math.sqrt(sum(r * r for r in oof_residuals) / len(oof_residuals))
-
-    # Shrinkage toward neutral (1.0) by effective team sample size.
-    shrinkage_k = float(settings.get("shrinkage_k", 10.0))
-    if shrinkage_k < 0:
-        raise TrainingError("shrinkage_k must be non-negative.")
-    for team in list(offence.keys()):
-        n_eff = float(team_matches.get(team, 0))
-        factor = n_eff / (n_eff + shrinkage_k) if (n_eff + shrinkage_k) > 0 else 0.0
-        # Shrink in log space.
-        offence[team] = math.exp(math.log(max(offence[team], 1e-12)) * factor)
-        defence[team] = math.exp(math.log(max(defence[team], 1e-12)) * factor)
-    _normalise(offence)
-    _normalise(defence)
+    uncertainty_cutoff = oof_cutoffs[0] if oof_cutoffs else None
+    if oof_cutoffs:
+        # The earliest held-out boundary is the first OOF training cutoff.
+        uncertainty_cutoff = oof_cutoffs[0]
 
     return {
         "kind": "basketball_offence_defence",
@@ -1036,18 +1073,85 @@ def fit_basketball_model(
         "half_life_days": float(settings["half_life_days"]),
         "teams_seen": len(offence),
         "team_matches": {team: int(team_matches.get(team, 0)) for team in offence},
+        "team_effective_sample_sizes": {team: round(float(n_eff_by_team.get(team, 0.0)), 6) for team in offence},
         "uncertainty_estimator_version": "basketball-oof-sigma-v1",
+        "uncertainty_method": "chronological-expanding-oof",
         "uncertainty_sample_count": len(oof_residuals),
-        "uncertainty_training_cutoff": (
-            ordered[split]["kickoff"] if split < n and isinstance(ordered[split], dict) else None
-        ),
+        "uncertainty_training_cutoff": uncertainty_cutoff,
+        "oof_fold_count": len(oof_cutoffs),
         "shrinkage_policy_version": "basketball-shrinkage-v1",
         "shrinkage_k": shrinkage_k,
         "evaluation_protocol_version": EVALUATION_PROTOCOL_VERSION,
         "calibration_version": None,
+        "calibration_method": None,
         "calibration_cutoff": None,
         "calibration_observations": 0,
     }
+
+
+def _effective_sample_size(weight_sum: float, weight_sumsq: float) -> float:
+    """Weighted effective sample size: (sum w)^2 / sum(w^2)."""
+    if weight_sumsq <= 0:
+        return 0.0
+    return (float(weight_sum) ** 2) / float(weight_sumsq)
+
+
+def _shrink_basketball_ratings(
+    offence: Dict[str, float],
+    defence: Dict[str, float],
+    team_weight_sum: Dict[str, float],
+    team_weight_sumsq: Dict[str, float],
+    shrinkage_k: float,
+) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
+    """Shrink ratings toward neutral (1.0) in log space by effective sample size."""
+    n_eff_by_team: Dict[str, float] = {}
+    for team in list(offence.keys()):
+        ws = float(team_weight_sum.get(team, 0.0))
+        wq = float(team_weight_sumsq.get(team, 0.0))
+        n_eff = _effective_sample_size(ws, wq)
+        n_eff_by_team[team] = n_eff
+        factor = n_eff / (n_eff + shrinkage_k) if (n_eff + shrinkage_k) > 0 else 0.0
+        offence[team] = math.exp(math.log(max(offence[team], 1e-12)) * factor)
+        defence[team] = math.exp(math.log(max(defence[team], 1e-12)) * factor)
+    _normalise(offence)
+    _normalise(defence)
+    return offence, defence, n_eff_by_team
+
+
+def _basketball_baseline_oof_sigma(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> float:
+    """Training-only OOF sigma for the equal-strength basketball baseline.
+
+    Uses the same chronological expanding-window principle as the candidate,
+    but with all team strengths fixed at 1.0 (so the predicted margin is just
+    the training home edge). Returns an in-sample fallback only when OOF
+    evidence is insufficient.
+    """
+    if not rows:
+        return 12.0
+    settings = _settings(settings)
+    ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
+    min_inner = max(5, int(settings.get("min_train_samples", 200)) // 8)
+    boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
+    residuals: List[float] = []
+    for boundary in boundaries:
+        train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
+        test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
+        if len(train_rows) < min_inner or not test_rows:
+            continue
+        margins = [r["home_score"] - r["away_score"] for r in train_rows]
+        home_edge = sum(margins) / len(margins) if margins else 0.0
+        for r in test_rows:
+            residuals.append(home_edge - (r["home_score"] - r["away_score"]))
+    min_oof = min(30, max(5, len(ordered) // 4 if ordered else 5))
+    if len(residuals) >= min_oof:
+        return round(max(math.sqrt(sum(r * r for r in residuals) / len(residuals)), 1.0), 6)
+    # In-sample fallback (still training-only, not a fixed constant).
+    margins_all = [r["home_score"] - r["away_score"] for r in ordered]
+    mean_m = sum(margins_all) / len(margins_all) if margins_all else 0.0
+    var = sum((m - mean_m) ** 2 for m in margins_all) / len(margins_all) if margins_all else 0.0
+    return round(max(math.sqrt(var), 1.0), 6)
 
 
 def _basketball_margin(offence, defence, league_avg, home_edge, home, away) -> float:

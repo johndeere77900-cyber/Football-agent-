@@ -186,19 +186,9 @@ def baseline_params(sport: str, train_rows: Sequence[Dict[str, Any]]) -> Dict[st
                 sum(r["home_score"] + r["away_score"] for r in train_rows) / (2 * len(train_rows))
             ),
             home_edge=sum(r["home_score"] - r["away_score"] for r in train_rows) / len(train_rows),
-            margin_std_dev=(
-                (
-                    sum(
-                        (
-                            (r["home_score"] - r["away_score"])
-                            - (sum(rr["home_score"] - rr["away_score"] for rr in train_rows) / len(train_rows))
-                        ) ** 2
-                        for r in train_rows
-                    ) / len(train_rows)
-                ) ** 0.5
-                if train_rows
-                else 12.0
-            ),
+            margin_std_dev=mt._basketball_baseline_oof_sigma(train_rows, None),
+            uncertainty_estimator_version="basketball-baseline-equal-strength-oof",
+            uncertainty_method="chronological-expanding-oof-equal-strength",
         )
     return params
 

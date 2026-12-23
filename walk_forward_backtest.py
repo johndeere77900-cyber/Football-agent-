@@ -174,30 +174,59 @@ def walk_forward(
     if len(rows) < min_train:
         return {**base, "status": "INSUFFICIENT_DATA", "reason": "dataset below minimum train size"}
 
-    eval_rows = int(len(rows) * max(0.0, min(1.0, eval_fraction)))
-    start = len(rows) - eval_rows
-    block = max(1, eval_rows // max(1, folds))
+    # Group rows into kickoff instants so all fixtures sharing a kickoff stay
+    # in the same evaluation block (calendar-based expanding windows).
+    instants: List[str] = []
+    instant_to_rows: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        k = r["kickoff"]
+        instant_to_rows.setdefault(k, []).append(r)
+        if k not in instants:
+            instants.append(k)
+    instants = sorted(instant_to_rows.keys())
+
+    # Evaluation period = last eval_fraction of the distinct instants.
+    eval_instant_count = int(len(instants) * max(0.0, min(1.0, eval_fraction)))
+    eval_instant_count = max(1, eval_instant_count) if instants else 0
+    eval_start_idx = max(0, len(instants) - eval_instant_count)
+    eval_instants = instants[eval_start_idx:]
+
+    # Split evaluation instants into `folds` contiguous calendar blocks.
+    fold_instant_groups: List[List[str]] = [[] for _ in range(folds)]
+    if eval_instants:
+        per_fold = max(1, len(eval_instants) // folds)
+        remainder = len(eval_instants) % folds
+        cursor = 0
+        for i in range(folds):
+            take = per_fold + (1 if i < remainder else 0)
+            group = eval_instants[cursor:cursor + take]
+            cursor += take
+            fold_instant_groups[i] = group
+
     fit = mt.fit_football_model if sport == "football" else mt.fit_basketball_model
 
     fold_reports: List[Dict[str, Any]] = []
     candidate_reports: List[Dict[str, Any]] = []
     baseline_reports: List[Dict[str, Any]] = []
     for index in range(folds):
-        test_start = start + index * block
-        test_end = len(rows) if index == folds - 1 else min(len(rows), test_start + block)
-        if test_start >= len(rows) or test_end <= test_start:
+        group = fold_instant_groups[index]
+        if not group:
+            fold_reports.append(
+                {
+                    "fold": index + 1,
+                    "status": "INSUFFICIENT_DATA",
+                    "reason": "no_evaluation_instants",
+                    "train_samples": 0,
+                    "test_samples": 0,
+                }
+            )
             continue
-        test_rows = rows[test_start:test_end]
-        # Training is bounded by the block's first kickoff, not by an index.
-        # Fixtures that share a kickoff instant are predicted together, so a row
-        # starting at the same clock time as the block must not train the model
-        # that predicts it: its result is only known after that kickoff.
-        boundary = test_rows[0]["kickoff"]
+        boundary = group[0]
+        test_rows = [r for inst in group for r in instant_to_rows.get(inst, [])]
         train_rows = [r for r in rows if r["kickoff"] < boundary]
-        # The invariant this whole module exists to enforce.
         leak_free = bool(train_rows) and all(
             r["kickoff"] < boundary for r in train_rows
-        )
+        ) and all(r["kickoff"] >= boundary for r in test_rows)
         if not leak_free:
             raise RuntimeError("walk-forward split leaked future rows into training")
         if len(train_rows) < min_train:
@@ -205,13 +234,31 @@ def walk_forward(
                 {
                     "fold": index + 1,
                     "status": "INSUFFICIENT_DATA",
+                    "reason": "insufficient_training_samples",
                     "train_samples": len(train_rows),
                     "test_samples": len(test_rows),
-                    "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]],
+                    "train_boundary_utc": boundary,
+                    "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
+                    "leak_free": leak_free,
                 }
             )
             continue
-        params = fit(train_rows, settings)
+        try:
+            params = fit(train_rows, settings)
+        except Exception as exc:
+            fold_reports.append(
+                {
+                    "fold": index + 1,
+                    "status": "FAILED",
+                    "reason": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    "train_samples": len(train_rows),
+                    "test_samples": len(test_rows),
+                    "train_boundary_utc": boundary,
+                    "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
+                    "leak_free": leak_free,
+                }
+            )
+            continue
         baseline = vr.baseline_params(sport, train_rows)
         candidate = mt.primary_pick_report(params, sport, test_rows, target=0.70, min_samples=100)
         baseline_report = mt.primary_pick_report(
@@ -225,16 +272,17 @@ def walk_forward(
                 "status": candidate.get("status"),
                 "train_samples": len(train_rows),
                 "test_samples": len(test_rows),
-                "train_window": [train_rows[0]["kickoff"], train_rows[-1]["kickoff"]],
-                "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]],
+                "train_window": [train_rows[0]["kickoff"], train_rows[-1]["kickoff"]] if train_rows else None,
+                "test_window": [test_rows[0]["kickoff"], test_rows[-1]["kickoff"]] if test_rows else None,
+                "train_boundary_utc": boundary,
                 "leak_free": leak_free,
                 "candidate": {
                     key: (candidate.get("overall") or candidate).get(key)
-                    for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier")
+                    for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")
                 },
                 "baseline": {
                     key: (baseline_report.get("overall") or baseline_report).get(key)
-                    for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier")
+                    for key in ("samples", "accuracy", "accuracy_ci95", "log_loss", "brier", "skipped_unseen_teams")
                 },
             }
         )

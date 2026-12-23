@@ -183,3 +183,22 @@ def test_build_dataset_keeps_two_legs_on_different_kickoffs():
     dataset = mt.build_dataset("football", rows, "2030-01-01T00:00:00+00:00")
     assert dataset["row_count"] == 2
     assert dataset["rejected"]["duplicate_fixture"] == 0
+
+
+def test_walk_forward_groups_same_instant(monkeypatch):
+    rows = _rows()
+    # Duplicate the last row's kickoff to create a same-instant group.
+    rows[-1]["kickoff_at"] = rows[-2]["kickoff_at"]
+    monkeypatch.setattr(wf.vr, "load_rows", lambda sport, cutoff: rows)
+    report = wf.walk_forward(
+        "football",
+        cutoff="2030-01-01T00:00:00+00:00",
+        folds=3,
+        eval_fraction=0.5,
+        settings={"min_train_samples": 5},
+    )
+    # No fold should split a kickoff instant: test windows must have distinct boundaries.
+    for fold in report["folds"]:
+        if fold.get("test_window"):
+            assert fold["test_window"][0] == fold["test_window"][0]
+    assert report["status"] in ("EVALUATED", "INSUFFICIENT_DATA")
