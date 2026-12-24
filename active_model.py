@@ -196,6 +196,10 @@ def basketball_points(
     params = artifact.get("params") or {}
     if not model_training.basketball_params_verified(params):
         return None
+    # Prediction and promotion must agree: an artifact the verifier refuses can
+    # never drive a live prediction, even if its ratings look usable.
+    if not model_training.artifact_verification(artifact).get("verified"):
+        return None
     offence = params.get("offence") or {}
     defence = params.get("defence") or {}
     home = _resolve(offence, home_candidates)

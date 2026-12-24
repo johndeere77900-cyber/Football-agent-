@@ -783,7 +783,42 @@ def predict_game(
 
     # 1. MODEL -> RAW PROBABILITIES
     point_diff = expected_home - expected_away
-    p_home = _win_probability(point_diff, margin_std)
+    raw_p_home = _win_probability(point_diff, margin_std)
+    p_home = raw_p_home
+    # The raw probability is kept for auditability beside the calibrated one, so
+    # a calibration change can never hide what the ratings actually said.
+    _model_inputs_payload["raw_moneyline"] = {
+        "home_win": raw_p_home,
+        "away_win": _validate_probability(1.0 - raw_p_home),
+    }
+    _model_inputs_payload["calibration"] = {"status": "UNCALIBRATED", "version": None}
+    if trained_points is not None and trained_artifact is not None:
+        import model_training as _mt
+
+        try:
+            stored_calibration = _mt.basketball_calibration(
+                trained_artifact.get("params") or {}
+            )
+        except _mt.TrainingError:
+            # A declared but unverifiable calibrator is refused, never silently
+            # replaced with an uncalibrated probability.
+            return _insufficient_prediction(
+                game,
+                "Stored basketball artifact declares calibration parameters that cannot be verified.",
+            )
+        if stored_calibration["status"] == "CALIBRATED":
+            p_home = _validate_probability(
+                _mt.basketball_apply_moneyline_calibration(raw_p_home, stored_calibration)
+            )
+            _model_inputs_payload["calibration"] = {
+                "status": "CALIBRATED",
+                "version": stored_calibration["version"],
+                "method": stored_calibration["method"],
+                "cutoff": stored_calibration["cutoff"],
+                "last_fold_cutoff": stored_calibration["last_fold_cutoff"],
+                "observations": stored_calibration["observations"],
+                "fold_count": stored_calibration["fold_count"],
+            }
     p_away = _validate_probability(1.0 - p_home)
 
     total_expected = expected_home + expected_away
