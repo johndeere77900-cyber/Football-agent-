@@ -977,6 +977,7 @@ def test_training_cutoff_rule_matches_build_dataset_inclusion():
                     "canonical_away_id": "202",
                     "home_points": 110,
                 "away_points": 100,
+                "season_type": "regular_season",
             }
         )
     basketball_dataset = mt.build_dataset("basketball", basketball_rows, cutoff)

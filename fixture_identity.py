@@ -539,6 +539,141 @@ def basketball_cross_source_duplicates(
     return result
 
 
+BASKETBALL_PHASE_POLICY_VERSION = "basketball-phase-policy-v1"
+BASKETBALL_PRIMARY_PHASES = frozenset({"regular_season", "postseason"})
+BASKETBALL_PLAY_IN_PHASE = "play_in"
+BASKETBALL_EXCLUDED_PHASES = frozenset({"preseason", "all_star"})
+
+_BASKETBALL_PHASE_LABELS = {
+    "regular_season": "regular_season",
+    "regular": "regular_season",
+    "regularseason": "regular_season",
+    "preseason": "preseason",
+    "pre_season": "preseason",
+    "playoffs": "postseason",
+    "postseason": "postseason",
+    "post_season": "postseason",
+    "play_in": "play_in",
+    "playin": "play_in",
+    "all_star": "all_star",
+    "allstar": "all_star",
+}
+
+_ESPN_SEASON_TYPE_ID_TO_PHASE = {
+    1: "preseason",
+    2: "regular_season",
+    3: "postseason",
+    4: "all_star",
+    5: "play_in",
+}
+
+
+def _decode_raw_payload(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8", "replace")
+        except Exception:
+            return None
+    if isinstance(value, str):
+        try:
+            import json
+
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return decoded if isinstance(decoded, dict) else None
+    return None
+
+
+def _normalize_phase_value(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return _ESPN_SEASON_TYPE_ID_TO_PHASE.get(value)
+    if not isinstance(value, str):
+        try:
+            iv = int(value)
+        except (TypeError, ValueError):
+            iv = None
+        if iv is not None:
+            return _ESPN_SEASON_TYPE_ID_TO_PHASE.get(iv)
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    normalized = text.lower().replace("-", "_").replace(" ", "_")
+    mapped = _BASKETBALL_PHASE_LABELS.get(normalized)
+    if mapped:
+        return mapped
+    if " - " in text:
+        suffix = text.rsplit(" - ", 1)[-1].strip().lower().replace("-", "_").replace(" ", "_")
+        mapped = _BASKETBALL_PHASE_LABELS.get(suffix)
+        if mapped:
+            return mapped
+    if normalized in ("regular_season", "regular", "preseason", "postseason", "play_in", "all_star"):
+        return normalized
+    return None
+
+
+def basketball_phase_of(record, raw_payload=None):
+    """Return the provider-native basketball phase of a record, or None.
+
+    Fail closed: a missing or unrecognised phase is None, never a regular-season
+    assumption. Phase is never inferred from date, team name or season.
+    """
+    if not isinstance(record, dict):
+        record = {}
+    candidates = []
+    prov = record.get("provider_provenance")
+    if isinstance(prov, dict):
+        for key in ("season_type", "stage", "game_type", "season_stage"):
+            candidates.append(prov.get(key))
+        if prov.get("season_type_id") is not None:
+            candidates.append(prov.get("season_type_id"))
+    for key in ("season_type", "stage", "game_type", "season_stage"):
+        candidates.append(record.get(key))
+    if raw_payload is None:
+        raw_payload = _decode_raw_payload(record.get("raw_json"))
+    if isinstance(raw_payload, dict):
+        prov2 = raw_payload.get("provider_provenance")
+        if isinstance(prov2, dict):
+            for key in ("season_type", "stage", "game_type", "season_stage"):
+                candidates.append(prov2.get(key))
+            if prov2.get("season_type_id") is not None:
+                candidates.append(prov2.get("season_type_id"))
+        for key in ("season_type", "stage", "game_type", "season_stage", "season_type_id"):
+            candidates.append(raw_payload.get(key))
+    for raw in candidates:
+        phase = _normalize_phase_value(raw)
+        if phase is not None:
+            return phase
+    return None
+
+
+def basketball_phase_eligible_for_primary(phase):
+    """Whether a phase is in the primary model allow-list."""
+    return phase in BASKETBALL_PRIMARY_PHASES
+
+
+def basketball_phase_reason(phase):
+    """Reason code for a phase's exclusion from the primary model, or None."""
+    if phase is None:
+        return "phase_missing"
+    if phase in BASKETBALL_PRIMARY_PHASES:
+        return None
+    if phase == BASKETBALL_PLAY_IN_PHASE:
+        return "phase_play_in_excluded_pending_evaluation"
+    if phase in BASKETBALL_EXCLUDED_PHASES:
+        return f"phase_{phase}_excluded"
+    return "phase_unknown_excluded"
+
+
+
+
 __all__ = [
     "LOGICAL_IDENTITY_POLICY_VERSION",
     "MODEL_ELIGIBILITY_POLICY_VERSION",
@@ -550,4 +685,11 @@ __all__ = [
     "deduplicate_logical_fixtures",
     "football_canonical_gap_report",
     "basketball_cross_source_duplicates",
+    "BASKETBALL_PHASE_POLICY_VERSION",
+    "BASKETBALL_PRIMARY_PHASES",
+    "BASKETBALL_PLAY_IN_PHASE",
+    "BASKETBALL_EXCLUDED_PHASES",
+    "basketball_phase_of",
+    "basketball_phase_eligible_for_primary",
+    "basketball_phase_reason",
 ]

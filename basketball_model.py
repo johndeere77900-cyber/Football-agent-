@@ -738,6 +738,37 @@ def predict_game(
             trained_artifact = active_model.load_active("basketball")
         except Exception:
             trained_artifact = None
+    # A supplied or registered basketball artifact that declares a calibration
+    # must prove it before any fallback decision. A rejected calibrated artifact
+    # is refused, never silently replaced with built-in probabilities.
+    stored_calibration = None
+    if trained_artifact is not None:
+        _artifact_params = trained_artifact.get("params")
+        # Detect declared calibration independent of artifact kind so a missing,
+        # malformed or incorrect kind cannot bypass the preflight.
+        if isinstance(_artifact_params, dict):
+            import model_training as _mt
+
+            if _mt.basketball_calibration_declared(_artifact_params):
+                try:
+                    stored_calibration = _mt.basketball_calibration_evidence(
+                        trained_artifact
+                    )
+                except _mt.TrainingError as exc:
+                    return _insufficient_prediction(
+                        game,
+                        "Stored basketball artifact declares a calibration that cannot be "
+                        f"verified ({exc}).",
+                    )
+                if stored_calibration["status"] == "CALIBRATED" and not _mt.artifact_verification(
+                    trained_artifact
+                ).get("verified"):
+                    return _insufficient_prediction(
+                        game,
+                        "Stored basketball artifact declares a calibration but the artifact "
+                        "itself cannot be verified.",
+                    )
+
     if trained_artifact is not None:
         try:
             import active_model
@@ -783,7 +814,31 @@ def predict_game(
 
     # 1. MODEL -> RAW PROBABILITIES
     point_diff = expected_home - expected_away
-    p_home = _win_probability(point_diff, margin_std)
+    raw_p_home = _win_probability(point_diff, margin_std)
+    p_home = raw_p_home
+    # The raw probability is kept for auditability beside the calibrated one, so
+    # a calibration change can never hide what the ratings actually said.
+    _model_inputs_payload["raw_moneyline"] = {
+        "home_win": raw_p_home,
+        "away_win": _validate_probability(1.0 - raw_p_home),
+    }
+    _model_inputs_payload["calibration"] = {"status": "UNCALIBRATED", "version": None}
+    if trained_points is not None and stored_calibration is not None:
+        import model_training as _mt
+
+        if stored_calibration["status"] == "CALIBRATED":
+            p_home = _validate_probability(
+                _mt.basketball_apply_moneyline_calibration(raw_p_home, stored_calibration)
+            )
+            _model_inputs_payload["calibration"] = {
+                "status": "CALIBRATED",
+                "version": stored_calibration["version"],
+                "method": stored_calibration["method"],
+                "cutoff": stored_calibration["cutoff"],
+                "last_fold_cutoff": stored_calibration["last_fold_cutoff"],
+                "observations": stored_calibration["observations"],
+                "fold_count": stored_calibration["fold_count"],
+            }
     p_away = _validate_probability(1.0 - p_home)
 
     total_expected = expected_home + expected_away

@@ -203,16 +203,11 @@ def _basketball_raw_row(
                 "away": {"total": away_points},
             },
             "source": source,
-            **(
-                {
-                    "provider_provenance": {
-                        "provider": source,
-                        "provider_team_ids": {"home": home[0], "away": away[0]},
-                    }
-                }
-                if source == "espn_nba"
-                else {}
-            ),
+            "provider_provenance": {
+                "provider": source,
+                "provider_team_ids": {"home": home[0], "away": away[0]},
+                "season_type": "regular_season",
+            },
         },
         "fetched_at": fetched_at,
     }

@@ -31,6 +31,7 @@ import json
 import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import calibration
 import config
 import fixture_identity
 import team_identity
@@ -64,7 +65,20 @@ SUPPORTED_SPORTS = (FOOTBALL, BASKETBALL)
 
 # Bumped whenever a rule changes what a version's parameters mean, so a retrain
 # with new rules never collides with (and silently reuses) an older artefact.
-TRAINING_RULES_VERSION = "r2"
+TRAINING_RULES_VERSION = "r4"
+EVALUATION_PROTOCOL_VERSION = "calendar-expanding-window-v2"
+
+# Evidence identities. Each names one estimator/policy so a stored artifact can
+# prove what produced its numbers, and the verifier can reject a stale claim.
+BASKETBALL_UNCERTAINTY_ESTIMATOR_VERSION = "basketball-oof-sigma-v1"
+BASKETBALL_SHRINKAGE_POLICY_VERSION = "basketball-shrinkage-v1"
+BASKETBALL_CALIBRATION_VERSION = "basketball-platt-oof-v1"
+BASKETBALL_CALIBRATION_METHOD = "platt"
+BASKETBALL_CALIBRATION_SOURCE_POLICY_VERSION = "basketball-oof-sigma-v1"
+BASKETBALL_CALIBRATION_MIN_OBSERVATIONS = 20
+# Rounding tolerance for re-derived weighted evidence. Persisted values are
+# rounded to 6 decimals, so an exact float compare would reject honest rows.
+BASKETBALL_EVIDENCE_TOLERANCE = 1e-6
 
 FOOTBALL_ARTIFACT_KIND = "football_poisson_strengths"
 BASKETBALL_ARTIFACT_KIND = "basketball_offence_defence"
@@ -116,6 +130,336 @@ def basketball_params_verified(params: Any) -> bool:
     )
 
 
+def _utc_instant_or_none(value: Any) -> Optional[_dt.datetime]:
+    """Parse a UTC-normalizable instant, or return None.
+
+    A date-only value is a calendar date and is read as UTC midnight, which is
+    how basketball history stores its kickoff. A datetime with a time component
+    but no offset is ambiguous and is refused rather than guessed.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        if parsed.time() != _dt.time(0, 0) or "T" in text:
+            return None
+        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+    return parsed.astimezone(_dt.timezone.utc)
+
+
+def _evidence_close(left: Any, right: Any) -> bool:
+    """Whether two persisted numeric evidence values agree within tolerance."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
+    if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
+        return False
+    left_value, right_value = float(left), float(right)
+    if not math.isfinite(left_value) or not math.isfinite(right_value):
+        return False
+    return abs(left_value - right_value) <= BASKETBALL_EVIDENCE_TOLERANCE * max(
+        1.0, abs(left_value), abs(right_value)
+    )
+
+
+_MISSING = object()
+
+
+_CALIBRATION_COUNTER_FIELDS = frozenset(
+    {"calibration_observations", "calibration_fold_count"}
+)
+
+
+def _basketball_calibration_field_present(*args: Any, field: Any = None, **kwargs: Any) -> bool:
+    """Field-aware, type-aware presence check for one calibration field.
+
+    Boolean ``False`` is never treated as numeric zero. Numeric zero counts as
+    absent only for the two legitimate counter fields
+    (``calibration_observations`` and ``calibration_fold_count``); in every
+    other field it is a malformed declared value. ``None``, empty string and
+    empty dict remain absent everywhere.
+    """
+    # Resolve (field, value) from flexible calling conventions.
+    resolved_field = field
+    if resolved_field is None:
+        resolved_field = kwargs.get("field_name") or kwargs.get("name")
+    value = kwargs.get("value", _MISSING)
+    positional = list(args)
+    if positional and isinstance(positional[0], str) and resolved_field is None:
+        resolved_field = positional[0]
+        positional = positional[1:]
+    if value is _MISSING:
+        if positional:
+            value = positional[0]
+            positional = positional[1:]
+        else:
+            value = None
+    if positional and resolved_field is None and isinstance(positional[0], str):
+        resolved_field = positional[0]
+
+    if isinstance(value, bool):
+        return True
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value != ""
+    if isinstance(value, dict):
+        return value != {}
+    if isinstance(value, (int, float)):
+        if resolved_field in _CALIBRATION_COUNTER_FIELDS:
+            return value != 0
+        return True
+    return True
+
+
+# Public aliases for the shared field-aware calibration-field rule.
+basketball_calibration_field_present = _basketball_calibration_field_present
+calibration_field_present = _basketball_calibration_field_present
+
+
+def _basketball_calibration_field_empty(*args: Any, **kwargs: Any) -> bool:
+    return not _basketball_calibration_field_present(*args, **kwargs)
+
+
+basketball_calibration_field_empty = _basketball_calibration_field_empty
+calibration_field_empty = _basketball_calibration_field_empty
+
+
+def basketball_calibration(params: Any) -> Dict[str, Any]:
+    """Resolve the basketball moneyline calibrator declared by stored params.
+
+    Returns a status record. ``UNCALIBRATED`` is a supported, honest state when
+    no calibration evidence is declared at all. A *declared* calibration is
+    either fully verifiable or refused by raising ``TrainingError`` with a
+    reason code; it is never silently dropped. Programming errors are not caught
+    here, so a defect can never masquerade as an uncalibrated artifact.
+    """
+    if not isinstance(params, dict) or params.get("kind") != BASKETBALL_ARTIFACT_KIND:
+        raise TrainingError("UNSUPPORTED_ARTIFACT_KIND")
+    fields = (
+        "calibration_version",
+        "calibration_method",
+        "calibration_parameters",
+        "calibration_observations",
+        "calibration_fold_count",
+        "calibration_source_policy_version",
+        "calibration_cutoff",
+        "calibration_last_fold_cutoff",
+        "calibration_protocol_version",
+        "calibration_dataset_fingerprint",
+    )
+    declared = any(
+        _basketball_calibration_field_present(field, params.get(field)) for field in fields
+    )
+    if not declared:
+        return {
+            "status": "UNCALIBRATED",
+            "version": None,
+            "method": None,
+            "parameters": None,
+            "observations": 0,
+            "fold_count": 0,
+            "cutoff": None,
+            "last_fold_cutoff": None,
+            "source_policy_version": None,
+        }
+    if params.get("calibration_version") != BASKETBALL_CALIBRATION_VERSION:
+        raise TrainingError("MISSING_OR_STALE_CALIBRATION_VERSION")
+    if params.get("calibration_method") != BASKETBALL_CALIBRATION_METHOD:
+        raise TrainingError("MISSING_CALIBRATION_EVIDENCE")
+    parameters = params.get("calibration_parameters")
+    if not isinstance(parameters, dict):
+        raise TrainingError("MISSING_CALIBRATION_PARAMETERS")
+    a = parameters.get("a")
+    b = parameters.get("b")
+    if any(
+        isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+        for v in (a, b)
+    ):
+        raise TrainingError("INVALID_CALIBRATION_PARAMETERS")
+    observations = params.get("calibration_observations")
+    if (
+        isinstance(observations, bool)
+        or not isinstance(observations, int)
+        or observations < BASKETBALL_CALIBRATION_MIN_OBSERVATIONS
+    ):
+        raise TrainingError("INSUFFICIENT_CALIBRATION_EVIDENCE")
+    fold_count = params.get("calibration_fold_count")
+    if isinstance(fold_count, bool) or not isinstance(fold_count, int) or fold_count < 1:
+        raise TrainingError("INVALID_CALIBRATION_FOLD_COUNT")
+    if params.get("calibration_source_policy_version") != BASKETBALL_CALIBRATION_SOURCE_POLICY_VERSION:
+        raise TrainingError("MISSING_OR_STALE_CALIBRATION_SOURCE_POLICY")
+    # A calibrated artifact must declare the exact protocol that produced its
+    # evidence. A missing, malformed or unsupported value is a refusal, not a
+    # skipped check: otherwise an artifact could drop the field to pass.
+    protocol = params.get("calibration_protocol_version")
+    if not isinstance(protocol, str) or protocol != EVALUATION_PROTOCOL_VERSION:
+        raise TrainingError("MISSING_OR_STALE_CALIBRATION_PROTOCOL_VERSION")
+    cutoff = _utc_instant_or_none(params.get("calibration_cutoff"))
+    if cutoff is None:
+        raise TrainingError("INVALID_CALIBRATION_CUTOFF")
+    last_cutoff = _utc_instant_or_none(params.get("calibration_last_fold_cutoff"))
+    if last_cutoff is None:
+        raise TrainingError("INVALID_CALIBRATION_CUTOFF")
+    if last_cutoff < cutoff:
+        raise TrainingError("INVALID_CALIBRATION_CUTOFF")
+    return {
+        "status": "CALIBRATED",
+        "version": BASKETBALL_CALIBRATION_VERSION,
+        "method": BASKETBALL_CALIBRATION_METHOD,
+        "parameters": {"a": float(a), "b": float(b)},
+        "observations": observations,
+        "fold_count": fold_count,
+        "cutoff": cutoff.isoformat(),
+        "last_fold_cutoff": last_cutoff.isoformat(),
+        "source_policy_version": BASKETBALL_CALIBRATION_SOURCE_POLICY_VERSION,
+    }
+
+
+def basketball_calibration_declared(params: Any) -> bool:
+    """Whether ``params`` declare any basketball calibration evidence.
+
+    Detection is deliberately independent of ``kind``: a missing, malformed or
+    unsupported artifact kind must not hide a declared calibration. The same
+    field set and emptiness rule as ``basketball_calibration`` is used, so the
+    two stay consistent.
+    """
+    if not isinstance(params, dict):
+        return False
+    fields = (
+        "calibration_version",
+        "calibration_method",
+        "calibration_parameters",
+        "calibration_observations",
+        "calibration_fold_count",
+        "calibration_source_policy_version",
+        "calibration_cutoff",
+        "calibration_last_fold_cutoff",
+        "calibration_protocol_version",
+        "calibration_dataset_fingerprint",
+    )
+    return any(
+        _basketball_calibration_field_present(field, params.get(field)) for field in fields
+    )
+
+
+def basketball_apply_moneyline_calibration(raw_home_win: float, calibration: Dict[str, Any]) -> float:
+    """Apply a resolved Platt calibrator to a raw home-win probability."""
+    probability = max(1e-6, min(1.0 - 1e-6, float(raw_home_win)))
+    logit = math.log(probability / (1.0 - probability))
+    parameters = calibration["parameters"]
+    scaled = float(parameters["a"]) * logit + float(parameters["b"])
+    calibrated = 1.0 / (1.0 + math.exp(-max(-700.0, min(700.0, scaled))))
+    return max(0.0, min(1.0, calibrated))
+
+
+def _basketball_shrinkage_reasons(params: Dict[str, Any]) -> List[str]:
+    """Re-derive weighted ESS and shrinkage factors from persisted evidence."""
+    reasons: List[str] = []
+    k = params.get("shrinkage_k")
+    if (
+        isinstance(k, bool)
+        or not isinstance(k, (int, float))
+        or not math.isfinite(float(k))
+        or float(k) < 0
+    ):
+        return ["MISSING_SHRINKAGE_EVIDENCE"]
+    k = float(k)
+    offence = params.get("offence")
+    if not isinstance(offence, dict) or not offence:
+        return ["MISSING_OFFENCE_RATINGS"]
+    teams = set(offence.keys())
+    blocks = {
+        "EFFECTIVE_SAMPLE_SIZES": params.get("team_effective_sample_sizes"),
+        "TRAINING_WEIGHT_SUMS": params.get("team_training_weight_sums"),
+        "TRAINING_WEIGHT_SUMSQ": params.get("team_training_weight_sumsq"),
+        "SHRINKAGE_FACTORS": params.get("team_shrinkage_factors"),
+    }
+    for name, block in blocks.items():
+        if not isinstance(block, dict):
+            reasons.append(f"MISSING_TEAM_{name}")
+    if reasons:
+        return reasons
+    for name, block in blocks.items():
+        if set(block.keys()) != teams:
+            reasons.append(f"MISSING_OR_EXTRA_TEAM_{name}")
+    if reasons:
+        return reasons
+    ess = blocks["EFFECTIVE_SAMPLE_SIZES"]
+    weight_sums = blocks["TRAINING_WEIGHT_SUMS"]
+    weight_sumsq = blocks["TRAINING_WEIGHT_SUMSQ"]
+    factors = blocks["SHRINKAGE_FACTORS"]
+    for team in sorted(teams):
+        values = (ess[team], weight_sums[team], weight_sumsq[team], factors[team])
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+            for v in values
+        ):
+            reasons.append("INVALID_TEAM_WEIGHT_EVIDENCE")
+            break
+        if float(weight_sums[team]) < 0 or float(weight_sumsq[team]) <= 0 or float(ess[team]) < 0:
+            reasons.append("INVALID_TEAM_WEIGHT_EVIDENCE")
+            break
+        if not 0.0 <= float(factors[team]) <= 1.0:
+            reasons.append("INVALID_SHRINKAGE_FACTOR")
+            break
+    if reasons:
+        return reasons
+    for team in sorted(teams):
+        expected = _effective_sample_size(weight_sums[team], weight_sumsq[team])
+        if not _evidence_close(expected, ess[team]):
+            reasons.append("INCONSISTENT_EFFECTIVE_SAMPLE_SIZE")
+            break
+    if reasons:
+        return reasons
+    for team in sorted(teams):
+        n_eff = float(ess[team])
+        expected = n_eff / (n_eff + k) if (n_eff + k) > 0 else 0.0
+        if not _evidence_close(expected, factors[team]):
+            reasons.append("INCONSISTENT_SHRINKAGE_FACTOR")
+            break
+    return reasons
+
+
+def _basketball_calibration_reasons(params: Dict[str, Any], artifact: Dict[str, Any]) -> List[str]:
+    """Fail-closed calibration provenance checks for one stored artifact."""
+    try:
+        calibration = basketball_calibration(params)
+    except TrainingError as exc:
+        return [str(exc)]
+    if calibration["status"] != "CALIBRATED":
+        return []
+    declared_fingerprint = params.get("calibration_dataset_fingerprint")
+    if not isinstance(declared_fingerprint, str) or not declared_fingerprint:
+        return ["MISSING_CALIBRATION_DATASET_FINGERPRINT"]
+    artifact_fingerprint = artifact.get("dataset_fingerprint")
+    if isinstance(artifact_fingerprint, str) and artifact_fingerprint and declared_fingerprint != artifact_fingerprint:
+        return ["CALIBRATION_DATASET_FINGERPRINT_MISMATCH"]
+    return []
+
+
+def basketball_calibration_evidence(artifact: Any) -> Dict[str, Any]:
+    """Resolve the calibration evidence declared by one basketball artifact.
+
+    Fail-closed: a declared calibration is either fully verifiable or raises
+    ``TrainingError`` with a reason code. An artifact that declares no
+    calibration resolves to ``UNCALIBRATED``. A non-basketball artifact raises
+    ``UNSUPPORTED_ARTIFACT_KIND``.
+    """
+    if not isinstance(artifact, dict):
+        raise TrainingError("NO_ARTIFACT")
+    params = artifact.get("params") or {}
+    reasons = _basketball_calibration_reasons(params, artifact)
+    if reasons:
+        raise TrainingError(reasons[0])
+    return basketball_calibration(params)
+
+
 def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Whether a stored artifact is a verified model the running code may use.
 
@@ -144,6 +488,53 @@ def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             reasons.append("UNSUPPORTED_ARTIFACT_KIND")
         elif not basketball_params_verified(params):
             reasons.append("UNVERIFIED_MODEL_ELIGIBILITY_POLICY_VERSION")
+        # Additive evidence checks: only enforced for artifacts that already
+        # declare at least one of the new evidence fields (new-style artifacts).
+        # Legacy rows without any new field stay readable under the old rules.
+        new_evidence_fields = (
+            "phase_policy_version",
+            "uncertainty_estimator_version",
+            "shrinkage_policy_version",
+            "calibration_version",
+            "evaluation_protocol_version",
+        )
+        declares_new = any(params.get(f) is not None for f in new_evidence_fields) or (
+            isinstance(params.get("metrics"), dict)
+            and any(params["metrics"].get(f) is not None for f in new_evidence_fields)
+        )
+        if declares_new:
+            required = [
+                ("phase_policy_version", fixture_identity.BASKETBALL_PHASE_POLICY_VERSION),
+                ("uncertainty_estimator_version", BASKETBALL_UNCERTAINTY_ESTIMATOR_VERSION),
+                ("shrinkage_policy_version", BASKETBALL_SHRINKAGE_POLICY_VERSION),
+            ]
+            for field, expected in required:
+                if params.get(field) != expected:
+                    reasons.append(f"MISSING_OR_STALE_{field.upper()}")
+            # uncertainty OOF evidence
+            if not isinstance(params.get("uncertainty_sample_count"), int) or params.get("uncertainty_sample_count", 0) <= 0:
+                reasons.append("MISSING_UNCERTAINTY_SAMPLE_COUNT")
+            if params.get("uncertainty_training_cutoff") is None:
+                reasons.append("MISSING_UNCERTAINTY_TRAINING_CUTOFF")
+            # shrinkage + weighted ESS evidence, re-derived from persisted sums.
+            reasons.extend(_basketball_shrinkage_reasons(params))
+            # calibration evidence: an honestly uncalibrated artifact is allowed,
+            # but a declared calibration must be fully verifiable or it is refused.
+            reasons.extend(_basketball_calibration_reasons(params, artifact))
+            # evaluation protocol version must match the implemented protocol.
+            epv = params.get("evaluation_protocol_version")
+            if epv is None:
+                m = params.get("metrics") if isinstance(params.get("metrics"), dict) else {}
+                epv = m.get("evaluation_protocol_version")
+            if epv != EVALUATION_PROTOCOL_VERSION:
+                reasons.append("MISSING_OR_STALE_EVALUATION_PROTOCOL_VERSION")
+            # artifact-level cutoff + fingerprint must be present.
+            artifact_cutoff = artifact.get("training_cutoff")
+            artifact_fp = artifact.get("dataset_fingerprint")
+            if artifact_cutoff is None:
+                reasons.append("MISSING_TRAINING_CUTOFF")
+            if not artifact_fp:
+                reasons.append("MISSING_DATASET_FINGERPRINT")
         verified = not reasons
         return {
             "verified": verified,
@@ -429,6 +820,9 @@ def build_dataset(
         "incomplete_target": 0,
         "contradictory_target": 0,
         "ineligible_model_identity": 0,
+        "phase_missing": 0,
+        "phase_excluded": 0,
+        "phase_play_in": 0,
         "missing_regulation_target": 0,
         "missing_full_match_target": 0,
     }
@@ -484,6 +878,7 @@ def build_dataset(
                 "home_points": row.get("home_points"),
                 "away_points": row.get("away_points"),
                 "provider_provenance": row.get("provider_provenance"),
+                "season_type": row.get("season_type"),
                 "raw_sha256": None,
             }
         )
@@ -500,6 +895,23 @@ def build_dataset(
             item, sport=sport, raw_fixture=raw_fixture
         )
         eligibility_status = fixture_identity.model_eligibility(item, sport)
+        phase = None
+        if sport == BASKETBALL:
+            phase = fixture_identity.basketball_phase_of(item, raw_fixture)
+        # Phase eligibility: primary model allow-list only. Fail closed on
+        # missing/malformed phase; play-in and excluded phases are tracked
+        # separately and never enter the primary model.
+        if sport == BASKETBALL:
+            reason = fixture_identity.basketball_phase_reason(phase)
+            if reason == "phase_missing":
+                rejected["phase_missing"] += 1
+                continue
+            if reason == "phase_play_in_excluded_pending_evaluation":
+                rejected["phase_play_in"] += 1
+                continue
+            if reason is not None:
+                rejected["phase_excluded"] += 1
+                continue
         home_score = targets.get("full_home_score")
         away_score = targets.get("full_away_score")
         if home_score is None or away_score is None:
@@ -534,6 +946,12 @@ def build_dataset(
                 "eligibility_reason": (
                     None if eligibility_status == "ELIGIBLE" else eligibility_status
                 ),
+                "phase": phase if sport == BASKETBALL else None,
+                "phase_policy_version": (
+                    fixture_identity.BASKETBALL_PHASE_POLICY_VERSION
+                    if sport == BASKETBALL
+                    else None
+                ),
                 "home_score": int(home_score),
                 "away_score": int(away_score),
                 "regulation_home_score": targets.get("regulation_home_score"),
@@ -541,6 +959,7 @@ def build_dataset(
                 "source": item.get("source"),
                 "provider_fixture_id": item.get("fixture_id"),
                 "source_provenance": item.get("source_provenance"),
+                "season_type": item.get("season_type"),
                 "source_records": item.get("source_records") or [],
                 "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
                 "targets": targets,
@@ -566,6 +985,11 @@ def build_dataset(
     )
     eligibility = {
         "model_eligibility_policy_version": fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
+        "phase_policy_version": (
+            fixture_identity.BASKETBALL_PHASE_POLICY_VERSION
+            if sport == BASKETBALL
+            else None
+        ),
         "source_rows": len(candidate_rows),
         "identity_eligible_rows": identity["counts"]["accepted"]
         - identity["counts"]["unresolved"],
@@ -576,6 +1000,13 @@ def build_dataset(
         - rejected["missing_regulation_target"],
         "full_match_fit_rows": len(eligible_for_model)
         - rejected["missing_full_match_target"],
+        "phase_counts": {
+            "phase_missing": rejected.get("phase_missing", 0),
+            "phase_excluded": rejected.get("phase_excluded", 0),
+            "phase_play_in": rejected.get("phase_play_in", 0),
+        }
+        if sport == BASKETBALL
+        else None,
     }
     # One fingerprint per fitting target, over the rows and scores that model
     # actually fits. Only model-eligible rows are hashed, so adding an
@@ -598,6 +1029,11 @@ def build_dataset(
         "identity": identity["counts"],
         "identity_policy_version": fixture_identity.LOGICAL_IDENTITY_POLICY_VERSION,
         "model_eligibility_policy_version": fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION,
+        "phase_policy_version": (
+            fixture_identity.BASKETBALL_PHASE_POLICY_VERSION
+            if sport == BASKETBALL
+            else None
+        ),
         "eligibility": eligibility,
         "target_policy_version": historical_target_policy.TARGET_POLICY_VERSION,
         "fingerprint": fingerprint,
@@ -808,21 +1244,19 @@ def _normalise(strengths: Dict[str, float]) -> None:
 # ----------------------------------------------------------------- basketball
 
 
-def fit_basketball_model(
-    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """Fit time-decayed offensive/defensive ratings, home edge and margin spread.
+def _fit_basketball_core(
+    rows: Sequence[Dict[str, Any]], settings: Dict[str, Any]
+) -> Tuple[Dict[str, float], Dict[str, float], float, float, List[float], Dict[str, int], Dict[str, float], Dict[str, float]]:
+    """Fit ratings on ``rows`` and return in-sample residuals (training-only helper).
 
-    Ratings are multiplicative around the league scoring average, mirroring the
-    football fit so both sports expose the same parameter shape. The margin
-    standard deviation is learned from the training residuals; it is what turns a
-    rating difference into a moneyline probability.
+    This is the low-level rating fit. It is used both for the final artifact and
+    for the inner (out-of-fold) sigma estimate. It does NOT apply shrinkage; the
+    caller decides whether to shrink.
+
+    Returns offence, defence, league_avg, home_edge, residuals, team_matches,
+    team_weight_sum and team_weight_sumsq so callers can compute the weighted
+    effective sample size per team.
     """
-    settings = _settings(settings)
-    eligible, ineligible = model_eligible_rows(rows, BASKETBALL)
-    rows = eligible
-    if not rows:
-        raise TrainingError("cannot fit a basketball model without completed games.")
     weights = _decay_weights(rows, float(settings["half_life_days"]))
     total_weight = sum(weights)
     league_avg = (
@@ -835,12 +1269,10 @@ def fit_basketball_model(
         sum(w * (r["home_score"] - r["away_score"]) for w, r in zip(weights, rows))
         / total_weight
     )
-
     teams = sorted({r["home"] for r in rows} | {r["away"] for r in rows})
     offence = {team: 1.0 for team in teams}
     defence = {team: 1.0 for team in teams}
     damping = float(settings["damping"])
-
     for _ in range(int(settings["iterations"])):
         off_num = {team: 0.0 for team in teams}
         off_den = {team: 0.0 for team in teams}
@@ -867,12 +1299,141 @@ def fit_basketball_model(
                 defence[team] *= (def_num[team] / def_den[team]) ** damping
         _normalise(offence)
         _normalise(defence)
-
     residuals = []
     for row in rows:
         margin = _basketball_margin(offence, defence, league_avg, home_edge, row["home"], row["away"])
         residuals.append(margin - (row["home_score"] - row["away_score"]))
-    std = math.sqrt(sum(r * r for r in residuals) / len(residuals)) if residuals else 12.0
+    team_matches = {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams}
+    team_weight_sum: Dict[str, float] = {team: 0.0 for team in teams}
+    team_weight_sumsq: Dict[str, float] = {team: 0.0 for team in teams}
+    for row, weight in zip(rows, weights):
+        for team in (row["home"], row["away"]):
+            team_weight_sum[team] = team_weight_sum.get(team, 0.0) + float(weight)
+            team_weight_sumsq[team] = team_weight_sumsq.get(team, 0.0) + float(weight) * float(weight)
+    return offence, defence, league_avg, home_edge, residuals, team_matches, team_weight_sum, team_weight_sumsq
+
+
+def fit_basketball_model(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Fit time-decayed offensive/defensive ratings, home edge and margin spread.
+
+    The margin standard deviation is estimated from chronologically held-out
+    (out-of-fold) predictions only: no residual from a fixture the model was
+    trained on enters the uncertainty estimate. Ratings are shrunk toward neutral
+    (1.0) by weighted effective team sample size. Inner (OOF) models use the
+    same eligibility, weighting and shrinkage rules as the final model.
+    """
+    settings = _settings(settings)
+    eligible, ineligible = model_eligible_rows(rows, BASKETBALL)
+    rows = eligible
+    if not rows:
+        raise TrainingError("cannot fit a basketball model without completed games.")
+    ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
+    # Final ratings on all rows.
+    offence_raw, defence_raw, league_avg, home_edge, _in_sample_residuals, team_matches, team_weight_sum, team_weight_sumsq = (
+        _fit_basketball_core(ordered, settings)
+    )
+    if league_avg <= 0:
+        raise TrainingError("training set has no points; cannot estimate a scoring rate.")
+
+    shrinkage_k = float(settings.get("shrinkage_k", 10.0))
+    if shrinkage_k < 0:
+        raise TrainingError("shrinkage_k must be non-negative.")
+    # Apply shrinkage to a copy for the final model.
+    offence = {k: v for k, v in offence_raw.items()}
+    defence = {k: v for k, v in defence_raw.items()}
+    offence, defence, n_eff_by_team, shrinkage_by_team = _shrink_basketball_ratings(
+        offence, defence, team_weight_sum, team_weight_sumsq, shrinkage_k
+    )
+
+    # Out-of-fold sigma: expanding chronological windows. Each OOF prediction
+    # is generated from a model trained only on fixtures with a strictly earlier
+    # kickoff instant (same-instant fixtures never enter training). The same
+    # eligibility, weighting and shrinkage rules are applied to every inner model.
+    min_inner = max(10, int(settings.get("min_train_samples", 200)) // 4)
+    min_oof = min(30, max(5, len(ordered) // 4 if ordered else 5))
+    boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
+    oof_residuals: List[float] = []
+    oof_cutoffs: List[str] = []
+    # (predicted margin, actual margin, fold boundary) so the calibration
+    # population keeps its own information boundary instead of borrowing an
+    # unrelated uncertainty cutoff.
+    oof_predictions: List[Tuple[float, float, str]] = []
+    for boundary in boundaries:
+        train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
+        test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
+        if len(train_rows) < min_inner or not test_rows:
+            continue
+        try:
+            i_off_raw, i_def_raw, i_la, i_he, _ir, _tm, i_tws, i_twsq = _fit_basketball_core(train_rows, settings)
+        except TrainingError:
+            continue
+        i_off = {k: v for k, v in i_off_raw.items()}
+        i_def = {k: v for k, v in i_def_raw.items()}
+        i_off, i_def, _, _ = _shrink_basketball_ratings(i_off, i_def, i_tws, i_twsq, shrinkage_k)
+        for row in test_rows:
+            home, away = row["home"], row["away"]
+            if home not in i_off or away not in i_off or home not in i_def or away not in i_def:
+                continue
+            margin = _basketball_margin(i_off, i_def, i_la, i_he, home, away)
+            actual_margin = row["home_score"] - row["away_score"]
+            oof_residuals.append(margin - actual_margin)
+            oof_predictions.append((margin, actual_margin, boundary))
+        if test_rows:
+            oof_cutoffs.append(boundary)
+    if len(oof_residuals) < min_oof:
+        raise TrainingError(
+            f"insufficient out-of-fold residuals for uncertainty estimation "
+            f"({len(oof_residuals)} < {min_oof})."
+        )
+    std = math.sqrt(sum(r * r for r in oof_residuals) / len(oof_residuals))
+    uncertainty_cutoff = oof_cutoffs[0] if oof_cutoffs else None
+    if oof_cutoffs:
+        # The earliest held-out boundary is the first OOF training cutoff.
+        uncertainty_cutoff = oof_cutoffs[0]
+
+    # Training-only calibration: fit Platt scaling on OOF moneyline predictions.
+    # The calibrator is never fit on a prediction that was used to train the
+    # model that produced it, because oof_predictions come from inner (OOF)
+    # models only. Uncalibrated (None) is an honest, supported state.
+    # Honest state first: an uncalibrated model is supported and explicit.
+    calibration_version = None
+    calibration_method = None
+    calibration_parameters = None
+    calibration_observations = 0
+    calibration_fold_count = 0
+    calibration_source_policy = None
+    calibration_cutoff = None
+    calibration_last_fold_cutoff = None
+
+    def _phi(x: float) -> float:
+        return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+    cal_samples: List[Tuple[float, int]] = []
+    cal_boundaries: List[str] = []
+    for pred_margin, actual_margin, boundary in oof_predictions:
+        # Ties are not a binary moneyline outcome and are excluded explicitly.
+        if actual_margin == 0:
+            continue
+        cal_samples.append((_phi(pred_margin / max(std, 1.0)), 1 if actual_margin > 0 else 0))
+        cal_boundaries.append(boundary)
+    if len(cal_samples) >= BASKETBALL_CALIBRATION_MIN_OBSERVATIONS:
+        positives = sum(y for _, y in cal_samples)
+        if 0 < positives < len(cal_samples):
+            calibrator = calibration.fit_platt_scaling(cal_samples)
+            if calibrator is not None:
+                calibration_version = BASKETBALL_CALIBRATION_VERSION
+                calibration_method = BASKETBALL_CALIBRATION_METHOD
+                calibration_parameters = {"a": float(calibrator.a), "b": float(calibrator.b)}
+                calibration_observations = len(cal_samples)
+                calibration_fold_count = len(set(cal_boundaries))
+                calibration_source_policy = BASKETBALL_CALIBRATION_SOURCE_POLICY_VERSION
+                # The information boundary of the calibration population is
+                # the earliest held-out fold boundary: no calibration sample's
+                # prediction was trained on a fixture at or after its boundary.
+                calibration_cutoff = min(cal_boundaries)
+                calibration_last_fold_cutoff = max(cal_boundaries)
 
     return {
         "kind": "basketball_offence_defence",
@@ -880,6 +1441,7 @@ def fit_basketball_model(
         "model_eligibility_policy_version": (
             fixture_identity.MODEL_ELIGIBILITY_POLICY_VERSION
         ),
+        "phase_policy_version": fixture_identity.BASKETBALL_PHASE_POLICY_VERSION,
         "training_rows": len(rows),
         "excluded_ineligible_identity": (
             ineligible["unresolved_identity"] + ineligible["quarantined_identity"]
@@ -890,9 +1452,128 @@ def fit_basketball_model(
         "defence": {k: round(v, 6) for k, v in defence.items()},
         "margin_std_dev": round(max(std, 1.0), 6),
         "half_life_days": float(settings["half_life_days"]),
-        "teams_seen": len(teams),
-        "team_matches": {team: int(sum(1 for r in rows if team in (r["home"], r["away"]))) for team in teams},
+        "teams_seen": len(offence),
+        "team_matches": {team: int(team_matches.get(team, 0)) for team in offence},
+        # Minimum reproducible weighted evidence: an independent verifier can
+        # re-derive ESS = (sum w)^2 / sum(w^2) and the shrinkage factor.
+        "team_training_weight_sums": {team: round(float(team_weight_sum.get(team, 0.0)), 6) for team in offence},
+        "team_training_weight_sumsq": {team: round(float(team_weight_sumsq.get(team, 0.0)), 6) for team in offence},
+        "team_effective_sample_sizes": {team: round(float(n_eff_by_team.get(team, 0.0)), 6) for team in offence},
+        "team_shrinkage_factors": {team: round(float(shrinkage_by_team.get(team, 0.0)), 6) for team in offence},
+        "uncertainty_estimator_version": BASKETBALL_UNCERTAINTY_ESTIMATOR_VERSION,
+        "uncertainty_method": "chronological-expanding-oof",
+        "uncertainty_sample_count": len(oof_residuals),
+        "uncertainty_training_cutoff": uncertainty_cutoff,
+        "oof_fold_count": len(oof_cutoffs),
+        "shrinkage_policy_version": BASKETBALL_SHRINKAGE_POLICY_VERSION,
+        "shrinkage_k": shrinkage_k,
+        "evaluation_protocol_version": EVALUATION_PROTOCOL_VERSION,
+        "calibration_version": calibration_version,
+        "calibration_method": calibration_method,
+        "calibration_cutoff": calibration_cutoff,
+        "calibration_last_fold_cutoff": calibration_last_fold_cutoff,
+        "calibration_observations": calibration_observations,
+        "calibration_parameters": calibration_parameters,
+        "calibration_fold_count": calibration_fold_count,
+        "calibration_source_policy_version": calibration_source_policy,
+        "calibration_protocol_version": (
+            EVALUATION_PROTOCOL_VERSION if calibration_version is not None else None
+        ),
+        "calibration_dataset_fingerprint": None,
+        "calibration_min_observations": BASKETBALL_CALIBRATION_MIN_OBSERVATIONS,
     }
+
+
+def _effective_sample_size(weight_sum: float, weight_sumsq: float) -> float:
+    """Weighted effective sample size: (sum w)^2 / sum(w^2)."""
+    if weight_sumsq <= 0:
+        return 0.0
+    return (float(weight_sum) ** 2) / float(weight_sumsq)
+
+
+def _shrink_basketball_ratings(
+    offence: Dict[str, float],
+    defence: Dict[str, float],
+    team_weight_sum: Dict[str, float],
+    team_weight_sumsq: Dict[str, float],
+    shrinkage_k: float,
+) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float], Dict[str, float]]:
+    """Shrink ratings toward neutral (1.0) in log space by effective sample size.
+
+    Returns the shrunk offence and defence plus the per-team effective sample
+    size and the shrinkage factor that was actually applied, so both can be
+    persisted and re-derived by an independent verifier.
+    """
+    n_eff_by_team: Dict[str, float] = {}
+    shrinkage_by_team: Dict[str, float] = {}
+    for team in list(offence.keys()):
+        ws = float(team_weight_sum.get(team, 0.0))
+        wq = float(team_weight_sumsq.get(team, 0.0))
+        n_eff = _effective_sample_size(ws, wq)
+        n_eff_by_team[team] = n_eff
+        factor = n_eff / (n_eff + shrinkage_k) if (n_eff + shrinkage_k) > 0 else 0.0
+        shrinkage_by_team[team] = factor
+        offence[team] = math.exp(math.log(max(offence[team], 1e-12)) * factor)
+        defence[team] = math.exp(math.log(max(defence[team], 1e-12)) * factor)
+    _normalise(offence)
+    _normalise(defence)
+    return offence, defence, n_eff_by_team, shrinkage_by_team
+
+
+def _basketball_baseline_oof_evidence(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Training-only OOF evidence for the equal-strength basketball baseline.
+
+    Uses the same chronological expanding-window principle as the candidate,
+    but with all team strengths fixed at 1.0 (so the predicted margin is just
+    the training home edge). Raises TrainingError when OOF evidence is
+    insufficient. Never falls back to in-sample residuals.
+    """
+    if not rows:
+        raise TrainingError("cannot estimate baseline uncertainty without completed games.")
+    settings = _settings(settings)
+    ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
+    min_inner = max(5, int(settings.get("min_train_samples", 200)) // 8)
+    boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
+    residuals: List[float] = []
+    oof_cutoffs: List[str] = []
+    for boundary in boundaries:
+        train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
+        test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
+        if len(train_rows) < min_inner or not test_rows:
+            continue
+        # Same-instant grouping: train rows strictly earlier than boundary.
+        margins = [r["home_score"] - r["away_score"] for r in train_rows]
+        home_edge = sum(margins) / len(margins) if margins else 0.0
+        for r in test_rows:
+            residuals.append(home_edge - (r["home_score"] - r["away_score"]))
+        if test_rows:
+            oof_cutoffs.append(boundary)
+    min_oof = min(30, max(5, len(ordered) // 4 if ordered else 5))
+    if len(residuals) < min_oof:
+        raise TrainingError(
+            f"insufficient out-of-fold residuals for baseline uncertainty estimation "
+            f"({len(residuals)} < {min_oof})."
+        )
+    sigma = math.sqrt(sum(r * r for r in residuals) / len(residuals))
+    sigma = max(sigma, 1.0)
+    uncertainty_cutoff = oof_cutoffs[0] if oof_cutoffs else None
+    return {
+        "sigma": round(sigma, 6),
+        "uncertainty_sample_count": len(residuals),
+        "uncertainty_training_cutoff": uncertainty_cutoff,
+        "oof_fold_count": len(oof_cutoffs),
+    }
+
+
+def _basketball_baseline_oof_sigma(
+    rows: Sequence[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None
+) -> float:
+    """Backward-compatible wrapper returning the baseline OOF sigma."""
+    evidence = _basketball_baseline_oof_evidence(rows, settings)
+    return float(evidence["sigma"])
+
 
 
 def _basketball_margin(offence, defence, league_avg, home_edge, home, away) -> float:
@@ -1057,15 +1738,82 @@ def predict_basketball(params: Dict[str, Any], home: str, away: str) -> Optional
     )
     margin = expected_home - expected_away
     std = max(float(params.get("margin_std_dev") or 12.0), 1e-6)
-    home_win = 0.5 * (1.0 + math.erf(margin / (std * math.sqrt(2))))
+    raw_home_win = 0.5 * (1.0 + math.erf(margin / (std * math.sqrt(2))))
+    # A declared calibration must be fully verifiable, otherwise inference is
+    # refused instead of quietly returning an uncalibrated probability.
+    try:
+        calibration_status = basketball_calibration(params)
+    except TrainingError:
+        return None
+    if calibration_status["status"] == "CALIBRATED":
+        home_win = basketball_apply_moneyline_calibration(raw_home_win, calibration_status)
+        applied = 1.0
+    else:
+        home_win = raw_home_win
+        applied = 0.0
     return {
         "home_win": home_win,
         "away_win": 1.0 - home_win,
+        # The raw probability stays available for auditability.
+        "raw_home_win": raw_home_win,
+        "raw_away_win": 1.0 - raw_home_win,
+        "calibration_applied": applied,
         "expected_margin": margin,
         "expected_home_points": expected_home,
         "expected_away_points": expected_away,
         "expected_total_points": expected_home + expected_away,
     }
+
+
+def scored_fixture_identities(
+    params: Dict[str, Any], sport: str, rows: Sequence[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Exactly which fixtures a model scores, and why the others are excluded.
+
+    The rule mirrors ``_pick_metrics`` (eligibility, then a usable prediction,
+    then a usable target), so a candidate/baseline parity check compares the
+    real scored populations instead of the requested row set.
+    """
+    scored: List[str] = []
+    excluded: Dict[str, str] = {}
+    for row in rows:
+        key = fixture_identity_value(row)
+        if key is None:
+            continue
+        if not fixture_identity.is_model_eligible(row, sport):
+            excluded[key] = "ineligible_identity"
+            continue
+        prediction = predict(params, sport, row["home"], row["away"])
+        if prediction is None:
+            excluded[key] = "unscored_fixture"
+            continue
+        actual = _normalise_result_label(
+            historical_target_policy.target_match_result(row, sport), sport
+        )
+        if actual is None:
+            excluded[key] = "missing_target"
+            continue
+        scored.append(key)
+    return {
+        "scored": sorted(scored),
+        "excluded": dict(sorted(excluded.items())),
+        "scored_count": len(scored),
+        "excluded_count": len(excluded),
+    }
+
+
+def fixture_identity_value(row: Dict[str, Any]) -> Optional[str]:
+    """Stable identity of one fixture row for paired-population comparison."""
+    if not isinstance(row, dict):
+        return None
+    raw = row.get("fixture_key") or row.get("logical_fixture_key")
+    if raw:
+        return str(raw)
+    source = str(row.get("source") or "")
+    fixture_id = row.get("fixture_id") or row.get("game_id")
+    if fixture_id is None:
+        return None
+    return f"{source}|{fixture_id}"
 
 
 def predict(params: Dict[str, Any], sport: str, home: str, away: str) -> Optional[Dict[str, float]]:
@@ -2186,6 +2934,10 @@ def train_candidate(
     decision = compare_candidate(validation, incumbent_metrics, settings)
 
     dataset_fingerprint = fingerprint_for(dataset, model_target)
+    if sport == BASKETBALL and params.get("calibration_version"):
+        # Bind the calibration to the exact dataset it was fitted from, so the
+        # verifier can reject a calibrator carried onto another dataset.
+        params["calibration_dataset_fingerprint"] = dataset_fingerprint
     version = artifact_version(sport, model_target, dataset["cutoff"], dataset_fingerprint)
     artifact = {
         "version": version,
