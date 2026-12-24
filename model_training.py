@@ -229,8 +229,11 @@ def basketball_calibration(params: Any) -> Dict[str, Any]:
         raise TrainingError("INVALID_CALIBRATION_FOLD_COUNT")
     if params.get("calibration_source_policy_version") != BASKETBALL_CALIBRATION_SOURCE_POLICY_VERSION:
         raise TrainingError("MISSING_OR_STALE_CALIBRATION_SOURCE_POLICY")
+    # A calibrated artifact must declare the exact protocol that produced its
+    # evidence. A missing, malformed or unsupported value is a refusal, not a
+    # skipped check: otherwise an artifact could drop the field to pass.
     protocol = params.get("calibration_protocol_version")
-    if protocol is not None and protocol != EVALUATION_PROTOCOL_VERSION:
+    if not isinstance(protocol, str) or protocol != EVALUATION_PROTOCOL_VERSION:
         raise TrainingError("MISSING_OR_STALE_CALIBRATION_PROTOCOL_VERSION")
     cutoff = _utc_instant_or_none(params.get("calibration_cutoff"))
     if cutoff is None:
@@ -346,6 +349,23 @@ def _basketball_calibration_reasons(params: Dict[str, Any], artifact: Dict[str, 
     if isinstance(artifact_fingerprint, str) and artifact_fingerprint and declared_fingerprint != artifact_fingerprint:
         return ["CALIBRATION_DATASET_FINGERPRINT_MISMATCH"]
     return []
+
+
+def basketball_calibration_evidence(artifact: Any) -> Dict[str, Any]:
+    """Resolve the calibration evidence declared by one basketball artifact.
+
+    Fail-closed: a declared calibration is either fully verifiable or raises
+    ``TrainingError`` with a reason code. An artifact that declares no
+    calibration resolves to ``UNCALIBRATED``. A non-basketball artifact raises
+    ``UNSUPPORTED_ARTIFACT_KIND``.
+    """
+    if not isinstance(artifact, dict):
+        raise TrainingError("NO_ARTIFACT")
+    params = artifact.get("params") or {}
+    reasons = _basketball_calibration_reasons(params, artifact)
+    if reasons:
+        raise TrainingError(reasons[0])
+    return basketball_calibration(params)
 
 
 def artifact_verification(artifact: Optional[Dict[str, Any]]) -> Dict[str, Any]:

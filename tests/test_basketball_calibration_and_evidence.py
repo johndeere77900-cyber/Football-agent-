@@ -177,6 +177,42 @@ def test_missing_calibration_provenance_is_rejected(fitted_params):
     assert "MISSING_CALIBRATION_DATASET_FINGERPRINT" in result["reasons"]
 
 
+def test_correct_calibration_protocol_version_passes(fitted_params):
+    result = mt.artifact_verification(_artifact(_calibrated_params(fitted_params)))
+    assert result["verified"] is True, result["reasons"]
+    assert mt.basketball_calibration(_calibrated_params(fitted_params))["status"] == "CALIBRATED"
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        None,
+        "calendar-expanding-window-v1",
+        "not-a-protocol",
+        2,
+        [mt.EVALUATION_PROTOCOL_VERSION],
+        mt.EVALUATION_PROTOCOL_VERSION + " ",
+    ],
+)
+def test_missing_or_unsupported_calibration_protocol_version_fails(fitted_params, protocol):
+    params = _calibrated_params(fitted_params, calibration_protocol_version=protocol)
+    result = mt.artifact_verification(_artifact(params))
+    assert result["verified"] is False
+    assert "MISSING_OR_STALE_CALIBRATION_PROTOCOL_VERSION" in result["reasons"]
+    with pytest.raises(mt.TrainingError):
+        mt.basketball_calibration(params)
+    with pytest.raises(mt.TrainingError):
+        mt.basketball_calibration_evidence(_artifact(params))
+
+
+def test_missing_calibration_protocol_version_is_not_skipped(fitted_params):
+    params = _calibrated_params(fitted_params)
+    params.pop("calibration_protocol_version")
+    result = mt.artifact_verification(_artifact(params))
+    assert result["verified"] is False
+    assert "MISSING_OR_STALE_CALIBRATION_PROTOCOL_VERSION" in result["reasons"]
+
+
 def test_invalid_calibration_parameters_are_rejected(fitted_params):
     params = _calibrated_params(fitted_params, calibration_parameters={"a": math.nan, "b": 0.0})
     result = mt.artifact_verification(_artifact(params))
