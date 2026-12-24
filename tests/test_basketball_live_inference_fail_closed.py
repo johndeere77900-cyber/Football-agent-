@@ -229,3 +229,67 @@ def test_declared_calibration_with_malformed_kind_refuses(fitted_params, bad_kin
     assert prediction["insufficient_data"] is True
     assert "cannot be verified" in prediction["reason"]
     assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "calibration_version",
+        "calibration_method",
+        "calibration_parameters",
+        "calibration_source_policy_version",
+        "calibration_cutoff",
+        "calibration_last_fold_cutoff",
+        "calibration_protocol_version",
+        "calibration_dataset_fingerprint",
+    ],
+)
+def test_false_valued_non_count_calibration_field_is_declared_and_refused(
+    fitted_params, field
+):
+    params = _calibrated_params(fitted_params, **{field: False})
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "cannot be verified" in prediction["reason"]
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
+def test_false_calibration_parameters_is_declared_and_refused(fitted_params):
+    params = _calibrated_params(fitted_params, calibration_parameters=False)
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "MISSING_CALIBRATION_PARAMETERS" in prediction["reason"]
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
+@pytest.mark.parametrize("field", ["calibration_observations", "calibration_fold_count"])
+def test_false_calibration_counter_is_declared_and_refused(fitted_params, field):
+    params = _calibrated_params(fitted_params, **{field: False})
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "cannot be verified" in prediction["reason"]
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
+def test_zero_calibration_counters_remain_valid_for_uncalibrated_artifact(fitted_params):
+    params = dict(fitted_params)
+    for key in (
+        "calibration_version",
+        "calibration_method",
+        "calibration_parameters",
+        "calibration_source_policy_version",
+        "calibration_cutoff",
+        "calibration_last_fold_cutoff",
+        "calibration_protocol_version",
+        "calibration_dataset_fingerprint",
+    ):
+        params[key] = None
+    params["calibration_observations"] = 0
+    params["calibration_fold_count"] = 0
+    prediction = _predict(_artifact(params))
+
+    assert not prediction.get("insufficient_data")
+    assert prediction["model_inputs"]["calibration"]["status"] == "UNCALIBRATED"

@@ -167,6 +167,39 @@ def _evidence_close(left: Any, right: Any) -> bool:
     )
 
 
+def _basketball_calibration_field_present(value: Any) -> bool:
+    """Type-aware presence check for one basketball calibration field.
+
+    ``False`` is never treated as the integer zero: a boolean is a malformed
+    declared value, not an absent one. Only exact, type-matching empties count
+    as absent (``None``, numeric zero, empty string, empty dict).
+    """
+    if isinstance(value, bool):
+        return True
+    if value is None:
+        return False
+    if isinstance(value, (int, float)) and value == 0:
+        return False
+    if isinstance(value, str) and value == "":
+        return False
+    if isinstance(value, dict) and value == {}:
+        return False
+    return True
+
+
+# Public aliases for the shared type-aware calibration-field rule.
+basketball_calibration_field_present = _basketball_calibration_field_present
+calibration_field_present = _basketball_calibration_field_present
+
+
+def _basketball_calibration_field_empty(value: Any) -> bool:
+    return not _basketball_calibration_field_present(value)
+
+
+basketball_calibration_field_empty = _basketball_calibration_field_empty
+calibration_field_empty = _basketball_calibration_field_empty
+
+
 def basketball_calibration(params: Any) -> Dict[str, Any]:
     """Resolve the basketball moneyline calibrator declared by stored params.
 
@@ -190,7 +223,7 @@ def basketball_calibration(params: Any) -> Dict[str, Any]:
         "calibration_protocol_version",
         "calibration_dataset_fingerprint",
     )
-    declared = any(params.get(field) not in (None, 0, "", {}) for field in fields)
+    declared = any(_basketball_calibration_field_present(params.get(field)) for field in fields)
     if not declared:
         return {
             "status": "UNCALIBRATED",
@@ -278,7 +311,7 @@ def basketball_calibration_declared(params: Any) -> bool:
         "calibration_protocol_version",
         "calibration_dataset_fingerprint",
     )
-    return any(params.get(field) not in (None, 0, "", {}) for field in fields)
+    return any(_basketball_calibration_field_present(params.get(field)) for field in fields)
 
 
 def basketball_apply_moneyline_calibration(raw_home_win: float, calibration: Dict[str, Any]) -> float:
