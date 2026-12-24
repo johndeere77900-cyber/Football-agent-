@@ -187,3 +187,45 @@ def test_football_prediction_is_unchanged_by_basketball_calibration_fields():
     polluted = dict(params)
     polluted.update(_calibrated_params(params))
     assert mt.predict_football(polluted, "Strong", "Weak") == before
+
+
+def test_declared_calibration_with_absent_kind_refuses(fitted_params):
+    params = _calibrated_params(fitted_params)
+    params.pop("kind", None)
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "cannot be verified" in prediction["reason"]
+    assert "UNSUPPORTED_ARTIFACT_KIND" in prediction["reason"]
+    assert prediction["markets"] == {}
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
+def test_declared_calibration_with_none_kind_refuses(fitted_params):
+    params = _calibrated_params(fitted_params, kind=None)
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "cannot be verified" in prediction["reason"]
+    assert prediction["markets"] == {}
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
+def test_declared_calibration_with_incorrect_kind_refuses(fitted_params):
+    params = _calibrated_params(fitted_params, kind="football_poisson_strengths")
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "cannot be verified" in prediction["reason"]
+    assert prediction["markets"] == {}
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
+@pytest.mark.parametrize("bad_kind", [123, 0, "", [], {}, True, 1.5])
+def test_declared_calibration_with_malformed_kind_refuses(fitted_params, bad_kind):
+    params = _calibrated_params(fitted_params, kind=bad_kind)
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "cannot be verified" in prediction["reason"]
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")

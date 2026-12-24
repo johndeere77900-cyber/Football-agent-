@@ -256,6 +256,31 @@ def basketball_calibration(params: Any) -> Dict[str, Any]:
     }
 
 
+def basketball_calibration_declared(params: Any) -> bool:
+    """Whether ``params`` declare any basketball calibration evidence.
+
+    Detection is deliberately independent of ``kind``: a missing, malformed or
+    unsupported artifact kind must not hide a declared calibration. The same
+    field set and emptiness rule as ``basketball_calibration`` is used, so the
+    two stay consistent.
+    """
+    if not isinstance(params, dict):
+        return False
+    fields = (
+        "calibration_version",
+        "calibration_method",
+        "calibration_parameters",
+        "calibration_observations",
+        "calibration_fold_count",
+        "calibration_source_policy_version",
+        "calibration_cutoff",
+        "calibration_last_fold_cutoff",
+        "calibration_protocol_version",
+        "calibration_dataset_fingerprint",
+    )
+    return any(params.get(field) not in (None, 0, "", {}) for field in fields)
+
+
 def basketball_apply_moneyline_calibration(raw_home_win: float, calibration: Dict[str, Any]) -> float:
     """Apply a resolved Platt calibrator to a raw home-win probability."""
     probability = max(1e-6, min(1.0 - 1e-6, float(raw_home_win)))

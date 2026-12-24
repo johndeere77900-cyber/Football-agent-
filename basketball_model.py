@@ -744,25 +744,30 @@ def predict_game(
     stored_calibration = None
     if trained_artifact is not None:
         _artifact_params = trained_artifact.get("params")
-        if isinstance(_artifact_params, dict) and _artifact_params.get("kind") == "basketball_offence_defence":
+        # Detect declared calibration independent of artifact kind so a missing,
+        # malformed or incorrect kind cannot bypass the preflight.
+        if isinstance(_artifact_params, dict):
             import model_training as _mt
 
-            try:
-                stored_calibration = _mt.basketball_calibration_evidence(trained_artifact)
-            except _mt.TrainingError as exc:
-                return _insufficient_prediction(
-                    game,
-                    "Stored basketball artifact declares a calibration that cannot be "
-                    f"verified ({exc}).",
-                )
-            if stored_calibration["status"] == "CALIBRATED" and not _mt.artifact_verification(
-                trained_artifact
-            ).get("verified"):
-                return _insufficient_prediction(
-                    game,
-                    "Stored basketball artifact declares a calibration but the artifact "
-                    "itself cannot be verified.",
-                )
+            if _mt.basketball_calibration_declared(_artifact_params):
+                try:
+                    stored_calibration = _mt.basketball_calibration_evidence(
+                        trained_artifact
+                    )
+                except _mt.TrainingError as exc:
+                    return _insufficient_prediction(
+                        game,
+                        "Stored basketball artifact declares a calibration that cannot be "
+                        f"verified ({exc}).",
+                    )
+                if stored_calibration["status"] == "CALIBRATED" and not _mt.artifact_verification(
+                    trained_artifact
+                ).get("verified"):
+                    return _insufficient_prediction(
+                        game,
+                        "Stored basketball artifact declares a calibration but the artifact "
+                        "itself cannot be verified.",
+                    )
 
     if trained_artifact is not None:
         try:
