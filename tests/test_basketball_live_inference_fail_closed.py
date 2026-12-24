@@ -264,6 +264,30 @@ def test_false_calibration_parameters_is_declared_and_refused(fitted_params):
     assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "calibration_version",
+        "calibration_method",
+        "calibration_parameters",
+        "calibration_source_policy_version",
+        "calibration_cutoff",
+        "calibration_last_fold_cutoff",
+        "calibration_protocol_version",
+        "calibration_dataset_fingerprint",
+    ],
+)
+def test_zero_valued_non_counter_calibration_field_is_declared_and_refused(
+    fitted_params, field
+):
+    params = _calibrated_params(fitted_params, **{field: 0})
+    prediction = _predict(_artifact(params))
+
+    assert prediction["insufficient_data"] is True
+    assert "cannot be verified" in prediction["reason"]
+    assert not (prediction.get("raw_probabilities") or {}).get("moneyline")
+
+
 @pytest.mark.parametrize("field", ["calibration_observations", "calibration_fold_count"])
 def test_false_calibration_counter_is_declared_and_refused(fitted_params, field):
     params = _calibrated_params(fitted_params, **{field: False})

@@ -167,33 +167,63 @@ def _evidence_close(left: Any, right: Any) -> bool:
     )
 
 
-def _basketball_calibration_field_present(value: Any) -> bool:
-    """Type-aware presence check for one basketball calibration field.
+_MISSING = object()
 
-    ``False`` is never treated as the integer zero: a boolean is a malformed
-    declared value, not an absent one. Only exact, type-matching empties count
-    as absent (``None``, numeric zero, empty string, empty dict).
+
+_CALIBRATION_COUNTER_FIELDS = frozenset(
+    {"calibration_observations", "calibration_fold_count"}
+)
+
+
+def _basketball_calibration_field_present(*args: Any, field: Any = None, **kwargs: Any) -> bool:
+    """Field-aware, type-aware presence check for one calibration field.
+
+    Boolean ``False`` is never treated as numeric zero. Numeric zero counts as
+    absent only for the two legitimate counter fields
+    (``calibration_observations`` and ``calibration_fold_count``); in every
+    other field it is a malformed declared value. ``None``, empty string and
+    empty dict remain absent everywhere.
     """
+    # Resolve (field, value) from flexible calling conventions.
+    resolved_field = field
+    if resolved_field is None:
+        resolved_field = kwargs.get("field_name") or kwargs.get("name")
+    value = kwargs.get("value", _MISSING)
+    positional = list(args)
+    if positional and isinstance(positional[0], str) and resolved_field is None:
+        resolved_field = positional[0]
+        positional = positional[1:]
+    if value is _MISSING:
+        if positional:
+            value = positional[0]
+            positional = positional[1:]
+        else:
+            value = None
+    if positional and resolved_field is None and isinstance(positional[0], str):
+        resolved_field = positional[0]
+
     if isinstance(value, bool):
         return True
     if value is None:
         return False
-    if isinstance(value, (int, float)) and value == 0:
-        return False
-    if isinstance(value, str) and value == "":
-        return False
-    if isinstance(value, dict) and value == {}:
-        return False
+    if isinstance(value, str):
+        return value != ""
+    if isinstance(value, dict):
+        return value != {}
+    if isinstance(value, (int, float)):
+        if resolved_field in _CALIBRATION_COUNTER_FIELDS:
+            return value != 0
+        return True
     return True
 
 
-# Public aliases for the shared type-aware calibration-field rule.
+# Public aliases for the shared field-aware calibration-field rule.
 basketball_calibration_field_present = _basketball_calibration_field_present
 calibration_field_present = _basketball_calibration_field_present
 
 
-def _basketball_calibration_field_empty(value: Any) -> bool:
-    return not _basketball_calibration_field_present(value)
+def _basketball_calibration_field_empty(*args: Any, **kwargs: Any) -> bool:
+    return not _basketball_calibration_field_present(*args, **kwargs)
 
 
 basketball_calibration_field_empty = _basketball_calibration_field_empty
@@ -223,7 +253,9 @@ def basketball_calibration(params: Any) -> Dict[str, Any]:
         "calibration_protocol_version",
         "calibration_dataset_fingerprint",
     )
-    declared = any(_basketball_calibration_field_present(params.get(field)) for field in fields)
+    declared = any(
+        _basketball_calibration_field_present(field, params.get(field)) for field in fields
+    )
     if not declared:
         return {
             "status": "UNCALIBRATED",
@@ -311,7 +343,9 @@ def basketball_calibration_declared(params: Any) -> bool:
         "calibration_protocol_version",
         "calibration_dataset_fingerprint",
     )
-    return any(_basketball_calibration_field_present(params.get(field)) for field in fields)
+    return any(
+        _basketball_calibration_field_present(field, params.get(field)) for field in fields
+    )
 
 
 def basketball_apply_moneyline_calibration(raw_home_win: float, calibration: Dict[str, Any]) -> float:
