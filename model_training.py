@@ -39,6 +39,7 @@ import historical_target_policy
 import model_activation
 import poisson_model
 import storage
+import time_utils
 
 
 def _normalise_result_label(value: Optional[str], sport: str) -> Optional[str]:
@@ -137,20 +138,56 @@ def _utc_instant_or_none(value: Any) -> Optional[_dt.datetime]:
     how basketball history stores its kickoff. A datetime with a time component
     but no offset is ambiguous and is refused rather than guessed.
     """
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        parsed = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        if parsed.time() != _dt.time(0, 0) or "T" in text:
-            return None
-        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
-    return parsed.astimezone(_dt.timezone.utc)
+    return time_utils.parse_kickoff_utc(value)
+
+
+def _basketball_instant(row: Dict[str, Any]) -> _dt.datetime:
+    """The UTC instant a basketball row's kickoff denotes, or a hard failure.
+
+    Training must never fall back to comparing raw strings: two ISO-8601 strings
+    with different offsets can name the same instant. A value that cannot be
+    normalised is refused explicitly instead of being ordered by its text.
+    """
+    raw = (
+        row.get("kickoff_utc")
+        or row.get("kickoff")
+        or row.get("kickoff_at")
+        or row.get("game_date")
+    )
+    instant = time_utils.parse_kickoff_utc(raw)
+    if instant is None:
+        raise TrainingError(f"unparseable basketball kickoff timestamp: {raw!r}")
+    return instant
+
+
+def _basketball_kickoff_groups(
+    rows: Iterable[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Tuple[_dt.datetime, List[Dict[str, Any]]]]]:
+    """Order basketball rows by UTC instant and group equal instants.
+
+    Returns the chronologically ordered rows plus one ``(instant, rows)`` group
+    per distinct instant. Every consumer therefore uses the same ordering and
+    the same same-instant grouping, so a fixture can never be split from a
+    simultaneous one by a different timestamp spelling.
+    """
+    grouped: Dict[_dt.datetime, List[Dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(_basketball_instant(row), []).append(row)
+    instants = sorted(grouped)
+    for instant in instants:
+        grouped[instant].sort(key=lambda r: str(r.get("fixture_key") or r.get("fixture_id") or ""))
+    ordered = [row for instant in instants for row in grouped[instant]]
+    return ordered, [(instant, grouped[instant]) for instant in instants]
+
+
+def _same_instant_boundary(rows: Sequence[Dict[str, Any]], target: int) -> int:
+    """Move a row-index cut forward so an equal-instant group is never split."""
+    instants = [_basketball_instant(row) for row in rows]
+    n = len(instants)
+    cut = max(0, min(target, n))
+    while 0 < cut < n and instants[cut] == instants[cut - 1]:
+        cut += 1
+    return cut
 
 
 def _evidence_close(left: Any, right: Any) -> bool:
@@ -805,11 +842,17 @@ def build_dataset(
     if sport not in SUPPORTED_SPORTS:
         raise TrainingError(f"unsupported sport: {sport}")
     cutoff_text = str(cutoff)
+    cutoff_instant: Optional[_dt.datetime] = None
+    if sport == BASKETBALL:
+        cutoff_instant = time_utils.parse_kickoff_utc(cutoff)
+        if cutoff_instant is None:
+            raise TrainingError(f"unparseable basketball dataset cutoff: {cutoff!r}")
     accepted: List[Dict[str, Any]] = []
     raw_rows = raw_rows or {}
     rejected = {
         "incomplete": 0,
         "no_kickoff": 0,
+        "malformed_kickoff": 0,
         "no_identity": 0,
         "no_provenance": 0,
         "at_or_after_cutoff": 0,
@@ -833,7 +876,20 @@ def build_dataset(
         if not kickoff:
             rejected["no_kickoff"] += 1
             continue
-        if kickoff >= cutoff_text:
+        kickoff_utc: Optional[str] = None
+        if sport == BASKETBALL:
+            instant = time_utils.parse_kickoff_utc(kickoff)
+            if instant is None:
+                # Malformed or ambiguous values fail closed. Text comparison is
+                # never used, so the same instant written with another offset
+                # cannot land on the wrong side of the cutoff.
+                rejected["malformed_kickoff"] += 1
+                continue
+            kickoff_utc = instant.isoformat()
+            if instant >= cutoff_instant:
+                rejected["at_or_after_cutoff"] += 1
+                continue
+        elif kickoff >= cutoff_text:
             rejected["at_or_after_cutoff"] += 1
             continue
         # Source provenance is part of the data contract: a result whose origin
@@ -866,6 +922,7 @@ def build_dataset(
                 "league_id": row.get("league_id"),
                 "season": row.get("season"),
                 "kickoff_at": kickoff,
+                "kickoff_utc": kickoff_utc,
                 "status_short": row.get("status_short"),
                 "home_team": row.get("home_team"),
                 "away_team": row.get("away_team"),
@@ -932,6 +989,7 @@ def build_dataset(
                 "league_id": item.get("league_id"),
                 "season": item.get("season"),
                 "kickoff": item.get("kickoff_at"),
+                "kickoff_utc": item.get("kickoff_utc"),
                 # A football model key is a verified canonical id only. A
                 # provider id or a display name stays a display field and is
                 # never a fitting key.
@@ -970,7 +1028,12 @@ def build_dataset(
                 ),
             }
         )
-    accepted.sort(key=lambda r: (r["kickoff"], r["fixture_key"]))
+    if sport == BASKETBALL:
+        accepted.sort(
+            key=lambda r: (_basketball_instant(r), str(r.get("fixture_key") or ""))
+        )
+    else:
+        accepted.sort(key=lambda r: (r["kickoff"], r["fixture_key"]))
     eligible_for_model = [row for row in accepted if row["model_eligible"]]
     rejected["ineligible_model_identity"] = len(accepted) - len(eligible_for_model)
     rejected["missing_regulation_target"] = sum(
@@ -1054,9 +1117,19 @@ def chronological_split(
     sport = str(dataset.get("sport") or FOOTBALL)
     eligible, _excluded = model_eligible_rows(dataset["rows"], sport)
     rows = eligible
+    if sport == BASKETBALL:
+        # Order by the UTC instant, never by the raw string, so a differently
+        # spelled-but-equal instant cannot land in the wrong period.
+        rows, _groups = _basketball_kickoff_groups(rows)
     n = len(rows)
     train_end = int(n * float(settings["train_fraction"]))
     validation_end = train_end + int(n * float(settings["validation_fraction"]))
+    if sport == BASKETBALL:
+        # Same-instant fixtures stay together: a cut advances to the end of
+        # the equal-instant group instead of separating simultaneous fixtures.
+        train_end = _same_instant_boundary(rows, train_end)
+        validation_end = _same_instant_boundary(rows, validation_end)
+        validation_end = max(validation_end, train_end)
     return {
         "train": rows[:train_end],
         "validation": rows[train_end:validation_end],
@@ -1329,7 +1402,7 @@ def fit_basketball_model(
     rows = eligible
     if not rows:
         raise TrainingError("cannot fit a basketball model without completed games.")
-    ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
+    ordered, groups = _basketball_kickoff_groups(rows)
     # Final ratings on all rows.
     offence_raw, defence_raw, league_avg, home_edge, _in_sample_residuals, team_matches, team_weight_sum, team_weight_sumsq = (
         _fit_basketball_core(ordered, settings)
@@ -1353,35 +1426,37 @@ def fit_basketball_model(
     # eligibility, weighting and shrinkage rules are applied to every inner model.
     min_inner = max(10, int(settings.get("min_train_samples", 200)) // 4)
     min_oof = min(30, max(5, len(ordered) // 4 if ordered else 5))
-    boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
     oof_residuals: List[float] = []
     oof_cutoffs: List[str] = []
     # (predicted margin, actual margin, fold boundary) so the calibration
     # population keeps its own information boundary instead of borrowing an
     # unrelated uncertainty cutoff.
     oof_predictions: List[Tuple[float, float, str]] = []
-    for boundary in boundaries:
-        train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
-        test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
-        if len(train_rows) < min_inner or not test_rows:
-            continue
-        try:
-            i_off_raw, i_def_raw, i_la, i_he, _ir, _tm, i_tws, i_twsq = _fit_basketball_core(train_rows, settings)
-        except TrainingError:
-            continue
-        i_off = {k: v for k, v in i_off_raw.items()}
-        i_def = {k: v for k, v in i_def_raw.items()}
-        i_off, i_def, _, _ = _shrink_basketball_ratings(i_off, i_def, i_tws, i_twsq, shrinkage_k)
-        for row in test_rows:
-            home, away = row["home"], row["away"]
-            if home not in i_off or away not in i_off or home not in i_def or away not in i_def:
-                continue
-            margin = _basketball_margin(i_off, i_def, i_la, i_he, home, away)
-            actual_margin = row["home_score"] - row["away_score"]
-            oof_residuals.append(margin - actual_margin)
-            oof_predictions.append((margin, actual_margin, boundary))
-        if test_rows:
-            oof_cutoffs.append(boundary)
+    train_rows: List[Dict[str, Any]] = []
+    for instant, test_rows in groups:
+        # Grouping: equal instants form one boundary. Training rows are those
+        # from strictly earlier instants only, so a simultaneous fixture never
+        # enters another fixture's training population.
+        boundary = time_utils.format_utc_iso(instant)
+        if len(train_rows) >= min_inner and test_rows:
+            try:
+                i_off_raw, i_def_raw, i_la, i_he, _ir, _tm, i_tws, i_twsq = _fit_basketball_core(train_rows, settings)
+            except TrainingError:
+                i_off_raw = None
+            if i_off_raw is not None:
+                i_off = {k: v for k, v in i_off_raw.items()}
+                i_def = {k: v for k, v in i_def_raw.items()}
+                i_off, i_def, _, _ = _shrink_basketball_ratings(i_off, i_def, i_tws, i_twsq, shrinkage_k)
+                for row in test_rows:
+                    home, away = row["home"], row["away"]
+                    if home not in i_off or away not in i_off or home not in i_def or away not in i_def:
+                        continue
+                    margin = _basketball_margin(i_off, i_def, i_la, i_he, home, away)
+                    actual_margin = row["home_score"] - row["away_score"]
+                    oof_residuals.append(margin - actual_margin)
+                    oof_predictions.append((margin, actual_margin, boundary))
+                oof_cutoffs.append(boundary)
+        train_rows = train_rows + list(test_rows)
     if len(oof_residuals) < min_oof:
         raise TrainingError(
             f"insufficient out-of-fold residuals for uncertainty estimation "
@@ -1533,23 +1608,21 @@ def _basketball_baseline_oof_evidence(
     if not rows:
         raise TrainingError("cannot estimate baseline uncertainty without completed games.")
     settings = _settings(settings)
-    ordered = sorted(rows, key=lambda r: str(r.get("kickoff") or r.get("kickoff_at") or ""))
+    ordered, groups = _basketball_kickoff_groups(rows)
     min_inner = max(5, int(settings.get("min_train_samples", 200)) // 8)
-    boundaries = sorted({str(r.get("kickoff") or r.get("kickoff_at") or "") for r in ordered})
     residuals: List[float] = []
     oof_cutoffs: List[str] = []
-    for boundary in boundaries:
-        train_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") < boundary]
-        test_rows = [r for r in ordered if str(r.get("kickoff") or r.get("kickoff_at") or "") == boundary]
-        if len(train_rows) < min_inner or not test_rows:
-            continue
-        # Same-instant grouping: train rows strictly earlier than boundary.
-        margins = [r["home_score"] - r["away_score"] for r in train_rows]
-        home_edge = sum(margins) / len(margins) if margins else 0.0
-        for r in test_rows:
-            residuals.append(home_edge - (r["home_score"] - r["away_score"]))
-        if test_rows:
+    train_rows: List[Dict[str, Any]] = []
+    for instant, test_rows in groups:
+        # The baseline uses exactly the candidate's UTC ordering and grouping.
+        boundary = time_utils.format_utc_iso(instant)
+        if len(train_rows) >= min_inner and test_rows:
+            margins = [r["home_score"] - r["away_score"] for r in train_rows]
+            home_edge = sum(margins) / len(margins) if margins else 0.0
+            for r in test_rows:
+                residuals.append(home_edge - (r["home_score"] - r["away_score"]))
             oof_cutoffs.append(boundary)
+        train_rows = train_rows + list(test_rows)
     min_oof = min(30, max(5, len(ordered) // 4 if ordered else 5))
     if len(residuals) < min_oof:
         raise TrainingError(
