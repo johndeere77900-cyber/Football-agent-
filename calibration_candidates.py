@@ -38,6 +38,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import hashlib
 import json
 import math
@@ -47,6 +48,7 @@ import calibration
 import config
 import lifecycle_storage
 import model_training as mt
+import time_utils
 from candidate_comparison import BASKETBALL_LABELS, FOOTBALL_LABELS, score_records
 
 MIN_FIT_SAMPLES = 200
@@ -61,14 +63,59 @@ def labels_for(sport: str) -> Tuple[str, ...]:
 def split_records(
     records: Sequence[Dict[str, Any]],
     *,
+    sport: str = "football",
     fit_fraction: float = 0.50,
     selection_fraction: float = 0.25,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Split one competition's records chronologically into fit/selection/test."""
-    ordered = sorted(records, key=lambda r: str(r.get("kickoff") or ""))
+    """Split one competition's records chronologically into fit/selection/test.
+
+    The ordering rule follows the sport, because the two histories store their
+    kickoff differently:
+
+    - Basketball (``sport="basketball"``): order by the normalised UTC instant,
+      so two kickoff strings that name the same instant are adjacent, and let
+      the cuts advance to the end of an equal-instant group so simultaneous
+      fixtures are never spread across two blocks.
+    - Football (the default, and its previous behaviour): order by the raw
+      kickoff string and cut at the plain fractions. Football kickoff strings
+      are compared as text, never parsed, so a naive or unusual spelling is
+      neither reordered nor refused.
+
+    Every production caller passes ``sport`` explicitly; the default keeps the
+    historical behaviour for a direct caller that does not know the sport.
+    """
+    if sport != "basketball":
+        ordered = sorted(records, key=lambda r: str(r.get("kickoff") or ""))
+        n = len(ordered)
+        fit_end = int(n * fit_fraction)
+        selection_end = fit_end + int(n * selection_fraction)
+        return {
+            "fit": ordered[:fit_end],
+            "selection": ordered[fit_end:selection_end],
+            "test": ordered[selection_end:],
+        }
+
+    def instant(record: Dict[str, Any]) -> _dt.datetime:
+        parsed = time_utils.parse_kickoff_utc(record.get("kickoff"))
+        if parsed is None:
+            raise ValueError(
+                f"unparseable kickoff timestamp: {record.get('kickoff')!r}"
+            )
+        return parsed
+
+    ordered = sorted(records, key=lambda r: (instant(r), str(r.get("fixture_key") or "")))
+    instants = [instant(record) for record in ordered]
     n = len(ordered)
-    fit_end = int(n * fit_fraction)
-    selection_end = fit_end + int(n * selection_fraction)
+
+    def group_boundary(target: int) -> int:
+        cut = max(0, min(target, n))
+        while 0 < cut < n and instants[cut] == instants[cut - 1]:
+            cut += 1
+        return cut
+
+    fit_end = group_boundary(int(n * fit_fraction))
+    selection_end = group_boundary(int(n * (fit_fraction + selection_fraction)))
+    selection_end = max(selection_end, fit_end)
     return {
         "fit": ordered[:fit_end],
         "selection": ordered[fit_end:selection_end],
@@ -216,7 +263,7 @@ def fit_candidates(
     """Fit, select and test a calibrator for one sport's out-of-sample records."""
     labels = labels_for(sport)
     usable = [r for r in records if r.get("candidate") and r.get("outcome") in labels]
-    split = split_records(usable)
+    split = split_records(usable, sport=sport)
     counts = {key: len(value) for key, value in split.items()}
     report: Dict[str, Any] = {
         "sport": sport,

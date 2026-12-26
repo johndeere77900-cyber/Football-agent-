@@ -71,6 +71,48 @@ def parse_utc_datetime(ts_val: Any) -> Optional[datetime]:
         return None
 
 
+def parse_kickoff_utc(value: Any) -> Optional[datetime]:
+    """Parse a stored kickoff value into an aware UTC instant, or ``None``.
+
+    This is the one kickoff normalisation boundary used by training and
+evaluation. It defines these rules:
+
+    - A date-only value (``2025-01-13``) is a calendar date and reads as UTC
+      midnight, the established convention for historical basketball history.
+    - A value with a time must carry an explicit UTC offset (``Z``,
+      ``+00:00``, ``-05:00``); the result is converted to UTC, so two strings
+      that describe the same instant compare and group as equal.
+    - A time without an offset is ambiguous and is refused, never guessed.
+    - Missing, boolean, malformed and non-string values are refused. That
+      includes ``datetime`` objects, aware or naive: this parser reads the
+      stored kickoff value, and a caller holding a datetime picks its timezone
+      at its own boundary (``parse_utc_datetime``).
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if parsed.tzinfo is None or parsed.tzinfo.utcoffset(parsed) is None:
+        date_only = (
+            "T" not in text
+            and " " not in text
+            and ":" not in text
+            and parsed.time() == time(0, 0)
+        )
+        if not date_only:
+            return None
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        return None
+
+
 def is_strictly_before(
     ts_val: Any,
     cutoff_val: Any,

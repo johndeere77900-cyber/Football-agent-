@@ -51,6 +51,7 @@ import historical_features
 import historical_match_policy
 import model_training as mt
 import storage
+import time_utils
 import validation_report as vr
 
 FOOTBALL_COMPETITIONS = (39, 140, 135, 78, 61, 2, 3, 5, 1, 4, 88, 94)
@@ -506,6 +507,42 @@ def _football_block(
     }
 
 
+def _basketball_instant(value: Any) -> _dt.datetime:
+    """The UTC instant a basketball kickoff value denotes, or a hard failure.
+
+    Ordering and same-instant grouping use this normalised instant, never the
+    raw string, so two different offsets for one instant cannot be ordered
+    apart or leak into each other's training population.
+    """
+    instant = time_utils.parse_kickoff_utc(value)
+    if instant is None:
+        raise RuntimeError(f"unparseable basketball kickoff timestamp: {value!r}")
+    return instant
+
+
+def _basketball_row_instant(row: Dict[str, Any]) -> _dt.datetime:
+    """The UTC instant a model-ready dataset row's kickoff denotes, or a failure.
+
+    ``build_dataset`` stores the canonical ``kickoff_utc`` next to the provider
+    ``kickoff`` text, so the canonical value is preferred and the stored value
+    is the fallback. The row itself must never be handed to the timestamp
+    parser: it is a dictionary, not a timestamp. A row that cannot be
+    normalised is refused, never silently skipped.
+    """
+    raw = (
+        row.get("kickoff_utc")
+        or row.get("kickoff")
+        or row.get("kickoff_at")
+        or row.get("game_date")
+    )
+    instant = time_utils.parse_kickoff_utc(raw)
+    if instant is None:
+        raise RuntimeError(
+            f"unparseable basketball dataset kickoff timestamp: {raw!r}"
+        )
+    return instant
+
+
 def _basketball_block(
     league_id: int,
     season: Any,
@@ -526,7 +563,9 @@ def _basketball_block(
             games.append(game)
     if not games:
         return {"league_id": league_id, "season": seasons, "status": "NO_GAMES"}
-    games.sort(key=lambda g: str(g.get("date") or ""))
+    games.sort(
+        key=lambda g: (_basketball_instant(g.get("date")), str(g.get("id") or ""))
+    )
     finished = [game for game in games if _basketball_outcome(game) is not None]
     if not finished:
         return {"league_id": league_id, "season": seasons, "status": "NO_GRADEABLE_GAMES"}
@@ -540,9 +579,10 @@ def _basketball_block(
     window_start = max(0, len(finished) - (2 * per_competition + 20))
     index = 0
     while index < len(finished):
-        kickoff = str(finished[index].get("date") or "")
+        instant = _basketball_instant(finished[index].get("date"))
+        kickoff = time_utils.format_utc_iso(instant)
         group = []
-        while index < len(finished) and str(finished[index].get("date") or "") == kickoff:
+        while index < len(finished) and _basketball_instant(finished[index].get("date")) == instant:
             group.append((index, finished[index]))
             index += 1
         for position, game in group:
@@ -592,7 +632,14 @@ def _basketball_block(
     if len(selected) < 2:
         return {"league_id": league_id, "season": seasons, "status": "INSUFFICIENT_EVAL_GAMES"}
     boundary = str(selected[0]["kickoff"])
-    train_rows = [row for row in dataset_rows if row["kickoff"] < boundary]
+    boundary_instant = _basketball_instant(boundary)
+    # Training is every dataset row whose kickoff instant is strictly earlier
+    # than the first evaluation kickoff; a row sharing that instant is excluded.
+    train_rows = [
+        row
+        for row in dataset_rows
+        if _basketball_row_instant(row) < boundary_instant
+    ]
     if not train_rows:
         return {"league_id": league_id, "season": seasons, "status": "NO_TRAINING_HISTORY"}
     params = mt.fit_basketball_model(train_rows, settings)
@@ -689,7 +736,9 @@ def _basketball_block(
         records.append(record)
     eval_games = [entry["game"] for entry in selected]
 
-    leak_free = all(row["kickoff"] < boundary for row in train_rows)
+    leak_free = all(
+        _basketball_row_instant(row) < boundary_instant for row in train_rows
+    )
     if not leak_free:
         raise RuntimeError("training rows crossed the evaluation boundary")
     return {

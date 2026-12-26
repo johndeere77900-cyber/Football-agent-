@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 import calibration_candidates as cc
 import candidate_comparison as comp
 import fixture_identity
@@ -92,7 +94,7 @@ def test_split_records_is_chronological_and_disjoint():
         for day in range(1, 29)
     ]
     shuffled = list(reversed(records))
-    split = cc.split_records(shuffled)
+    split = cc.split_records(shuffled, sport="football")
     assert len(split["fit"]) == 14
     assert len(split["selection"]) == 7
     assert len(split["test"]) == 7
@@ -141,7 +143,7 @@ def test_fit_candidates_fits_and_reports_before_after():
 
 def test_apply_records_normalises_distributions():
     records = _overconfident_records()
-    split = cc.split_records(records)
+    split = cc.split_records(records, sport="football")
     fitted = cc._fit_blocks(split["fit"])
     method = {"kind": "platt", **fitted}
     calibrated = cc.apply_records(split["test"], method)
@@ -161,7 +163,7 @@ def test_apply_records_abstains_when_candidate_abstained():
 
 def test_temperature_scaling_is_fitted_and_normalised():
     records = _overconfident_records()
-    split = cc.split_records(records)
+    split = cc.split_records(records, sport="football")
     temperature = cc._fit_temperature(split["fit"])
     assert temperature is not None and temperature > 0
     method = {
@@ -249,3 +251,223 @@ def test_competition_coverage_marks_thin_competitions_ineligible():
     assert coverage["3"]["teams"] == 400
     assert coverage["3"]["median_matches_per_team"] < 8
     assert coverage["3"]["eligible"] is False
+
+
+# ---------------------------------------------------------------------------
+# Basketball candidate-comparison training boundary
+# ---------------------------------------------------------------------------
+
+def _basketball_game(game_id: int, date: str, home: str, away: str, home_points: int, away_points: int) -> dict:
+    return {
+        "id": game_id,
+        "date": date,
+        "league_id": 12,
+        "season": 2025,
+        "scores": {"home": {"total": home_points}, "away": {"total": away_points}},
+        "teams": {"home": {"id": home}, "away": {"id": away}},
+    }
+
+
+def _basketball_games(days: int = 8) -> list[dict]:
+    games = []
+    for index in range(1, days + 1):
+        home = "alpha" if index % 2 else "bravo"
+        away = "bravo" if index % 2 else "alpha"
+        games.append(
+            _basketball_game(
+                index, f"2025-01-{index:02d}T00:00:00+00:00", home, away, 112, 104
+            )
+        )
+    return games
+
+
+def _dataset_row(fixture_key: str, kickoff: str, kickoff_utc: str | None = None) -> dict:
+    """One model-ready basketball dataset row, as ``build_dataset`` writes it."""
+    return {
+        "fixture_key": fixture_key,
+        "kickoff": kickoff,
+        "kickoff_utc": kickoff_utc,
+        "home_score": 110,
+        "away_score": 100,
+    }
+
+
+def _patch_basketball_block(monkeypatch) -> dict:
+    captured: dict = {}
+    monkeypatch.setattr(
+        comp.storage, "get_historical_basketball_games", lambda league_id, season: _basketball_games()
+    )
+
+    def fake_fit(rows, settings=None):
+        captured["train_rows"] = list(rows)
+        return {}
+
+    monkeypatch.setattr(comp.mt, "fit_basketball_model", fake_fit)
+    monkeypatch.setattr(comp.mt, "predict_basketball", lambda params, home, away: None)
+    return captured
+
+
+def test_basketball_block_takes_training_rows_by_dataset_instant(monkeypatch):
+    # The block used to hand the whole dataset row to the timestamp helper, so
+    # every training selection failed instead of comparing instants.
+    captured = _patch_basketball_block(monkeypatch)
+    rows = [
+        _dataset_row("before-utc", "2024-12-30T00:00:00+00:00"),
+        _dataset_row(
+            "before-offset", "2024-12-31T19:00:00-05:00", "2025-01-01T00:00:00+00:00"
+        ),
+        _dataset_row(
+            "boundary-offset", "2025-01-06T01:00:00+01:00", "2025-01-06T00:00:00+00:00"
+        ),
+        _dataset_row(
+            "boundary-other-spelling", "2025-01-05T19:00:00-05:00", "2025-01-06T00:00:00+00:00"
+        ),
+        _dataset_row("after", "2025-01-07T00:00:00+00:00"),
+    ]
+    block = comp._basketball_block(
+        12,
+        [2025],
+        per_competition=3,
+        dataset_rows=rows,
+        min_prior_matches=1,
+        settings={},
+    )
+    assert block["status"] == "EVALUATED"
+    assert block["boundary"] == "2025-01-06T00:00:00+00:00"
+    assert block["leak_free"] is True
+    assert [row["fixture_key"] for row in captured["train_rows"]] == ["before-utc", "before-offset"]
+    boundary = comp._basketball_instant(block["boundary"])
+    for row in captured["train_rows"]:
+        assert comp._basketball_instant(row["kickoff_utc"] or row["kickoff"]) < boundary
+
+
+def test_basketball_block_fails_closed_on_ambiguous_dataset_kickoff(monkeypatch):
+    # A row that cannot be normalised is refused, never silently dropped.
+    _patch_basketball_block(monkeypatch)
+    rows = [
+        _dataset_row("before", "2024-12-30T00:00:00+00:00"),
+        _dataset_row("ambiguous", "2025-01-01T00:00:00"),
+    ]
+    with pytest.raises(RuntimeError):
+        comp._basketball_block(
+            12,
+            [2025],
+            per_competition=3,
+            dataset_rows=rows,
+            min_prior_matches=1,
+            settings={},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Calibration split: football keeps its string ordering, basketball uses instants
+# ---------------------------------------------------------------------------
+
+def _legacy_split(
+    records, fit_fraction: float = 0.50, selection_fraction: float = 0.25
+) -> dict:
+    """The pre-existing splitter, kept here as the football reference."""
+    ordered = sorted(records, key=lambda r: str(r.get("kickoff") or ""))
+    n = len(ordered)
+    fit_end = int(n * fit_fraction)
+    selection_end = fit_end + int(n * selection_fraction)
+    return {
+        "fit": ordered[:fit_end],
+        "selection": ordered[fit_end:selection_end],
+        "test": ordered[selection_end:],
+    }
+
+
+def _football_records(count: int = 40) -> list[dict]:
+    """Football history mixes naive strings, ``Z``, ``+00:00`` and offsets."""
+    kickoffs = []
+    for day in range(1, count + 1):
+        if day % 4 == 1:
+            kickoffs.append(f"2026-03-{day:02d}T12:00:00")
+        elif day % 4 == 2:
+            kickoffs.append(f"2026-03-{day:02d}T12:00:00Z")
+        elif day % 4 == 3:
+            kickoffs.append(f"2026-03-{day:02d}T13:00:00+01:00")
+        else:
+            kickoffs.append(f"2026-03-{day:02d}T12:00:00+00:00")
+    return [_record(kickoff, "home", {"home": 0.5, "draw": 0.25, "away": 0.25}) for kickoff in kickoffs]
+
+
+def test_football_split_matches_legacy_string_ordering():
+    records = list(reversed(_football_records()))
+    split = cc.split_records(records, sport="football")
+    legacy = _legacy_split(records)
+    for block in ("fit", "selection", "test"):
+        assert [r["kickoff"] for r in split[block]] == [r["kickoff"] for r in legacy[block]]
+
+
+def test_football_split_accepts_naive_timestamp_strings():
+    records = _football_records(28)
+    split = cc.split_records(records, sport="football")
+    assert len(split["fit"]) == 14
+    assert len(split["selection"]) == 7
+    assert len(split["test"]) == 7
+
+
+def test_football_split_counts_are_unchanged():
+    for count in (7, 10, 28, 101):
+        records = _football_records(count)
+        split = cc.split_records(records, sport="football")
+        assert {key: len(value) for key, value in split.items()} == {
+            key: len(value) for key, value in _legacy_split(records).items()
+        }
+        assert sum(len(value) for value in split.values()) == count
+
+
+def test_football_ordering_is_lexical_not_instants():
+    records = [
+        _record("2026-01-01T01:00:00+01:00", "home", {"home": 0.5, "draw": 0.3, "away": 0.2}),
+        _record("2026-01-01T00:00:00+00:00", "away", {"home": 0.4, "draw": 0.3, "away": 0.3}),
+        _record("2025-12-31T12:00:00+00:00", "home", {"home": 0.5, "draw": 0.3, "away": 0.2}),
+        _record("2026-01-02T12:00:00+00:00", "draw", {"home": 0.3, "draw": 0.4, "away": 0.3}),
+    ]
+    split = cc.split_records(records, sport="football")
+    assert [r["kickoff"] for r in split["fit"]] == [
+        "2025-12-31T12:00:00+00:00",
+        "2026-01-01T00:00:00+00:00",
+    ]
+
+
+def _basketball_instant_records() -> list[dict]:
+    kickoffs = [
+        "2026-02-01T00:00:00+00:00",
+        "2026-02-02T00:00:00+00:00",
+        "2026-02-03T00:00:00+00:00",
+        "2026-02-05T01:00:00+01:00",
+        "2026-02-05T00:00:00Z",
+        "2026-02-06T00:00:00+00:00",
+        "2026-02-07T00:00:00+00:00",
+        "2026-02-08T00:00:00+00:00",
+    ]
+    return [
+        {
+            **_record(kickoff, "home" if index % 2 == 0 else "away", {"home": 0.55, "away": 0.45}),
+            "fixture_key": f"game-{index}",
+        }
+        for index, kickoff in enumerate(kickoffs)
+    ]
+
+
+def test_basketball_split_orders_by_instant_and_groups_offset_spellings():
+    records = list(reversed(_basketball_instant_records()))
+    split = cc.split_records(records, sport="basketball")
+    fit_instants = [cc.time_utils.parse_kickoff_utc(r["kickoff"]) for r in split["fit"]]
+    assert fit_instants == sorted(fit_instants)
+    assert len(split["fit"]) == 5
+    same_instant = {r["kickoff"] for r in split["fit"] if r["kickoff"].startswith("2026-02-05")}
+    assert same_instant == {"2026-02-05T01:00:00+01:00", "2026-02-05T00:00:00Z"}
+
+
+def test_basketball_split_never_splits_an_equal_instant_group():
+    split = cc.split_records(_basketball_instant_records(), sport="basketball")
+    seen: dict = {}
+    for name, block in split.items():
+        for record in block:
+            instant = cc.time_utils.parse_kickoff_utc(record["kickoff"])
+            assert seen.setdefault(instant, name) == name
+    assert sum(len(block) for block in split.values()) == 8
