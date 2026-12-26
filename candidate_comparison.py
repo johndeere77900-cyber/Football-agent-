@@ -520,6 +520,29 @@ def _basketball_instant(value: Any) -> _dt.datetime:
     return instant
 
 
+def _basketball_row_instant(row: Dict[str, Any]) -> _dt.datetime:
+    """The UTC instant a model-ready dataset row's kickoff denotes, or a failure.
+
+    ``build_dataset`` stores the canonical ``kickoff_utc`` next to the provider
+    ``kickoff`` text, so the canonical value is preferred and the stored value
+    is the fallback. The row itself must never be handed to the timestamp
+    parser: it is a dictionary, not a timestamp. A row that cannot be
+    normalised is refused, never silently skipped.
+    """
+    raw = (
+        row.get("kickoff_utc")
+        or row.get("kickoff")
+        or row.get("kickoff_at")
+        or row.get("game_date")
+    )
+    instant = time_utils.parse_kickoff_utc(raw)
+    if instant is None:
+        raise RuntimeError(
+            f"unparseable basketball dataset kickoff timestamp: {raw!r}"
+        )
+    return instant
+
+
 def _basketball_block(
     league_id: int,
     season: Any,
@@ -610,8 +633,12 @@ def _basketball_block(
         return {"league_id": league_id, "season": seasons, "status": "INSUFFICIENT_EVAL_GAMES"}
     boundary = str(selected[0]["kickoff"])
     boundary_instant = _basketball_instant(boundary)
+    # Training is every dataset row whose kickoff instant is strictly earlier
+    # than the first evaluation kickoff; a row sharing that instant is excluded.
     train_rows = [
-        row for row in dataset_rows if _basketball_instant(row) < boundary_instant
+        row
+        for row in dataset_rows
+        if _basketball_row_instant(row) < boundary_instant
     ]
     if not train_rows:
         return {"league_id": league_id, "season": seasons, "status": "NO_TRAINING_HISTORY"}
@@ -709,7 +736,9 @@ def _basketball_block(
         records.append(record)
     eval_games = [entry["game"] for entry in selected]
 
-    leak_free = all(_basketball_instant(row) < boundary_instant for row in train_rows)
+    leak_free = all(
+        _basketball_row_instant(row) < boundary_instant for row in train_rows
+    )
     if not leak_free:
         raise RuntimeError("training rows crossed the evaluation boundary")
     return {

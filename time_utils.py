@@ -83,14 +83,11 @@ evaluation. It defines these rules:
       ``+00:00``, ``-05:00``); the result is converted to UTC, so two strings
       that describe the same instant compare and group as equal.
     - A time without an offset is ambiguous and is refused, never guessed.
-    - Missing, boolean, malformed and non-string values are refused.
+    - Missing, boolean, malformed and non-string values are refused. That
+      includes ``datetime`` objects, aware or naive: this parser reads the
+      stored kickoff value, and a caller holding a datetime picks its timezone
+      at its own boundary (``parse_utc_datetime``).
     """
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
-            return None
-        return value.astimezone(timezone.utc)
     if not isinstance(value, str):
         return None
     text = value.strip()

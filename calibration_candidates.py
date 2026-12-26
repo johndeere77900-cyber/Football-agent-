@@ -63,15 +63,38 @@ def labels_for(sport: str) -> Tuple[str, ...]:
 def split_records(
     records: Sequence[Dict[str, Any]],
     *,
+    sport: str = "football",
     fit_fraction: float = 0.50,
     selection_fraction: float = 0.25,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Split one competition's records chronologically into fit/selection/test.
 
-    Ordering is by the normalised UTC instant, so two kickoff strings that name
-    the same instant are adjacent. The cuts advance to the end of an equal-instant
-    group, so simultaneous fixtures are never spread across two blocks.
+    The ordering rule follows the sport, because the two histories store their
+    kickoff differently:
+
+    - Basketball (``sport="basketball"``): order by the normalised UTC instant,
+      so two kickoff strings that name the same instant are adjacent, and let
+      the cuts advance to the end of an equal-instant group so simultaneous
+      fixtures are never spread across two blocks.
+    - Football (the default, and its previous behaviour): order by the raw
+      kickoff string and cut at the plain fractions. Football kickoff strings
+      are compared as text, never parsed, so a naive or unusual spelling is
+      neither reordered nor refused.
+
+    Every production caller passes ``sport`` explicitly; the default keeps the
+    historical behaviour for a direct caller that does not know the sport.
     """
+    if sport != "basketball":
+        ordered = sorted(records, key=lambda r: str(r.get("kickoff") or ""))
+        n = len(ordered)
+        fit_end = int(n * fit_fraction)
+        selection_end = fit_end + int(n * selection_fraction)
+        return {
+            "fit": ordered[:fit_end],
+            "selection": ordered[fit_end:selection_end],
+            "test": ordered[selection_end:],
+        }
+
     def instant(record: Dict[str, Any]) -> _dt.datetime:
         parsed = time_utils.parse_kickoff_utc(record.get("kickoff"))
         if parsed is None:
@@ -240,7 +263,7 @@ def fit_candidates(
     """Fit, select and test a calibrator for one sport's out-of-sample records."""
     labels = labels_for(sport)
     usable = [r for r in records if r.get("candidate") and r.get("outcome") in labels]
-    split = split_records(usable)
+    split = split_records(usable, sport=sport)
     counts = {key: len(value) for key, value in split.items()}
     report: Dict[str, Any] = {
         "sport": sport,
